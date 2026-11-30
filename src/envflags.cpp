@@ -57,6 +57,10 @@ const Spec kTable[] = {
     // gap closing (assembler.cpp, gap_evidence.cpp)
     I("TESSERACT_GAPCLOSE", 0, kIntMax),                     // size_t
     I("TESSERACT_GAPCLOSE_VOTES", 0, kIntMax),               // uint32_t
+    I("TESSERACT_GAPCLOSE_STUB", 0, kIntMax),                // size_t, max bases shed per end
+    I("TESSERACT_GAPCLOSE_STUB_MIN", 0, kIntMax),            // size_t, min overlap after shedding
+    K("TESSERACT_GAPFILL_BACKOFF_UNSPANNED", Kind::Switch),  // gapfill.cpp: T11 for unspanned gaps
+    K("TESSERACT_GAPFILL_FLOOR1", Kind::Switch),             // gapfill.cpp: unique-path floor-1 fallback
     K("TESSERACT_GAP_ORIENTED", Kind::Binary),
     K("TESSERACT_GAP_SEQUENCE_COMPETITION", Kind::Binary),
     // read correction, coverage and polishing

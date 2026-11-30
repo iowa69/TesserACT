@@ -177,10 +177,18 @@ public:
     // is how SPAdes behaves when no paired library is present.
     // requireUniqueCompatible enables experimental two-phase selection: nominate
     // all eligible partners first, then join only mutually unique compatible ends.
+    // maxStub > 0 adds a second, stub-tolerant pass (TESSERACT_GAPCLOSE_STUB): a nominated pair
+    // of dead ends still open after the exact pass may each shed up to maxStub terminal bases
+    // (a coverage dropout typically leaves one of them ending in a 1-2 base error stub) and is
+    // then bridged on an exact overlap of at least stubMinOverlap bases, provided each end has
+    // exactly one such partner. Requires `nominated`; the shed bases leave the graph.
     size_t closeGapsByOverlap(size_t minIntersection,
                               const std::set<std::pair<uint64_t, uint64_t>>* nominated,
                               size_t* pairsTested = nullptr,
-                              bool requireUniqueCompatible = false);
+                              bool requireUniqueCompatible = false,
+                              size_t maxStub = 0,
+                              size_t stubMinOverlap = 25,
+                              size_t* stubJoins = nullptr);
     // Runs the full simplification schedule until it converges.
     // `bubbleCoverageLimit` is the fraction of mean coverage below which a
     // bubble side may be discarded; raising it collapses diverged repeat

@@ -1,0 +1,138 @@
+// Component test for the floor-1 gap fill (TESSERACT_GAPFILL_FLOOR1=1) and its read vote.
+//
+// A gap whose junction no 31-mer of two reads spans is closed at floor 1 only when exactly one
+// path exists; that path is then the spelling of the one read that crosses the hole, sequencing
+// errors included. The reads on either side of the hole still cover most of the filled bases.
+// The vote counts short k-mers over the same recruited reads and withholds a fill when, at any
+// written base, another base is seen in at least two reads and more often than the fill's own.
+//
+// Fixture: a 2400-base genome with a 40-N gap at [1000,1040). Tiled pairs never cross the hole:
+// a read either ends by 1035 or starts at 1015 or later, so 31-mers starting in [1005,1014] occur
+// in no tiled read and every walk at floor >= 2 dead-ends. One extra pair crosses the hole.
+//   V1  the crossing read is correct            -> floor 1 closes, contig == genome
+//   V2  the crossing read has an error at 1025   -> fill withheld, no wrong base written
+//   V3  two errors 9 bases apart (1022, 1031)    -> fill withheld
+//   V4  V2 without the flag                      -> gap stays open (the scenario is floor-1 only)
+//   V5  error at 1060: past the stretch only the crossing read covers (31-mers starting
+//       in [1005,1019], i.e. bases up to 1049) -> the walk never uses it, closes correctly
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+#include <unistd.h>
+
+#include "gapfill.h"
+#include "seqio.h"
+
+namespace {
+int checks = 0;
+int failures = 0;
+void check(bool ok, const std::string& what) {
+    ++checks;
+    if (!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", what.c_str()); }
+}
+
+std::string dna(size_t n, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::string s(n, 'A');
+    for (char& b : s) b = "ACGT"[rng() % 4];
+    return s;
+}
+std::string rc(const std::string& s) {
+    std::string out;
+    for (auto i = s.rbegin(); i != s.rend(); ++i) out += "TGCA"[ts::baseCode(*i)];
+    return out;
+}
+std::string mutate(std::string s, size_t pos) {
+    s[pos] = s[pos] == 'A' ? 'C' : 'A';
+    return s;
+}
+
+using Pair = std::pair<std::string, std::string>;
+
+ts::SequenceStore store(const std::vector<Pair>& pairs) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("tesseract-floor1-vote-" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+    const auto first = dir / "r1.fa", second = dir / "r2.fa";
+    {
+        std::ofstream f(first), s(second);
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            f << ">" << i << "\n" << pairs[i].first << "\n";
+            s << ">" << i << "\n" << pairs[i].second << "\n";
+        }
+    }
+    ts::SequenceStore st;
+    ts::Library lib;
+    lib.r1 = first.string();
+    lib.r2 = second.string();
+    std::string error;
+    if (!st.load({lib}, 1, error)) {
+        std::fprintf(stderr, "load failed: %s\n", error.c_str());
+        std::exit(2);
+    }
+    std::filesystem::remove_all(dir);
+    return st;
+}
+
+constexpr size_t kGapStart = 1000, kGapLen = 40;
+constexpr size_t kHoleLeftEnd = 1035, kHoleRightStart = 1015;
+
+// Tiled FR pairs (100-base reads, 300-base fragments, a fragment every 10 bases), none of whose
+// reads crosses the hole, plus the one crossing pair `cross` (read 1 = genome [950,1100) with
+// the given substitutions, read 2 = the reverse complement of [1250,1350)).
+std::vector<Pair> reads(const std::string& g, const std::vector<size_t>& errors) {
+    std::vector<Pair> out;
+    auto clear = [](size_t a, size_t b) { return b <= kHoleLeftEnd || a >= kHoleRightStart; };
+    for (size_t p = 0; p + 300 <= g.size(); p += 10) {
+        if (!clear(p, p + 100) || !clear(p + 200, p + 300)) continue;
+        out.push_back({g.substr(p, 100), rc(g.substr(p + 200, 100))});
+    }
+    std::string cross = g.substr(950, 150);
+    for (size_t e : errors) cross = mutate(cross, e - 950);
+    out.push_back({cross, rc(g.substr(1250, 100))});
+    return out;
+}
+
+std::string closeOne(const std::string& g, const std::vector<size_t>& errors, bool floor1) {
+    if (floor1) setenv("TESSERACT_GAPFILL_FLOOR1", "1", 1);
+    else unsetenv("TESSERACT_GAPFILL_FLOOR1");
+    const ts::SequenceStore st = store(reads(g, errors));
+    std::vector<std::string> contigs{g.substr(0, kGapStart) + std::string(kGapLen, 'N') +
+                                     g.substr(kGapStart + kGapLen)};
+    ts::closeGaps(contigs, st, 1, 31, 300);
+    unsetenv("TESSERACT_GAPFILL_FLOOR1");
+    return contigs[0];
+}
+
+bool hasN(const std::string& s) { return s.find('N') != std::string::npos; }
+}  // namespace
+
+int main() {
+    const std::string G = dna(2400, 4242);
+
+    const std::string v1 = closeOne(G, {}, true);
+    check(v1 == G, "V1: a correct crossing read closes the gap at floor 1 with the genome's bases");
+
+    const std::string v2 = closeOne(G, {1025}, true);
+    check(v2.find(mutate(G, 1025).substr(1005, 41)) == std::string::npos,
+          "V2: the crossing read's error is not written into the contig");
+    check(hasN(v2) && v2.size() == G.size(),
+          "V2: the fill is withheld and the gap stays open at its length");
+
+    const std::string v3 = closeOne(G, {1022, 1031}, true);
+    check(hasN(v3) && v3.size() == G.size(), "V3: two errors 9 bases apart: the fill is withheld");
+
+    const std::string v4 = closeOne(G, {1025}, false);
+    check(hasN(v4) && v4.size() == G.size(), "V4: without the flag no floor reaches the gap");
+
+    const std::string v5 = closeOne(G, {1060}, true);
+    check(v5 == G, "V5: an error the walk never uses does not stop a correct fill");
+
+    std::printf("test_gapfill_floor1_vote: %d checks, %d failures\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

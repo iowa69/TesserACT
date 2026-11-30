@@ -1030,7 +1030,9 @@ size_t UnitigGraph::joinDeadEnds(size_t minOverlap) {
 
 size_t UnitigGraph::closeGapsByOverlap(size_t minIntersection,
                                        const std::set<std::pair<uint64_t, uint64_t>>* nominated,
-                                       size_t* pairsTested, bool requireUniqueCompatible) {
+                                       size_t* pairsTested, bool requireUniqueCompatible,
+                                       size_t maxStub, size_t stubMinOverlap, size_t* stubJoins) {
+    if (stubJoins) *stubJoins = 0;
     const size_t K1 = static_cast<size_t>(k_ - 1);
     if (minIntersection < 8) minIntersection = 8;
     if (K1 <= minIntersection + 1) return 0;
@@ -1060,24 +1062,26 @@ size_t UnitigGraph::closeGapsByOverlap(size_t minIntersection,
         byPrefix[ends[i].head.substr(0, minIntersection)].push_back(i);
     }
 
+    // Low complexity, graded by gap as SPAdes grades it: a long overlap may be
+    // 80% one base, a minimal one may not be repetitive at all. Shared by the exact
+    // and the stub-tolerant pass, so both refuse the same overlaps.
+    auto complexityOk = [&](const std::string& suffix, size_t ov) {
+        const size_t gap = K1 - ov;
+        if (lowComplexity(suffix)) return false;
+        size_t best = 0;
+        for (char c : std::string("ACGT")) {
+            best = std::max(best, static_cast<size_t>(
+                std::count(suffix.begin(), suffix.end(), c)));
+        }
+        const double denom = static_cast<double>(K1 - minIntersection - 1);
+        const double ratio = 0.8 + 0.2 * (denom > 0 ? (gap - 1) / denom : 0.0);
+        return static_cast<double>(best) <= ratio * static_cast<double>(ov);
+    };
     // Eligibility is shared with the legacy greedy path, so the experimental
     // arbitration changes neither overlap nor low-complexity thresholds.
     auto eligible = [&](size_t i, size_t j, size_t ov, const std::string& suffix) {
         if (ends[j].head.compare(0, ov, suffix) != 0) return false;   // exact only
-        const size_t gap = K1 - ov;
-        // Low complexity, graded by gap as SPAdes grades it: a long overlap may be
-        // 80% one base, a minimal one may not be repetitive at all.
-        if (lowComplexity(suffix)) return false;
-        {
-            size_t best = 0;
-            for (char c : std::string("ACGT")) {
-                best = std::max(best, static_cast<size_t>(
-                    std::count(suffix.begin(), suffix.end(), c)));
-            }
-            const double denom = static_cast<double>(K1 - minIntersection - 1);
-            const double ratio = 0.8 + 0.2 * (denom > 0 ? (gap - 1) / denom : 0.0);
-            if (static_cast<double>(best) > ratio * static_cast<double>(ov)) return false;
-        }
+        if (!complexityOk(suffix, ov)) return false;
         // External nomination, when supplied.
         if (nominated) {
             const uint64_t a = (static_cast<uint64_t>(ends[i].u) << 1) | ends[i].end;
@@ -1102,6 +1106,7 @@ size_t UnitigGraph::closeGapsByOverlap(size_t minIntersection,
         return true;
     };
 
+    size_t exactAdded = 0;
     if (requireUniqueCompatible) {
         // First enumerate all sequence-compatible physical endpoint pairs. A
         // partner found in the reverse traversal or at several overlap lengths
@@ -1143,9 +1148,8 @@ size_t UnitigGraph::closeGapsByOverlap(size_t minIntersection,
             if (insertBridge(i, j, candidate.overlap)) ++added;
         }
         if (pairsTested) *pairsTested = tested;
-        return added;
-    }
-
+        exactAdded = added;
+    } else {
     size_t added = 0, tested = 0;
     std::vector<char> used(ends.size(), 0);
     for (size_t i = 0; i < ends.size(); ++i) {
@@ -1174,7 +1178,97 @@ size_t UnitigGraph::closeGapsByOverlap(size_t minIntersection,
         }
     }
     if (pairsTested) *pairsTested = tested;
-    return added;
+    exactAdded = added;
+    }
+
+    // Stub-tolerant pass (maxStub > 0, TESSERACT_GAPCLOSE_STUB). A coverage dropout leaves
+    // two dead ends whose sequences overlap by fewer than k-1 bases, and on a thin library
+    // one of them usually runs 1-2 bases past the true sequence into an error the graph
+    // could not clip (nothing branches there). Measured on ACIBAU-45 (17x, k=77): 64
+    // pair-nominated end-pairs, 135 overlaps tested, 3 bridged. Here each nominated end
+    // that is still open may shed up to maxStub terminal bases; fewest shed bases win, then
+    // the longest exact overlap (>= stubMinOverlap). An end with more than one such partner
+    // is left alone. Shed bases leave the graph: they are sequence no read path continues.
+    size_t stubAdded = 0;
+    if (maxStub > 0 && nominated && !nominated->empty()) {
+        const size_t minOv = std::max(stubMinOverlap, minIntersection);
+        auto nodeOf = [](uint64_t p) { return static_cast<uint32_t>(p >> 1); };
+        auto endOf = [](uint64_t p) { return static_cast<int>(p & 1); };
+        auto isOpen = [&](uint64_t p) {
+            const uint32_t u = nodeOf(p);
+            return u < nodes.size() && !nodes[u].deleted && nodes[u].ends[endOf(p)].empty() &&
+                   nodes[u].seq.size() >= K1 + 1 + maxStub;   // room to shed and stay legal
+        };
+        // Sequence running OUT of / INTO a dead end, oriented as in the exact pass.
+        auto outSeq = [&](uint64_t p) {
+            const Unitig& n = nodes[nodeOf(p)];
+            return endOf(p) == 1 ? n.seq : reverseComplement(n.seq);
+        };
+        auto inSeq = [&](uint64_t p) {
+            const Unitig& n = nodes[nodeOf(p)];
+            return endOf(p) == 0 ? n.seq : reverseComplement(n.seq);
+        };
+        struct StubCandidate { uint64_t p, q; size_t tp, tq, ov; };
+        std::vector<StubCandidate> found;
+        std::unordered_map<uint64_t, int> partners;
+        if (minOv + 1 < K1) {
+            for (const auto& pr : *nominated) {
+                // One unordered pair is one physical join: read it out of p, into q.
+                const uint64_t p = pr.first, q = pr.second;
+                if (nodeOf(p) == nodeOf(q) || !isOpen(p) || !isOpen(q)) continue;
+                const std::string out = outSeq(p), in = inSeq(q);
+                bool hit = false;
+                StubCandidate best{};
+                // total == 0 is the exact pass's decision and is never revisited here.
+                for (size_t total = 1; total <= 2 * maxStub && !hit; ++total) {
+                    for (size_t tp = 0; tp <= std::min(total, maxStub) && !hit; ++tp) {
+                        const size_t tq = total - tp;
+                        if (tq > maxStub) continue;
+                        const std::string tail = out.substr(out.size() - tp - K1, K1);
+                        const std::string head = in.substr(tq, K1);
+                        for (size_t ov = K1 - 1; ov >= minOv; --ov) {
+                            if (tail.compare(K1 - ov, ov, head, 0, ov) == 0) {
+                                if (complexityOk(tail.substr(K1 - ov), ov)) {
+                                    best = {p, q, tp, tq, ov};
+                                    hit = true;
+                                }
+                                break;   // longest overlap at this trim decides
+                            }
+                            if (ov == minOv) break;
+                        }
+                    }
+                }
+                if (!hit) continue;
+                found.push_back(best);
+                ++partners[p];
+                ++partners[q];
+            }
+        }
+        auto shed = [&](uint64_t p, size_t t) {
+            if (!t) return;
+            std::string& s = nodes[nodeOf(p)].seq;
+            if (endOf(p) == 1) s.erase(s.size() - t); else s.erase(0, t);
+        };
+        for (const StubCandidate& c : found) {
+            if (partners[c.p] != 1 || partners[c.q] != 1) continue;
+            if (!isOpen(c.p) || !isOpen(c.q)) continue;
+            shed(c.p, c.tp);
+            shed(c.q, c.tq);
+            const std::string out = outSeq(c.p), in = inSeq(c.q);
+            std::string bridge = out.substr(out.size() - K1);   // the tail's last k-1
+            bridge += in.substr(c.ov, K1 - c.ov);               // the missing bases
+            Unitig nb;
+            nb.seq = std::move(bridge);
+            nb.coverage = std::min(nodes[nodeOf(c.p)].coverage, nodes[nodeOf(c.q)].coverage);
+            const uint32_t b = static_cast<uint32_t>(nodes.size());
+            nodes.push_back(std::move(nb));
+            addLink(nodeOf(c.p), endOf(c.p), b, 0);
+            addLink(b, 1, nodeOf(c.q), endOf(c.q));
+            ++stubAdded;
+        }
+    }
+    if (stubJoins) *stubJoins = stubAdded;
+    return exactAdded + stubAdded;
 }
 
 void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
