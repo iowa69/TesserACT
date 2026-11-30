@@ -313,10 +313,26 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // anchors are checked too: in that ACIBAU-48 case the paralog's bases sat in the seed
     // k-mer, a dead-end tip the graph had already followed into the other copy, and the fill
     // written from it was clean. Refused there, the T11 back-off can still step past the tip.
+    // Two refinements, both from fills that check refused although every base was right:
+    //  - A read whose whole placement disagrees with the context at more than
+    //    max(kFloor1NoisyMismatch, kFloor1NoisyFraction of its overlap) bases is a degraded
+    //    tail, not evidence: on ACIBAU-15 two such reads (11-15 mismatches each, both matching
+    //    the flanks exactly) outvoted the one clean read at a base SPAdes and every raw read
+    //    agree on. It no longer votes either way.
+    //  - Across a long fill no read reaches 20 bases into an outer flank from the middle (a
+    //    135-base fill left five bases with no anchored read). A read that is not anchored but
+    //    matches the context almost exactly (>= kFloor1CleanOverlap bases, <= kFloor1CleanMismatch
+    //    mismatches) may spell such a base. It never votes against anchored reads: on ACIBAU-48
+    //    one clean but unanchored read would otherwise have cancelled the two anchored reads
+    //    that outvote a fill whose 21-mers no raw read contains.
     constexpr size_t kFloor1CtxFlank = 150;
     constexpr int kFloor1PlaceK = 21;
     constexpr size_t kFloor1MinFlankOverlap = 20;
     constexpr int kFloor1FlankMismatch = 2;
+    constexpr int kFloor1NoisyMismatch = 3;
+    constexpr double kFloor1NoisyFraction = 0.04;
+    constexpr size_t kFloor1CleanOverlap = 60;
+    constexpr int kFloor1CleanMismatch = 1;
     std::atomic<size_t> nFloor1Tried{0}, nFloor1Closed{0}, nFloor1Vetoed{0}, nFloor1Unthreaded{0};
     const bool skipInputN = emitfix::enabled(emitfix::kGapfillSkipInputN);
     stats.strictBudget = strictBudget;
@@ -521,7 +537,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         const std::string* ctxContig = nullptr;
         size_t ctxSeedPos = 0, ctxTargetPos = 0;
         // True when every base of `core` (seed + fill + target) is spelled by reads that match
-        // this locus' outer flanks, and none of them is outvoted (see kFloor1CtxFlank).
+        // this locus' outer flanks (or, failing those, by a near-exact unanchored read), and none
+        // is outvoted by the anchored reads (see kFloor1CtxFlank).
         auto floor1LocusOk = [&](const std::string& core, size_t fillLen) -> bool {
             if (fillLen == 0 || ctxContig == nullptr) return true;
             const std::string& s = *ctxContig;
@@ -559,6 +576,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             constexpr size_t kNoFrag = SIZE_MAX;
             std::vector<size_t> lastAgree(coreLen, kNoFrag);
             std::vector<std::array<size_t, 4>> lastAlt(coreLen, std::array<size_t, 4>{kNoFrag, kNoFrag, kNoFrag, kNoFrag});
+            std::vector<uint8_t> filled(coreLen, 0);
             std::string q[2];
             std::unordered_map<long, int> votes;
             for (uint32_t r : bucket[curGap]) {
@@ -598,12 +616,32 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     ++flankOverlap;
                     if (rd[static_cast<size_t>(p - bestOff)] != ctx[static_cast<size_t>(p)]) ++flankMismatch;
                 }
-                if (flankOverlap < kFloor1MinFlankOverlap || flankMismatch > kFloor1FlankMismatch) continue;
+                int coreMismatch = 0;
+                for (long p = std::max<long>(from, static_cast<long>(coreFrom));
+                     p < std::min<long>(to, static_cast<long>(coreTo)); ++p) {
+                    if (rd[static_cast<size_t>(p - bestOff)] != ctx[static_cast<size_t>(p)]) ++coreMismatch;
+                }
+                const size_t overlap = static_cast<size_t>(to - from);
+                const int mismatch = flankMismatch + coreMismatch;
+                const bool anchored = flankOverlap >= kFloor1MinFlankOverlap && flankMismatch <= kFloor1FlankMismatch;
+                const bool noisy = static_cast<double>(mismatch) >
+                                   std::max(static_cast<double>(kFloor1NoisyMismatch),
+                                            kFloor1NoisyFraction * static_cast<double>(overlap));
+                const bool voter = anchored && !noisy;
+                const bool filler = !anchored && overlap >= kFloor1CleanOverlap && mismatch <= kFloor1CleanMismatch;
+                if (!voter && !filler) continue;
+                const long fa = std::max<long>(from, static_cast<long>(coreFrom));
+                const long fb = std::min<long>(to, static_cast<long>(coreTo));
+                if (filler) {
+                    for (long p = fa; p < fb; ++p) {
+                        if (rd[static_cast<size_t>(p - bestOff)] == ctx[static_cast<size_t>(p)])
+                            filled[static_cast<size_t>(p) - coreFrom] = 1;
+                    }
+                    continue;
+                }
                 // One fragment counts once: overlapping mates spell the same molecule.
                 const size_t frag = reads.hasMate(r) ? (static_cast<size_t>(r) >> 1)
                                                      : static_cast<size_t>(r) + reads.size();
-                const long fa = std::max<long>(from, static_cast<long>(coreFrom));
-                const long fb = std::min<long>(to, static_cast<long>(coreTo));
                 for (long p = fa; p < fb; ++p) {
                     const size_t i = static_cast<size_t>(p) - coreFrom;
                     const char b = rd[static_cast<size_t>(p - bestOff)];
@@ -616,7 +654,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 }
             }
             for (size_t i = 0; i < coreLen; ++i) {
-                if (agree[i] == 0) return false;
+                if (agree[i] == 0 && !filled[i]) return false;
                 for (int c = 0; c < 4; ++c)
                     if (alt[i][c] >= 2 && alt[i][c] > agree[i]) return false;
             }

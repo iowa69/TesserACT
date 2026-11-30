@@ -28,6 +28,14 @@
 //       paralog's (also 955, 962, 1075, 1090). The fill itself is clean, but the anchors are
 //       checked as well: the fill from the release seed is withheld, and the T11 back-off then
 //       steps past the tip and re-spells it from this locus' reads -> contig == genome
+//   V9  two degraded read pairs match the left flank exactly but carry 8 shared errors from 1004
+//       to 1032 (one of them, 1020, in the hole) against one correct crossing read: they are noise,
+//       not votes -> closes, contig == genome
+//   V10 the only crossing read is correct but short ([975,1075)), reaching no outer flank by 20
+//       bases: it may still spell the hole -> closes, contig == genome
+//   V11 the crossing read carries a wrong base at 1020; two anchored reads ending at 1029/1030
+//       spell the right base, and one clean unanchored 60-base read repeats the wrong one. The
+//       unanchored read cannot cancel the anchored vote -> fill withheld, wrong base not written
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -68,6 +76,12 @@ std::string mutate(std::string s, size_t pos) {
 
 using Pair = std::pair<std::string, std::string>;
 
+// Extra fixture knobs for V9-V11: where the crossing read 1 sits, and further pairs.
+struct Extra {
+    size_t crossFrom = 950, crossLen = 150;
+    std::vector<Pair> pairs;
+};
+
 ts::SequenceStore store(const std::vector<Pair>& pairs) {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("tesseract-floor1-vote-" + std::to_string(getpid()));
@@ -101,25 +115,29 @@ constexpr size_t kHoleLeftEnd = 1035, kHoleRightStart = 1015;
 // the given substitutions, read 2 = the reverse complement of [1250,1350)).
 std::vector<Pair> reads(const std::string& g, const std::vector<size_t>& errors,
                         size_t holeLeftEnd = kHoleLeftEnd, size_t holeRightStart = kHoleRightStart,
-                        const std::string* mate = nullptr) {
+                        const std::string* mate = nullptr, const Extra* x = nullptr) {
+    const Extra none;
+    if (!x) x = &none;
     std::vector<Pair> out;
     auto clear = [&](size_t a, size_t b) { return b <= holeLeftEnd || a >= holeRightStart; };
     for (size_t p = 0; p + 300 <= g.size(); p += 10) {
         if (!clear(p, p + 100) || !clear(p + 200, p + 300)) continue;
         out.push_back({g.substr(p, 100), rc(g.substr(p + 200, 100))});
     }
-    std::string cross = g.substr(950, 150);
-    for (size_t e : errors) cross = mutate(cross, e - 950);
+    std::string cross = g.substr(x->crossFrom, x->crossLen);
+    for (size_t e : errors) cross = mutate(cross, e - x->crossFrom);
     out.push_back({cross, mate ? *mate : rc(g.substr(1250, 100))});
+    out.insert(out.end(), x->pairs.begin(), x->pairs.end());
     return out;
 }
 
 std::string closeOne(const std::string& g, const std::vector<size_t>& errors, bool floor1,
                      size_t holeLeftEnd = kHoleLeftEnd, size_t holeRightStart = kHoleRightStart,
-                     const std::string* mate = nullptr, const std::vector<size_t>& contigSubs = {}) {
+                     const std::string* mate = nullptr, const std::vector<size_t>& contigSubs = {},
+                     const Extra* x = nullptr) {
     if (floor1) setenv("TESSERACT_GAPFILL_FLOOR1", "1", 1);
     else unsetenv("TESSERACT_GAPFILL_FLOOR1");
-    const ts::SequenceStore st = store(reads(g, errors, holeLeftEnd, holeRightStart, mate));
+    const ts::SequenceStore st = store(reads(g, errors, holeLeftEnd, holeRightStart, mate, x));
     std::string left = g.substr(0, kGapStart);
     for (size_t p : contigSubs) left = mutate(left, p);
     std::vector<std::string> contigs{left + std::string(kGapLen, 'N') + g.substr(kGapStart + kGapLen)};
@@ -167,6 +185,38 @@ int main() {
     const std::string v8 = closeOne(G, {955, 962, 985, 993, 1075, 1090}, true, kHoleLeftEnd, kHoleRightStart,
                                     &elsewhere, {985, 993});
     check(v8 == G, "V8: a paralog tip in the seed k-mer is not kept; the back-off re-spells it correctly");
+
+    // V9: degraded tails. Two pairs, read 1 = genome [900,1050) with the same 8 substitutions.
+    {
+        Extra x;
+        std::string noisy = G.substr(900, 150);
+        for (size_t e : {1004, 1008, 1012, 1016, 1020, 1024, 1028, 1032}) noisy = mutate(noisy, e - 900);
+        x.pairs.push_back({noisy, rc(G.substr(1150, 100))});
+        x.pairs.push_back({noisy, rc(G.substr(1160, 100))});
+        const std::string v9 = closeOne(G, {}, true, kWideLeftEnd, kWideRightStart, nullptr, {}, &x);
+        check(v9 == G, "V9: degraded read tails do not outvote the one clean crossing read");
+    }
+
+    // V10: a correct crossing read that reaches no outer flank by 20 bases.
+    {
+        Extra x;
+        x.crossFrom = 975;
+        x.crossLen = 100;
+        const std::string v10 = closeOne(G, {}, true, kWideLeftEnd, kWideRightStart, nullptr, {}, &x);
+        check(v10 == G, "V10: a clean unanchored crossing read may spell the hole");
+    }
+
+    // V11: anchored reads outvote the fill; a clean unanchored read agreeing with it cannot undo that.
+    {
+        Extra x;
+        x.pairs.push_back({G.substr(880, 150), rc(G.substr(1130, 100))});
+        x.pairs.push_back({G.substr(881, 150), rc(G.substr(1140, 100))});
+        x.pairs.push_back({mutate(G, 1020).substr(1000, 60), rc(G.substr(1200, 100))});
+        const std::string v11 = closeOne(G, {1020}, true, kWideLeftEnd, kWideRightStart, nullptr, {}, &x);
+        check(v11.find(mutate(G, 1020).substr(1000, 40)) == std::string::npos,
+              "V11: the outvoted base at 1020 is not written");
+        check(hasN(v11) && v11.size() == G.size(), "V11: the fill is withheld and the gap stays open");
+    }
 
     std::printf("test_gapfill_floor1_vote: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
