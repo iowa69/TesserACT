@@ -170,7 +170,7 @@ int main() {
     // configurations pin.
     const std::vector<Config> configs = {
         {"unset", {}},
-        {"release", {{"TESSERACT_FIXES", "0"}}},
+        {"release", {{"TESSERACT_FIXES", "0"}, {"TESSERACT_GAPCLOSE", "0"}}},   // 1.7.0: gap closer on by default
         {"gapclose_legacy", {{"TESSERACT_FIXES", "0"}, {"TESSERACT_GAPCLOSE", "10"}}},
         {"gapclose_oriented", {{"TESSERACT_FIXES", "0"}, {"TESSERACT_GAPCLOSE", "10"}, {"TESSERACT_GAP_ORIENTED", "1"}}},
         {"fixes", {{"TESSERACT_FIXES", "1"}, {"TESSERACT_GAPCLOSE", "10"}}},
@@ -196,8 +196,8 @@ int main() {
                   firstLine(r.log, "[simplify_count_all]").find(want) != std::string::npos &&
                   firstLine(r.log, "[ec_cap_mask]").find(want) != std::string::npos,
               c.tag + ": fixes report " + want);
-        if (c.tag == "unset" || c.tag == "release") {
-            perRung(r, c.tag, fixes ? "[gapclose] off nominatorFix=1" : "[gapclose] off nominatorFix=0", rungs);
+        if (c.tag == "release") {
+            perRung(r, c.tag, "[gapclose] off nominatorFix=0", rungs);
             check(count(r.log, "gap close:") == 0, c.tag + ": no legacy gap-close line when off");
         } else {
             perRung(r, c.tag, "gap close:", rungs);

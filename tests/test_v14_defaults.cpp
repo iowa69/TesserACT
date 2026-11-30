@@ -60,14 +60,17 @@ const Env kOptOut130 = {
     {"TESSERACT_REQUIRE_SUPPORT_SINGLE", "0"},
     {"TESSERACT_EXCLUDE_SHARED_REPEAT_SUPPORT", "0"},
     {"TESSERACT_DROPOUT_BRIDGE", "0"},
+    {"TESSERACT_GAPCLOSE", "0"},   // 1.7.0 default, off in every release before it
 };
 
 const char* kLine14 =
     "[defaults] tie_ratio=3.000 common_prefix=250 prefix_min_body=reach min_fallback_dest=1000000000 "
-    "require_support_single=1 exclude_shared_repeat_support=1 fixes=1 dropout_bridge=1";
+    "require_support_single=1 exclude_shared_repeat_support=1 fixes=1 dropout_bridge=1 "
+    "gap_close=10 gap_close_stub=3";
 const char* kLine130 =
     "[defaults] tie_ratio=1.020 common_prefix=3000 prefix_min_body=0 min_fallback_dest=0 "
-    "require_support_single=0 exclude_shared_repeat_support=0 fixes=0 dropout_bridge=0";
+    "require_support_single=0 exclude_shared_repeat_support=0 fixes=0 dropout_bridge=0 "
+    "gap_close=0 gap_close_stub=0";
 
 double modeTie(ts::RunMode m, bool userSet = false, double user = 0) {
     ts::AssemblyOptions o;

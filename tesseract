@@ -17,7 +17,7 @@
 #                 that has a model, the summary says so -- it never applies the model by itself.
 set -uo pipefail
 
-VERSION="1.6.2"
+VERSION="1.7.0"
 # Where this script really lives, following symlinks without GNU readlink -f (macOS).
 src="${BASH_SOURCE[0]}"
 while [ -h "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case "$src" in /*) ;; *) src="$d/$src" ;; esac; done

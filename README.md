@@ -144,6 +144,9 @@ You do not need to tune anything for the usual cases; `tesseract` adapts to the 
   genome depth are thinned before assembly, so small plasmids are recovered whole;
 - **very thin data** (about 10x): if the standard k-mer sizes assemble almost nothing, it
   retries with smaller ones and says so;
+- **thin data** (8-20x): where a coverage dip breaks the graph, the two dead ends are joined
+  again when read pairs link them, even through a 1-3 base error stub (new in 1.7.0;
+  `TESSERACT_GAPCLOSE=0` turns it off);
 - **unusual libraries** (mate-pair, wrong orientation): detected, and read-pair joins are
   switched off for that run;
 - **PhiX spike-in**: PhiX contigs are labelled `_spikein` so you can remove them.

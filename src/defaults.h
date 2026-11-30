@@ -17,6 +17,18 @@
 //     output-changing TESSERACT_FIX_* fixes)                       TESSERACT_FIX_<NAME>=0 for one fix
 //   TESSERACT_DROPOUT_BRIDGE                  off     on           TESSERACT_DROPOUT_BRIDGE=0
 //
+// TesserACT 1.7.0 adds one default, the low-depth gap closer (graph.h closeGapsByOverlap):
+//
+//   setting                                   1.6.2   1.7.0        opt-out
+//   TESSERACT_GAPCLOSE (min overlap, bp)      0       10           TESSERACT_GAPCLOSE=0
+//   TESSERACT_GAPCLOSE_STUB (bases shed/end)  0       3            TESSERACT_GAPCLOSE_STUB=0
+//
+// Pair-nominated dead ends (TESSERACT_GAPCLOSE_VOTES, 2) are joined on an exact overlap, also
+// after shedding up to 3 error-stub bases. On 19 A. baumannii isolates at 8-20x it took the
+// median contig N50 from 53 to 99 kb with no join the remapped reads contradict; 15 isolates
+// at 35-65x were unchanged (2 better, 0 worse). TESSERACT_GAPFILL_BACKOFF_UNSPANNED and
+// TESSERACT_GAPFILL_FLOOR1 stay opt-in.
+//
 // TESSERACT_JOIN_TRACE (logging only) stays off. The run-mode presets are unchanged
 // (--mode fast 1.3, careful 1.4, aggressive 1.05 tie ratio), so `careful` is no longer
 // stricter than `standard` on the tie ratio.
@@ -43,6 +55,8 @@ constexpr bool kDefaultRequireSupportSingle = true;
 constexpr bool kDefaultExcludeSharedRepeat = true;
 constexpr bool kDefaultFixes = true;
 constexpr bool kDefaultDropoutBridge = true;
+constexpr long long kDefaultGapClose = 10;      // 1.7.0; 0 = gap closer off (1.6.2)
+constexpr long long kDefaultGapCloseStub = 3;   // 1.7.0; 0 = exact overlaps only
 
 // Common-prefix walk budget in bp (<= 0 disables the walk).
 inline double commonPrefix() { return env::real("TESSERACT_COMMON_PREFIX", kDefaultCommonPrefix); }
@@ -79,17 +93,28 @@ inline bool fixesUmbrella() { return env::on("TESSERACT_FIXES", kDefaultFixes); 
 
 inline bool dropoutBridge() { return env::on("TESSERACT_DROPOUT_BRIDGE", kDefaultDropoutBridge); }
 
-// The "[defaults]" line: the eight effective values of this run, whether they come from the
+// Gap closer: the minimum exact overlap in bp (0 = off), and how many error-stub bases it may
+// shed from each dead end before looking for that overlap (0 = exact overlaps only).
+inline std::size_t gapClose() {
+    return static_cast<std::size_t>(env::integer("TESSERACT_GAPCLOSE", kDefaultGapClose));
+}
+inline std::size_t gapCloseStub() {
+    return static_cast<std::size_t>(env::integer("TESSERACT_GAPCLOSE_STUB", kDefaultGapCloseStub));
+}
+
+// The "[defaults]" line: the ten effective values of this run, whether they come from the
 // defaults above, the environment or the command line. `tieRatio` is the effective one (after
 // --tie-ratio and --mode).
 inline std::string line(double tieRatio) {
     char buf[512];
     std::snprintf(buf, sizeof buf,
                   "[defaults] tie_ratio=%.3f common_prefix=%.0f prefix_min_body=%s min_fallback_dest=%zu "
-                  "require_support_single=%d exclude_shared_repeat_support=%d fixes=%d dropout_bridge=%d",
+                  "require_support_single=%d exclude_shared_repeat_support=%d fixes=%d dropout_bridge=%d "
+                  "gap_close=%zu gap_close_stub=%zu",
                   tieRatio, commonPrefix(), prefixMinBodyText().c_str(), minFallbackDest(),
                   requireSupportSingle() ? 1 : 0, excludeSharedRepeatSupport() ? 1 : 0,
-                  fixesUmbrella() ? 1 : 0, dropoutBridge() ? 1 : 0);
+                  fixesUmbrella() ? 1 : 0, dropoutBridge() ? 1 : 0,
+                  gapClose(), gapClose() > 0 ? gapCloseStub() : static_cast<std::size_t>(0));
     return buf;
 }
 

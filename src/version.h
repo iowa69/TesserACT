@@ -12,7 +12,7 @@
 
 namespace ts {
 
-constexpr const char* kVersion = "1.6.2";
+constexpr const char* kVersion = "1.7.0";
 constexpr const char* kAuthor = "Giovanni Lorenzin";
 constexpr const char* kOrg = "IOWA-BioTech";
 

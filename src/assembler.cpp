@@ -1,6 +1,7 @@
 #include <map>
 #include <set>
 #include "assembler.h"
+#include "defaults.h"
 
 #include <algorithm>
 #include <cctype>
@@ -847,14 +848,15 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     // flanks' terminal overhangs, so nothing is invented. The paired test asks two read
     // pairs to vouch for that specific pair of ends. Neither alone is sufficient: measured
     // here, sequence alone on a raw graph bridged 37,685 pairs against a ceiling of 804.
-    const size_t kGapCloseMinInt = static_cast<size_t>(env::integer("TESSERACT_GAPCLOSE", 0));
+    // 1.7.0: on by default (src/defaults.h); TESSERACT_GAPCLOSE=0 restores 1.6.2.
+    const size_t kGapCloseMinInt = defaults::gapClose();
     const uint32_t kGapCloseVotes = static_cast<uint32_t>(env::integer("TESSERACT_GAPCLOSE_VOTES", 2));
     const bool gapSequenceCompetition = env::on("TESSERACT_GAP_SEQUENCE_COMPETITION", false);
-    // Stub-tolerant second pass (graph.h). Off at 0. On thin libraries the two dead ends of a
+    // Stub-tolerant second pass (graph.h), 3 by default since 1.7.0; 0 = exact only. On thin libraries the two dead ends of a
     // coverage dropout overlap by 60-97 bases but one usually ends in a 1-2 base error stub;
     // measured over 18 isolates at 13-20x, 42% of the contig-splitting gaps were such pairs and
     // 99% of their trimmed overlaps matched where SPAdes, whose graph never breaks there, joins.
-    const size_t kGapCloseStub = static_cast<size_t>(env::integer("TESSERACT_GAPCLOSE_STUB", 0));
+    const size_t kGapCloseStub = defaults::gapCloseStub();
     const size_t kGapCloseStubMin = static_cast<size_t>(env::integer("TESSERACT_GAPCLOSE_STUB_MIN", 25));
     // T15 (build_v3): the gap closer reports on EVERY rung once it is configured, zeros
     // included, and says so when it is off -- a rung with nothing to close used to print
