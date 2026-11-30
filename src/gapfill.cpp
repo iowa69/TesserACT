@@ -2,6 +2,7 @@
 #include "envflags.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <thread>
@@ -299,7 +300,24 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // in >= 2 reads and more often than the fill's own, the fill is withheld and the gap stays
     // open. Short k because the flanking reads overlap the hole by less than the walk's k.
     constexpr int kFloor1VoteK = 17;
-    std::atomic<size_t> nFloor1Tried{0}, nFloor1Closed{0}, nFloor1Vetoed{0};
+    // The vote cannot see a read from another copy of the sequence. A flank 31-mer the copies
+    // share recruits the other copy's reads, and where this locus is thin they can be the only
+    // reads across the hole: on ACIBAU-48 (8x) a fill spelled a paralog's three SNPs within
+    // 20 bases, backed by three of its read pairs against one read from this locus. Those
+    // reads disagree with this locus' flanks, though. Each recruited read is placed on the
+    // contig around the fill (kFloor1CtxFlank bases past either anchor) by its unique
+    // kFloor1PlaceK-mers; it speaks for this locus when it overlaps those outer flanks by at
+    // least kFloor1MinFlankOverlap bases with at most kFloor1FlankMismatch mismatches there.
+    // Every base of the anchors and the fill must then be spelled by such a read, and no other
+    // base may be seen in >= 2 of their fragments and more often than the path's own. The
+    // anchors are checked too: in that ACIBAU-48 case the paralog's bases sat in the seed
+    // k-mer, a dead-end tip the graph had already followed into the other copy, and the fill
+    // written from it was clean. Refused there, the T11 back-off can still step past the tip.
+    constexpr size_t kFloor1CtxFlank = 150;
+    constexpr int kFloor1PlaceK = 21;
+    constexpr size_t kFloor1MinFlankOverlap = 20;
+    constexpr int kFloor1FlankMismatch = 2;
+    std::atomic<size_t> nFloor1Tried{0}, nFloor1Closed{0}, nFloor1Vetoed{0}, nFloor1Unthreaded{0};
     const bool skipInputN = emitfix::enabled(emitfix::kGapfillSkipInputN);
     stats.strictBudget = strictBudget;
     stats.backoff = backoff;
@@ -498,6 +516,112 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             }
             return true;
         };
+        // The ladder call in progress: its contig and anchor positions (seed k-mer start,
+        // target k-mer start), so the floor-1 locus check can see the flanks.
+        const std::string* ctxContig = nullptr;
+        size_t ctxSeedPos = 0, ctxTargetPos = 0;
+        // True when every base of `core` (seed + fill + target) is spelled by reads that match
+        // this locus' outer flanks, and none of them is outvoted (see kFloor1CtxFlank).
+        auto floor1LocusOk = [&](const std::string& core, size_t fillLen) -> bool {
+            if (fillLen == 0 || ctxContig == nullptr) return true;
+            const std::string& s = *ctxContig;
+            const size_t kk = static_cast<size_t>(k);
+            size_t lb = ctxSeedPos;
+            while (lb > 0 && ctxSeedPos - lb < kFloor1CtxFlank && baseCode(s[lb - 1]) >= 0) --lb;
+            const size_t rb = ctxTargetPos + kk;
+            size_t re = rb;
+            while (re < s.size() && re - rb < kFloor1CtxFlank && baseCode(s[re]) >= 0) ++re;
+            const std::string ctx = s.substr(lb, ctxSeedPos - lb) + core + s.substr(rb, re - rb);
+            const size_t coreFrom = ctxSeedPos - lb, coreTo = coreFrom + core.size();
+            const size_t coreLen = core.size();
+            const size_t pk = static_cast<size_t>(kFloor1PlaceK);
+            if (ctx.size() < pk) return true;
+
+            // Forward kFloor1PlaceK-mers of the context; a repeated one places nothing.
+            std::unordered_map<Kmer, int32_t, KmerHasher> where;
+            where.reserve(ctx.size() * 2);
+            {
+                Kmer km = 0;
+                int valid = 0;
+                for (size_t p = 0; p < ctx.size(); ++p) {
+                    const int b = baseCode(ctx[p]);
+                    if (b < 0) { valid = 0; continue; }
+                    km = pushBack(km, b, kFloor1PlaceK);
+                    if (++valid < kFloor1PlaceK) continue;
+                    const int32_t at = static_cast<int32_t>(p + 1 - pk);
+                    auto ins = where.emplace(km, at);
+                    if (!ins.second) ins.first->second = -1;
+                }
+            }
+
+            std::vector<uint16_t> agree(coreLen, 0);
+            std::vector<std::array<uint16_t, 4>> alt(coreLen, std::array<uint16_t, 4>{0, 0, 0, 0});
+            constexpr size_t kNoFrag = SIZE_MAX;
+            std::vector<size_t> lastAgree(coreLen, kNoFrag);
+            std::vector<std::array<size_t, 4>> lastAlt(coreLen, std::array<size_t, 4>{kNoFrag, kNoFrag, kNoFrag, kNoFrag});
+            std::string q[2];
+            std::unordered_map<long, int> votes;
+            for (uint32_t r : bucket[curGap]) {
+                const uint32_t len = reads.length(r);
+                if (len < pk) continue;
+                q[0].resize(len);
+                q[1].resize(len);
+                for (uint32_t p = 0; p < len; ++p) {
+                    const int c = reads.rawBaseAt(r, p);
+                    q[0][p] = "ACGT"[c];
+                    q[1][len - 1 - p] = "TGCA"[c];
+                }
+                // Best offset over both orientations by exact placement k-mer hits.
+                int bestHits = 0, bestO = 0;
+                long bestOff = 0;
+                for (int o = 0; o < 2; ++o) {
+                    votes.clear();
+                    Kmer km = 0;
+                    for (uint32_t p = 0; p < len; ++p) {
+                        km = pushBack(km, baseCode(q[o][p]), kFloor1PlaceK);
+                        if (p + 1 < pk) continue;
+                        auto it = where.find(km);
+                        if (it == where.end() || it->second < 0) continue;
+                        const long off = static_cast<long>(it->second) - static_cast<long>(p + 1 - pk);
+                        const int h = ++votes[off];
+                        if (h > bestHits) { bestHits = h; bestO = o; bestOff = off; }
+                    }
+                }
+                if (bestHits == 0) continue;
+                const std::string& rd = q[bestO];
+                const long from = std::max<long>(0, bestOff);
+                const long to = std::min<long>(static_cast<long>(ctx.size()), bestOff + static_cast<long>(len));
+                size_t flankOverlap = 0;
+                int flankMismatch = 0;
+                for (long p = from; p < to; ++p) {
+                    if (static_cast<size_t>(p) >= coreFrom && static_cast<size_t>(p) < coreTo) continue;
+                    ++flankOverlap;
+                    if (rd[static_cast<size_t>(p - bestOff)] != ctx[static_cast<size_t>(p)]) ++flankMismatch;
+                }
+                if (flankOverlap < kFloor1MinFlankOverlap || flankMismatch > kFloor1FlankMismatch) continue;
+                // One fragment counts once: overlapping mates spell the same molecule.
+                const size_t frag = reads.hasMate(r) ? (static_cast<size_t>(r) >> 1)
+                                                     : static_cast<size_t>(r) + reads.size();
+                const long fa = std::max<long>(from, static_cast<long>(coreFrom));
+                const long fb = std::min<long>(to, static_cast<long>(coreTo));
+                for (long p = fa; p < fb; ++p) {
+                    const size_t i = static_cast<size_t>(p) - coreFrom;
+                    const char b = rd[static_cast<size_t>(p - bestOff)];
+                    if (b == ctx[static_cast<size_t>(p)]) {
+                        if (lastAgree[i] != frag) { lastAgree[i] = frag; ++agree[i]; }
+                    } else {
+                        const int c = baseCode(b);
+                        if (lastAlt[i][c] != frag) { lastAlt[i][c] = frag; ++alt[i][c]; }
+                    }
+                }
+            }
+            for (size_t i = 0; i < coreLen; ++i) {
+                if (agree[i] == 0) return false;
+                for (int c = 0; c < 4; ++c)
+                    if (alt[i][c] >= 2 && alt[i][c] > agree[i]) return false;
+            }
+            return true;
+        };
         // The floor ladder from `seed` to `target`. `expect` is the length the replaced
         // stretch is predicted to have (the tie-break) and `maxLen` the walk ceiling.
         // Writes `fillOut` only when it closes.
@@ -587,12 +711,15 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 if (w.solutions.size() == 1 && !w.truncated && w.solutions[0].seq.size() <= kFloor1MaxFill) {
                     const std::string& f = w.solutions[0].seq;
                     const size_t ks = static_cast<size_t>(k);
-                    if (floor1VoteOk(kmerToString(seed, k) + f + kmerToString(target, k), ks, ks + f.size())) {
+                    const std::string core = kmerToString(seed, k) + f + kmerToString(target, k);
+                    if (!floor1VoteOk(core, ks, ks + f.size())) {
+                        ++nFloor1Vetoed;
+                    } else if (!floor1LocusOk(core, f.size())) {
+                        ++nFloor1Unthreaded;
+                    } else {
                         fillOut = f;
                         res.closed = true;
                         ++nFloor1Closed;
-                    } else {
-                        ++nFloor1Vetoed;
                     }
                 }
             }
@@ -679,6 +806,9 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 std::fprintf(stderr, "%s\n", buf);
             }
 
+            ctxContig = &s;
+            ctxSeedPos = gp.start - static_cast<size_t>(k);
+            ctxTargetPos = gp.start + gp.len;
             const LadderResult rel = ladder(
                 seed, target, gp.len,
                 gp.len + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(k), minCount, fill[g]);
@@ -769,6 +899,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     const uint32_t shiftR = static_cast<uint32_t>(at.targetPos - targetPos0);
                     const uint32_t expect = gp.len + shiftL + shiftR;
                     ++nAttempts;
+                    ctxSeedPos = at.seedPos;
+                    ctxTargetPos = at.targetPos;
                     const LadderResult r = ladder(
                         at.seed, at.target, expect,
                         expect + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(k),
@@ -840,9 +972,10 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         std::fprintf(stderr, "[gapfill-unspanned] enabled=1 tried=%zu closed=%zu\n",
                      nUnspannedTried.load(), nUnspannedClosed.load());
     if (floor1)
-        std::fprintf(stderr, "[gapfill-floor1] enabled=1 maxFill=%zu voteK=%d tried=%zu closed=%zu vetoed=%zu\n",
+        std::fprintf(stderr, "[gapfill-floor1] enabled=1 maxFill=%zu voteK=%d tried=%zu closed=%zu vetoed=%zu "
+                     "unthreaded=%zu\n",
                      kFloor1MaxFill, kFloor1VoteK, nFloor1Tried.load(), nFloor1Closed.load(),
-                     nFloor1Vetoed.load());
+                     nFloor1Vetoed.load(), nFloor1Unthreaded.load());
     stats.kmersSkippedInputN = nKmersSkippedInputN.load();
     stats.searches = nSearches.load();
     const size_t nWorked = gaps.size() - nThinPool.load();

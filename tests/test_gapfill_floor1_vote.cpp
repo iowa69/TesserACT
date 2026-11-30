@@ -15,6 +15,19 @@
 //   V4  V2 without the flag                      -> gap stays open (the scenario is floor-1 only)
 //   V5  error at 1060: past the stretch only the crossing read covers (31-mers starting
 //       in [1005,1019], i.e. bases up to 1049) -> the walk never uses it, closes correctly
+//
+// A wider hole (no tiled read covers bases [1015,1025)) puts written bases where only crossing
+// reads speak, so the vote has nothing to compare:
+//   V6  the only crossing read comes from a diverged copy elsewhere in the genome (a paralog:
+//       the hole base 1020 plus 960, 975, 1075, 1090 differ) -> fill withheld, since no read
+//       that matches this locus' flanks covers the written bases
+//   V7  a crossing read from this locus with two sequencing errors in its flanks (960, 1075)
+//       -> closes, contig == genome
+//   V8  the contig's own seed tip already carries the paralog's bases (985, 993: the graph had
+//       followed the other copy for a few bases before dying), and the only crossing read is the
+//       paralog's (also 955, 962, 1075, 1090). The fill itself is clean, but the anchors are
+//       checked as well: the fill from the release seed is withheld, and the T11 back-off then
+//       steps past the tip and re-spells it from this locus' reads -> contig == genome
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -48,6 +61,7 @@ std::string rc(const std::string& s) {
     return out;
 }
 std::string mutate(std::string s, size_t pos) {
+    if (pos >= s.size()) { std::fprintf(stderr, "fixture: mutate() past the end\n"); std::exit(2); }
     s[pos] = s[pos] == 'A' ? 'C' : 'A';
     return s;
 }
@@ -85,25 +99,30 @@ constexpr size_t kHoleLeftEnd = 1035, kHoleRightStart = 1015;
 // Tiled FR pairs (100-base reads, 300-base fragments, a fragment every 10 bases), none of whose
 // reads crosses the hole, plus the one crossing pair `cross` (read 1 = genome [950,1100) with
 // the given substitutions, read 2 = the reverse complement of [1250,1350)).
-std::vector<Pair> reads(const std::string& g, const std::vector<size_t>& errors) {
+std::vector<Pair> reads(const std::string& g, const std::vector<size_t>& errors,
+                        size_t holeLeftEnd = kHoleLeftEnd, size_t holeRightStart = kHoleRightStart,
+                        const std::string* mate = nullptr) {
     std::vector<Pair> out;
-    auto clear = [](size_t a, size_t b) { return b <= kHoleLeftEnd || a >= kHoleRightStart; };
+    auto clear = [&](size_t a, size_t b) { return b <= holeLeftEnd || a >= holeRightStart; };
     for (size_t p = 0; p + 300 <= g.size(); p += 10) {
         if (!clear(p, p + 100) || !clear(p + 200, p + 300)) continue;
         out.push_back({g.substr(p, 100), rc(g.substr(p + 200, 100))});
     }
     std::string cross = g.substr(950, 150);
     for (size_t e : errors) cross = mutate(cross, e - 950);
-    out.push_back({cross, rc(g.substr(1250, 100))});
+    out.push_back({cross, mate ? *mate : rc(g.substr(1250, 100))});
     return out;
 }
 
-std::string closeOne(const std::string& g, const std::vector<size_t>& errors, bool floor1) {
+std::string closeOne(const std::string& g, const std::vector<size_t>& errors, bool floor1,
+                     size_t holeLeftEnd = kHoleLeftEnd, size_t holeRightStart = kHoleRightStart,
+                     const std::string* mate = nullptr, const std::vector<size_t>& contigSubs = {}) {
     if (floor1) setenv("TESSERACT_GAPFILL_FLOOR1", "1", 1);
     else unsetenv("TESSERACT_GAPFILL_FLOOR1");
-    const ts::SequenceStore st = store(reads(g, errors));
-    std::vector<std::string> contigs{g.substr(0, kGapStart) + std::string(kGapLen, 'N') +
-                                     g.substr(kGapStart + kGapLen)};
+    const ts::SequenceStore st = store(reads(g, errors, holeLeftEnd, holeRightStart, mate));
+    std::string left = g.substr(0, kGapStart);
+    for (size_t p : contigSubs) left = mutate(left, p);
+    std::vector<std::string> contigs{left + std::string(kGapLen, 'N') + g.substr(kGapStart + kGapLen)};
     ts::closeGaps(contigs, st, 1, 31, 300);
     unsetenv("TESSERACT_GAPFILL_FLOOR1");
     return contigs[0];
@@ -132,6 +151,22 @@ int main() {
 
     const std::string v5 = closeOne(G, {1060}, true);
     check(v5 == G, "V5: an error the walk never uses does not stop a correct fill");
+
+    // Wide hole: no tiled read covers [1015,1025).
+    constexpr size_t kWideLeftEnd = 1015, kWideRightStart = 1025;
+    const std::string elsewhere = dna(100, 777);  // the paralog read's mate lies at the other copy
+    const std::string v6 = closeOne(G, {960, 975, 1020, 1075, 1090}, true, kWideLeftEnd, kWideRightStart,
+                                    &elsewhere);
+    check(v6.find(mutate(G, 1020).substr(1000, 40)) == std::string::npos,
+          "V6: the paralog's base at 1020 is not written into the contig");
+    check(hasN(v6) && v6.size() == G.size(), "V6: the fill is withheld and the gap stays open");
+
+    const std::string v7 = closeOne(G, {960, 1075}, true, kWideLeftEnd, kWideRightStart);
+    check(v7 == G, "V7: a crossing read with two flank errors still closes the gap correctly");
+
+    const std::string v8 = closeOne(G, {955, 962, 985, 993, 1075, 1090}, true, kHoleLeftEnd, kHoleRightStart,
+                                    &elsewhere, {985, 993});
+    check(v8 == G, "V8: a paralog tip in the seed k-mer is not kept; the back-off re-spells it correctly");
 
     std::printf("test_gapfill_floor1_vote: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
