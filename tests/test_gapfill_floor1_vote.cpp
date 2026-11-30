@@ -36,6 +36,10 @@
 //   V11 the crossing read carries a wrong base at 1020; two anchored reads ending at 1029/1030
 //       spell the right base, and one clean unanchored 60-base read repeats the wrong one. The
 //       unanchored read cannot cancel the anchored vote -> fill withheld, wrong base not written
+//   V12 wide hole crossed by no read; two correct reads ([930,1030) and [1003,1103)) overlap by 27
+//       bases inside it, so no 31-mer spans the junction -> gap stays open
+//   V13 V12 with TESSERACT_GAPFILL_MULTIK=1: the 25-word retry walks the 27-base overlap
+//       -> closes, contig == genome
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -80,6 +84,7 @@ using Pair = std::pair<std::string, std::string>;
 struct Extra {
     size_t crossFrom = 950, crossLen = 150;
     std::vector<Pair> pairs;
+    bool multiK = false;   // TESSERACT_GAPFILL_MULTIK, pinned either way (envguard sets every flag to 1)
 };
 
 ts::SequenceStore store(const std::vector<Pair>& pairs) {
@@ -137,12 +142,15 @@ std::string closeOne(const std::string& g, const std::vector<size_t>& errors, bo
                      const Extra* x = nullptr) {
     if (floor1) setenv("TESSERACT_GAPFILL_FLOOR1", "1", 1);
     else unsetenv("TESSERACT_GAPFILL_FLOOR1");
+    if (x && x->multiK) setenv("TESSERACT_GAPFILL_MULTIK", "1", 1);
+    else unsetenv("TESSERACT_GAPFILL_MULTIK");
     const ts::SequenceStore st = store(reads(g, errors, holeLeftEnd, holeRightStart, mate, x));
     std::string left = g.substr(0, kGapStart);
     for (size_t p : contigSubs) left = mutate(left, p);
     std::vector<std::string> contigs{left + std::string(kGapLen, 'N') + g.substr(kGapStart + kGapLen)};
     ts::closeGaps(contigs, st, 1, 31, 300);
     unsetenv("TESSERACT_GAPFILL_FLOOR1");
+    unsetenv("TESSERACT_GAPFILL_MULTIK");
     return contigs[0];
 }
 
@@ -216,6 +224,19 @@ int main() {
         check(v11.find(mutate(G, 1020).substr(1000, 40)) == std::string::npos,
               "V11: the outvoted base at 1020 is not written");
         check(hasN(v11) && v11.size() == G.size(), "V11: the fill is withheld and the gap stays open");
+    }
+
+    // V12/V13: two reads overlapping by 27 bases inside the hole; only a word shorter than 28 joins them.
+    {
+        Extra x;
+        x.crossFrom = 930;
+        x.crossLen = 100;
+        x.pairs.push_back({G.substr(1003, 100), rc(G.substr(1250, 100))});
+        const std::string v12 = closeOne(G, {}, true, kWideLeftEnd, kWideRightStart, nullptr, {}, &x);
+        check(hasN(v12) && v12.size() == G.size(), "V12: a 27-base read overlap is no 31-mer path: gap stays open");
+        x.multiK = true;
+        const std::string v13 = closeOne(G, {}, true, kWideLeftEnd, kWideRightStart, nullptr, {}, &x);
+        check(v13 == G, "V13: the 25-word retry closes it with the genome's bases");
     }
 
     std::printf("test_gapfill_floor1_vote: %d checks, %d failures\n", checks, failures);

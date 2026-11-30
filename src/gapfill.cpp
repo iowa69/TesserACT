@@ -290,6 +290,23 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // corrected reads, crosses them. Accepted only as the single path, from an untruncated
     // search, and no longer than one read can vouch for (kFloor1MaxFill). Default off.
     const bool floor1 = env::on("TESSERACT_GAPFILL_FLOOR1", false);
+    const bool multiK = env::on("TESSERACT_GAPFILL_MULTIK", false);
+    const bool overlapJoin = env::on("TESSERACT_GAPFILL_OVERLAP", false);
+    // TESSERACT_GAPFILL_ORIGINAL: the floor-1 vote and locus check (and so every retry closure)
+    // read the bases as sequenced instead of as corrected. On thin libraries the corrector can
+    // rewrite a read of this locus to a paralog's spelling, and a fill spelled from the paralog then
+    // finds the corrected reads agreeing with it (ACIBAU-48 NODE_974, and the 4 retry fills the
+    // corrected-read checks passed there). Bases below kOriginalMinQ count as unknown.
+    const bool originalEvidence = env::on("TESSERACT_GAPFILL_ORIGINAL", false) && reads.hasOriginalQualities();
+    constexpr int kOriginalMinQ = 10;
+    constexpr size_t kOvlMin = 20;
+    constexpr size_t kOvlExactBelow = 40;   // overlaps shorter than this must match exactly
+    constexpr int kOvlBand = 3;
+    constexpr size_t kOvlPerEdit = 40;
+    constexpr int kOvlUnique = 3;
+    constexpr int kOvlVoteK = 21;
+    std::atomic<size_t> nOvlTried{0}, nOvlJoined{0}, nOvlAmbiguous{0}, nOvlTie{0}, nOvlEdits{0};
+    std::atomic<size_t> nMultiKTried{0}, nMultiKClosed{0}, nMultiKVetoed{0};
     constexpr size_t kFloor1MaxFill = 150;
     // The single floor-1 path is the spelling of the one read that crosses the hole, so a
     // sequencing error in that read becomes a wrong base in the contig (on 19 isolates at
@@ -476,6 +493,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // back-off closure is counted as the release would count it: 1 ambiguous,
     // 2 unspanned, 3 unspanned and out of budget.
     std::vector<uint8_t> backedOff(gaps.size(), 0);
+    std::vector<uint8_t> ovlJoined(gaps.size(), 0);   // TESSERACT_GAPFILL_OVERLAP closures
     std::atomic<size_t> cursor{0};
     std::atomic<size_t> nAmbiguous{0}, nNoPath{0}, nThinPool{0}, nBudget{0};
     std::atomic<size_t> nSeedGone{0}, nTargetGone{0};
@@ -486,6 +504,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     const bool debug = env::present("TESSERACT_GF_DEBUG");
 
     auto solve = [&](int) {
+        int kc = k;   // word length of the attempt in progress (TESSERACT_GAPFILL_MULTIK)
         Local local;
         std::string path;
         // The floor-1 vote's short k-mer counts for the gap being solved, built on first use.
@@ -508,7 +527,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                         uint16_t& c = voteCounts[km];
                         if (c < kCountCeil) ++c;
                     };
-                    if (hadInputN(r)) forEachKmer(reads, r, kFloor1VoteK, count);
+                    if (originalEvidence) forEachKmerOriginal(reads, r, kFloor1VoteK, kOriginalMinQ, count);
+                    else if (hadInputN(r)) forEachKmer(reads, r, kFloor1VoteK, count);
                     else forEachKmerRaw(reads, r, kFloor1VoteK, count);
                 }
                 voteBuilt = true;
@@ -542,7 +562,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         auto floor1LocusOk = [&](const std::string& core, size_t fillLen) -> bool {
             if (fillLen == 0 || ctxContig == nullptr) return true;
             const std::string& s = *ctxContig;
-            const size_t kk = static_cast<size_t>(k);
+            const size_t kk = static_cast<size_t>(kc);
             size_t lb = ctxSeedPos;
             while (lb > 0 && ctxSeedPos - lb < kFloor1CtxFlank && baseCode(s[lb - 1]) >= 0) --lb;
             const size_t rb = ctxTargetPos + kk;
@@ -585,9 +605,14 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 q[0].resize(len);
                 q[1].resize(len);
                 for (uint32_t p = 0; p < len; ++p) {
-                    const int c = reads.rawBaseAt(r, p);
-                    q[0][p] = "ACGT"[c];
-                    q[1][len - 1 - p] = "TGCA"[c];
+                    int c = reads.rawBaseAt(r, p);
+                    if (originalEvidence) {
+                        c = reads.originalBaseAt(r, p);
+                        const int qv = reads.originalQualityAt(r, p);
+                        if (qv >= 0 && qv < kOriginalMinQ) c = -1;
+                    }
+                    q[0][p] = c < 0 ? 'N' : "ACGT"[c];
+                    q[1][len - 1 - p] = c < 0 ? 'N' : "TGCA"[c];
                 }
                 // Best offset over both orientations by exact placement k-mer hits.
                 int bestHits = 0, bestO = 0;
@@ -595,9 +620,12 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 for (int o = 0; o < 2; ++o) {
                     votes.clear();
                     Kmer km = 0;
+                    int valid = 0;
                     for (uint32_t p = 0; p < len; ++p) {
-                        km = pushBack(km, baseCode(q[o][p]), kFloor1PlaceK);
-                        if (p + 1 < pk) continue;
+                        const int b = baseCode(q[o][p]);
+                        if (b < 0) { valid = 0; km = 0; continue; }
+                        km = pushBack(km, b, kFloor1PlaceK);
+                        if (++valid < kFloor1PlaceK) continue;
                         auto it = where.find(km);
                         if (it == where.end() || it->second < 0) continue;
                         const long off = static_cast<long>(it->second) - static_cast<long>(p + 1 - pk);
@@ -614,12 +642,14 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 for (long p = from; p < to; ++p) {
                     if (static_cast<size_t>(p) >= coreFrom && static_cast<size_t>(p) < coreTo) continue;
                     ++flankOverlap;
-                    if (rd[static_cast<size_t>(p - bestOff)] != ctx[static_cast<size_t>(p)]) ++flankMismatch;
+                    const char fb = rd[static_cast<size_t>(p - bestOff)];
+                    if (fb != 'N' && fb != ctx[static_cast<size_t>(p)]) ++flankMismatch;
                 }
                 int coreMismatch = 0;
                 for (long p = std::max<long>(from, static_cast<long>(coreFrom));
                      p < std::min<long>(to, static_cast<long>(coreTo)); ++p) {
-                    if (rd[static_cast<size_t>(p - bestOff)] != ctx[static_cast<size_t>(p)]) ++coreMismatch;
+                    const char cb = rd[static_cast<size_t>(p - bestOff)];
+                    if (cb != 'N' && cb != ctx[static_cast<size_t>(p)]) ++coreMismatch;
                 }
                 const size_t overlap = static_cast<size_t>(to - from);
                 const int mismatch = flankMismatch + coreMismatch;
@@ -645,6 +675,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 for (long p = fa; p < fb; ++p) {
                     const size_t i = static_cast<size_t>(p) - coreFrom;
                     const char b = rd[static_cast<size_t>(p - bestOff)];
+                    if (b == 'N') continue;
                     if (b == ctx[static_cast<size_t>(p)]) {
                         if (lastAgree[i] != frag) { lastAgree[i] = frag; ++agree[i]; }
                     } else {
@@ -659,6 +690,12 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     if (alt[i][c] >= 2 && alt[i][c] > agree[i]) return false;
             }
             return true;
+        };
+        // A retry closure at a shorter word (TESSERACT_GAPFILL_MULTIK) passes the floor-1 checks.
+        auto retryFillOk = [&](const Kmer& sd, const Kmer& tg, const std::string& f) -> bool {
+            const size_t ks = static_cast<size_t>(kc);
+            const std::string core = kmerToString(sd, kc) + f + kmerToString(tg, kc);
+            return floor1VoteOk(core, ks, ks + f.size()) && floor1LocusOk(core, f.size());
         };
         // The floor ladder from `seed` to `target`. `expect` is the length the replaced
         // stretch is predicted to have (the tie-break) and `maxLen` the walk ceiling.
@@ -684,7 +721,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 lowestTried = floors[f];
                 // The estimated gap is only an estimate -- the true distance
                 // can be shorter (the model over-shot) or longer.
-                Walker w{local, k, target, static_cast<uint32_t>(k), maxLen, floors[f], 0, {}};
+                Walker w{local, kc, target, static_cast<uint32_t>(kc), maxLen, floors[f], 0, {}};
                 path.clear();
                 w.walk(seed, path, kCountCeil);
                 ++nSearches;
@@ -726,6 +763,12 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     if (w.truncated && strictBudget) {
                         res.refusedTruncated = true;
                         ++nTruncRefused;
+                    } else if (kc < k && !retryFillOk(seed, target, w.solutions[bestI].seq)) {
+                        // TESSERACT_GAPFILL_MULTIK: a shorter word is shared by more copies of a
+                        // repeat; a retry closure at any floor must pass the floor-1 vote and locus
+                        // check. Unchecked, the k=25/21 retries on ACIBAU-48 (8x) wrote 7 fills with
+                        // 2-3 substitutions in 15 bases that every remapped read contradicts.
+                        ++nMultiKVetoed;
                     } else {
                         fillOut = w.solutions[bestI].seq;
                         res.closed = true;
@@ -736,7 +779,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 break;
             }
             if (floor1 && !res.closed && res.solutions == 0 && lowestTried > 1) {
-                Walker w{local, k, target, static_cast<uint32_t>(k), maxLen, 1, 0, {}};
+                Walker w{local, kc, target, static_cast<uint32_t>(kc), maxLen, 1, 0, {}};
                 path.clear();
                 w.walk(seed, path, kCountCeil);
                 ++nSearches;
@@ -748,8 +791,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 res.capped = w.solutions.size() >= kMaxSolutions;
                 if (w.solutions.size() == 1 && !w.truncated && w.solutions[0].seq.size() <= kFloor1MaxFill) {
                     const std::string& f = w.solutions[0].seq;
-                    const size_t ks = static_cast<size_t>(k);
-                    const std::string core = kmerToString(seed, k) + f + kmerToString(target, k);
+                    const size_t ks = static_cast<size_t>(kc);
+                    const std::string core = kmerToString(seed, kc) + f + kmerToString(target, kc);
                     if (!floor1VoteOk(core, ks, ks + f.size())) {
                         ++nFloor1Vetoed;
                     } else if (!floor1LocusOk(core, f.size())) {
@@ -776,184 +819,346 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             // "unique" path would be an artefact of the abundance floor.
             if (bucket[g].size() < 4 || bucket[g].size() > kMaxRecruits) { ++nThinPool; continue; }
 
-            local.counts.clear();
-            uint64_t recruitedBases = 0;
-            size_t skippedHere = 0;
-            for (uint32_t r : bucket[g]) {
-                recruitedBases += reads.length(r);
-                auto count = [&](const Kmer& km, uint32_t) {
-                    uint16_t& c = local.counts[km];
-                    if (c < kCountCeil) ++c;
-                };
-                if (hadInputN(r)) {
-                    // T27: an input N read as 'A' is a base no read observed; restart the
-                    // window there instead. Correction never masks such a read, so its
-                    // ambiguous positions are exactly its input Ns.
-                    const uint32_t len = reads.length(r);
-                    size_t emitted = 0;
-                    forEachKmer(reads, r, k, [&](const Kmer& km, uint32_t p) { ++emitted; count(km, p); });
-                    const size_t windows = len >= static_cast<uint32_t>(k)
-                                               ? static_cast<size_t>(len) - static_cast<size_t>(k) + 1 : 0;
-                    skippedHere += windows - emitted;
-                } else {
-                    forEachKmerRaw(reads, r, k, count);
-                }
-            }
-            nKmersSkippedInputN += skippedHere;
-
-            // Abundance floor for the local graph. The reads here cover roughly
-            // 2*flank + gap bases, so their depth is knowable, and an error
-            // k-mer sits far below it. Reads from a repeat copy elsewhere in
-            // the genome also land in this pool, which is exactly why the floor
-            // must scale rather than sit at a constant 2.
-            const double span = static_cast<double>(2 * flank + gp.len);
-            const double depth = span > 0 ? static_cast<double>(recruitedBases) / span : 0;
-            const uint16_t minCount = static_cast<uint16_t>(
-                std::max(2.0, std::min(12.0, depth * 0.12)));
-
-            bool ok = false;
-            const Kmer seed = stringToKmer(
-                s.substr(gp.start - static_cast<size_t>(k), static_cast<size_t>(k)), k, ok);
-            if (!ok) { ++nNoPath; continue; }
-            const Kmer target = stringToKmer(
-                s.substr(gp.start + gp.len, static_cast<size_t>(k)), k, ok);
-            if (!ok) { ++nNoPath; continue; }
-
-            // An anchor missing from the pool its own flank recruited means the
-            // recruitment or the floor is wrong, not the data; worth counting
-            // separately from a gap nothing spans.
-            const bool seedLow = local.at(seed, k) < minCount;
-            const bool targetLow = local.at(target, k) < minCount;
-            if (seedLow) ++nSeedGone;
-            if (targetLow) ++nTargetGone;
-            dbgDepth += static_cast<size_t>(depth);
-            dbgFloor += minCount;
-
-            if (debug && g < 12) {
-                char buf[256];
-                int off = std::snprintf(buf, sizeof(buf),
-                    "      [gf] gap%u len=%u reads=%zu depth=%.0f floor=%u seedNext=",
-                    static_cast<unsigned>(g), gp.len, bucket[g].size(), depth,
-                    static_cast<unsigned>(minCount));
-                for (int b = 0; b < 4; ++b)
-                    off += std::snprintf(buf + off, sizeof(buf) - off, "%u,",
-                                         static_cast<unsigned>(local.at(pushBack(seed, b, k), k)));
-                std::snprintf(buf + off, sizeof(buf) - off, " seedCnt=%u tgtCnt=%u",
-                              static_cast<unsigned>(local.at(seed, k)),
-                              static_cast<unsigned>(local.at(target, k)));
-                std::fprintf(stderr, "%s\n", buf);
-            }
-
-            ctxContig = &s;
-            ctxSeedPos = gp.start - static_cast<size_t>(k);
-            ctxTargetPos = gp.start + gp.len;
-            const LadderResult rel = ladder(
-                seed, target, gp.len,
-                gp.len + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(k), minCount, fill[g]);
-            if (rel.truncated) ++nTruncated;
-            if (rel.capped) ++nCapped;
-            if (rel.closed) {
-                closed[g] = 1;
-                repStart[g] = gp.start;
-                repLen[g] = gp.len;
-            }
-
-            // T11 (TESSERACT_FIX_GAPFILL_BACKOFF=<B>): tried only where the release anchors
-            // left the gap open and an anchor is below the floor, so every release closure
-            // stays exactly as it was. A flank tip the reads were already thinning out over
-            // is often spelled by a couple of reads only; when it is not what the deeper
-            // reads spell, no walk from it reaches the other side. The moved anchor is a
-            // supported flank k-mer at most B bases from the gap, inside the recruited flank
-            // window and never across an N. Branch points -- a supported k-mer with a
-            // supported successor that leaves the contig -- are tried first, nearest first,
-            // then the other supported k-mers: the first supported k-mer is often where the
-            // tip joins a paralog, and a walk from there follows the paralog. A closure
-            // re-spells the stepped-over tip bases from the same local reads, with the ladder
-            // and the dominance rule unchanged; the first closure wins.
-            const bool unspannedTry = backoffUnspanned && !seedLow && !targetLow && rel.solutions == 0;
-            if (!closed[g] && unspannedTry && backoff > 0 && !rel.refusedTruncated) ++nUnspannedTried;
-            if (!closed[g] && backoff > 0 && !rel.refusedTruncated && (seedLow || targetLow || unspannedTry)) {
-                const size_t ls = gp.start > static_cast<uint32_t>(flank)
-                                      ? gp.start - static_cast<uint32_t>(flank) : 0;
-                const size_t re = std::min(s.size(), static_cast<size_t>(gp.start + gp.len + flank));
-                const size_t seedPos0 = gp.start - static_cast<size_t>(k);
-                const size_t targetPos0 = gp.start + gp.len;
-                struct Anchor { size_t pos; Kmer km; bool branch; };
-                auto order = [](std::vector<Anchor>& v) {
-                    std::stable_sort(v.begin(), v.end(), [](const Anchor& a, const Anchor& b) {
-                        return a.branch && !b.branch;
-                    });
-                    if (v.size() > kBackoffCandidatesPerSide) v.resize(kBackoffCandidatesPerSide);
-                };
-                std::vector<Anchor> seedC, targetC;
-                if (seedLow || unspannedTry) {
-                    for (int j = 1; j <= backoff; ++j) {
-                        if (seedPos0 < static_cast<size_t>(j)) break;
-                        const size_t pos = seedPos0 - static_cast<size_t>(j);
-                        if (pos < ls || baseCode(s[pos]) < 0) break;
-                        bool okk = false;
-                        const Kmer km = stringToKmer(s.substr(pos, static_cast<size_t>(k)), k, okk);
-                        if (!okk) break;
-                        if (local.at(km, k) < minCount) continue;
-                        const int next = baseCode(s[pos + static_cast<size_t>(k)]);
-                        bool branch = false;
-                        for (int b = 0; b < 4 && !branch; ++b)
-                            if (b != next && local.at(pushBack(km, b, k), k) >= minCount) branch = true;
-                        seedC.push_back({pos, km, branch});
+            // One attempt at word length kAt: count the pool, read the anchors, run the ladder and the
+            // back-off. False when an anchor could not be read (the release counts that as no path).
+            auto attempt = [&](int kAt, LadderResult& relOut) -> bool {
+                kc = kAt;
+                local.counts.clear();
+                uint64_t recruitedBases = 0;
+                size_t skippedHere = 0;
+                for (uint32_t r : bucket[g]) {
+                    recruitedBases += reads.length(r);
+                    auto count = [&](const Kmer& km, uint32_t) {
+                        uint16_t& c = local.counts[km];
+                        if (c < kCountCeil) ++c;
+                    };
+                    if (hadInputN(r)) {
+                        // T27: an input N read as 'A' is a base no read observed; restart the
+                        // window there instead. Correction never masks such a read, so its
+                        // ambiguous positions are exactly its input Ns.
+                        const uint32_t len = reads.length(r);
+                        size_t emitted = 0;
+                        forEachKmer(reads, r, kc, [&](const Kmer& km, uint32_t p) { ++emitted; count(km, p); });
+                        const size_t windows = len >= static_cast<uint32_t>(kc)
+                                                   ? static_cast<size_t>(len) - static_cast<size_t>(kc) + 1 : 0;
+                        skippedHere += windows - emitted;
+                    } else {
+                        forEachKmerRaw(reads, r, kc, count);
                     }
-                    order(seedC);
                 }
-                if (targetLow || unspannedTry) {
-                    for (int j = 1; j <= backoff; ++j) {
-                        const size_t pos = targetPos0 + static_cast<size_t>(j);
-                        if (pos + static_cast<size_t>(k) > re) break;
-                        if (baseCode(s[pos + static_cast<size_t>(k) - 1]) < 0) break;
-                        bool okk = false;
-                        const Kmer km = stringToKmer(s.substr(pos, static_cast<size_t>(k)), k, okk);
-                        if (!okk) break;
-                        if (local.at(km, k) < minCount) continue;
-                        const int prev = baseCode(s[pos - 1]);
-                        bool branch = false;
-                        for (int b = 0; b < 4 && !branch; ++b)
-                            if (b != prev && local.at(pushFront(km, b, k), k) >= minCount) branch = true;
-                        targetC.push_back({pos, km, branch});
-                    }
-                    order(targetC);
-                }
-                if (!seedC.empty()) ++nSeedBackedOff;
-                if (!targetC.empty()) ++nTargetBackedOff;
+                nKmersSkippedInputN += skippedHere;
 
-                struct Attempt { size_t seedPos; Kmer seed; size_t targetPos; Kmer target; };
-                std::vector<Attempt> attempts;
-                for (const Anchor& a : seedC) attempts.push_back({a.pos, a.km, targetPos0, target});
-                for (const Anchor& a : targetC) attempts.push_back({seedPos0, seed, a.pos, a.km});
-                if (!seedC.empty() && !targetC.empty())
-                    attempts.push_back({seedC.front().pos, seedC.front().km, targetC.front().pos,
-                                        targetC.front().km});
-                long long spent = 0;
-                for (const Attempt& at : attempts) {
-                    if (spent > kBackoffExpansionBudget) break;
-                    const uint32_t shiftL = static_cast<uint32_t>(seedPos0 - at.seedPos);
-                    const uint32_t shiftR = static_cast<uint32_t>(at.targetPos - targetPos0);
-                    const uint32_t expect = gp.len + shiftL + shiftR;
-                    ++nAttempts;
-                    ctxSeedPos = at.seedPos;
-                    ctxTargetPos = at.targetPos;
-                    const LadderResult r = ladder(
-                        at.seed, at.target, expect,
-                        expect + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(k),
-                        minCount, fill[g]);
-                    spent += r.totalExpansions;
-                    if (r.closed) {
+                // Abundance floor for the local graph. The reads here cover roughly
+                // 2*flank + gap bases, so their depth is knowable, and an error
+                // k-mer sits far below it. Reads from a repeat copy elsewhere in
+                // the genome also land in this pool, which is exactly why the floor
+                // must scale rather than sit at a constant 2.
+                const double span = static_cast<double>(2 * flank + gp.len);
+                const double depth = span > 0 ? static_cast<double>(recruitedBases) / span : 0;
+                const uint16_t minCount = static_cast<uint16_t>(
+                    std::max(2.0, std::min(12.0, depth * 0.12)));
+
+                bool ok = false;
+                const Kmer seed = stringToKmer(
+                    s.substr(gp.start - static_cast<size_t>(kc), static_cast<size_t>(kc)), kc, ok);
+                if (!ok) return false;
+                const Kmer target = stringToKmer(
+                    s.substr(gp.start + gp.len, static_cast<size_t>(kc)), kc, ok);
+                if (!ok) return false;
+
+                // An anchor missing from the pool its own flank recruited means the
+                // recruitment or the floor is wrong, not the data; worth counting
+                // separately from a gap nothing spans.
+                const bool seedLow = local.at(seed, kc) < minCount;
+                const bool targetLow = local.at(target, kc) < minCount;
+                if (seedLow) ++nSeedGone;
+                if (targetLow) ++nTargetGone;
+                dbgDepth += static_cast<size_t>(depth);
+                dbgFloor += minCount;
+
+                if (debug && g < 12) {
+                    char buf[256];
+                    int off = std::snprintf(buf, sizeof(buf),
+                        "      [gf] gap%u len=%u reads=%zu depth=%.0f floor=%u seedNext=",
+                        static_cast<unsigned>(g), gp.len, bucket[g].size(), depth,
+                        static_cast<unsigned>(minCount));
+                    for (int b = 0; b < 4; ++b)
+                        off += std::snprintf(buf + off, sizeof(buf) - off, "%u,",
+                                             static_cast<unsigned>(local.at(pushBack(seed, b, kc), kc)));
+                    std::snprintf(buf + off, sizeof(buf) - off, " seedCnt=%u tgtCnt=%u",
+                                  static_cast<unsigned>(local.at(seed, kc)),
+                                  static_cast<unsigned>(local.at(target, kc)));
+                    std::fprintf(stderr, "%s\n", buf);
+                }
+
+                ctxContig = &s;
+                ctxSeedPos = gp.start - static_cast<size_t>(kc);
+                ctxTargetPos = gp.start + gp.len;
+                relOut = ladder(
+                    seed, target, gp.len,
+                    gp.len + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(kc), minCount, fill[g]);
+                if (relOut.truncated) ++nTruncated;
+                if (relOut.capped) ++nCapped;
+                if (relOut.closed) {
+                    closed[g] = 1;
+                    repStart[g] = gp.start;
+                    repLen[g] = gp.len;
+                }
+
+                // T11 (TESSERACT_FIX_GAPFILL_BACKOFF=<B>): tried only where the release anchors
+                // left the gap open and an anchor is below the floor, so every release closure
+                // stays exactly as it was. A flank tip the reads were already thinning out over
+                // is often spelled by a couple of reads only; when it is not what the deeper
+                // reads spell, no walk from it reaches the other side. The moved anchor is a
+                // supported flank k-mer at most B bases from the gap, inside the recruited flank
+                // window and never across an N. Branch points -- a supported k-mer with a
+                // supported successor that leaves the contig -- are tried first, nearest first,
+                // then the other supported k-mers: the first supported k-mer is often where the
+                // tip joins a paralog, and a walk from there follows the paralog. A closure
+                // re-spells the stepped-over tip bases from the same local reads, with the ladder
+                // and the dominance rule unchanged; the first closure wins.
+                const bool unspannedTry = backoffUnspanned && !seedLow && !targetLow && relOut.solutions == 0;
+                if (!closed[g] && unspannedTry && backoff > 0 && !relOut.refusedTruncated) ++nUnspannedTried;
+                if (!closed[g] && backoff > 0 && !relOut.refusedTruncated && (seedLow || targetLow || unspannedTry)) {
+                    const size_t ls = gp.start > static_cast<uint32_t>(flank)
+                                          ? gp.start - static_cast<uint32_t>(flank) : 0;
+                    const size_t re = std::min(s.size(), static_cast<size_t>(gp.start + gp.len + flank));
+                    const size_t seedPos0 = gp.start - static_cast<size_t>(kc);
+                    const size_t targetPos0 = gp.start + gp.len;
+                    struct Anchor { size_t pos; Kmer km; bool branch; };
+                    auto order = [](std::vector<Anchor>& v) {
+                        std::stable_sort(v.begin(), v.end(), [](const Anchor& a, const Anchor& b) {
+                            return a.branch && !b.branch;
+                        });
+                        if (v.size() > kBackoffCandidatesPerSide) v.resize(kBackoffCandidatesPerSide);
+                    };
+                    std::vector<Anchor> seedC, targetC;
+                    if (seedLow || unspannedTry) {
+                        for (int j = 1; j <= backoff; ++j) {
+                            if (seedPos0 < static_cast<size_t>(j)) break;
+                            const size_t pos = seedPos0 - static_cast<size_t>(j);
+                            if (pos < ls || baseCode(s[pos]) < 0) break;
+                            bool okk = false;
+                            const Kmer km = stringToKmer(s.substr(pos, static_cast<size_t>(kc)), kc, okk);
+                            if (!okk) break;
+                            if (local.at(km, kc) < minCount) continue;
+                            const int next = baseCode(s[pos + static_cast<size_t>(kc)]);
+                            bool branch = false;
+                            for (int b = 0; b < 4 && !branch; ++b)
+                                if (b != next && local.at(pushBack(km, b, kc), kc) >= minCount) branch = true;
+                            seedC.push_back({pos, km, branch});
+                        }
+                        order(seedC);
+                    }
+                    if (targetLow || unspannedTry) {
+                        for (int j = 1; j <= backoff; ++j) {
+                            const size_t pos = targetPos0 + static_cast<size_t>(j);
+                            if (pos + static_cast<size_t>(kc) > re) break;
+                            if (baseCode(s[pos + static_cast<size_t>(kc) - 1]) < 0) break;
+                            bool okk = false;
+                            const Kmer km = stringToKmer(s.substr(pos, static_cast<size_t>(kc)), kc, okk);
+                            if (!okk) break;
+                            if (local.at(km, kc) < minCount) continue;
+                            const int prev = baseCode(s[pos - 1]);
+                            bool branch = false;
+                            for (int b = 0; b < 4 && !branch; ++b)
+                                if (b != prev && local.at(pushFront(km, b, kc), kc) >= minCount) branch = true;
+                            targetC.push_back({pos, km, branch});
+                        }
+                        order(targetC);
+                    }
+                    if (!seedC.empty()) ++nSeedBackedOff;
+                    if (!targetC.empty()) ++nTargetBackedOff;
+
+                    struct Attempt { size_t seedPos; Kmer seed; size_t targetPos; Kmer target; };
+                    std::vector<Attempt> attempts;
+                    for (const Anchor& a : seedC) attempts.push_back({a.pos, a.km, targetPos0, target});
+                    for (const Anchor& a : targetC) attempts.push_back({seedPos0, seed, a.pos, a.km});
+                    if (!seedC.empty() && !targetC.empty())
+                        attempts.push_back({seedC.front().pos, seedC.front().km, targetC.front().pos,
+                                            targetC.front().km});
+                    long long spent = 0;
+                    for (const Attempt& at : attempts) {
+                        if (spent > kBackoffExpansionBudget) break;
+                        const uint32_t shiftL = static_cast<uint32_t>(seedPos0 - at.seedPos);
+                        const uint32_t shiftR = static_cast<uint32_t>(at.targetPos - targetPos0);
+                        const uint32_t expect = gp.len + shiftL + shiftR;
+                        ++nAttempts;
+                        ctxSeedPos = at.seedPos;
+                        ctxTargetPos = at.targetPos;
+                        const LadderResult r = ladder(
+                            at.seed, at.target, expect,
+                            expect + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(kc),
+                            minCount, fill[g]);
+                        spent += r.totalExpansions;
+                        if (r.closed) {
+                            closed[g] = 1;
+                            repStart[g] = static_cast<uint32_t>(at.seedPos) + static_cast<uint32_t>(kc);
+                            repLen[g] = expect;
+                            backedOff[g] = relOut.solutions > 0 ? 1 : (relOut.expansions > kMaxExpansions ? 3 : 2);
+                            if (unspannedTry) ++nUnspannedClosed;
+                            break;
+                        }
+                        // A strict-budget refusal is ambiguity; no other anchor overrides it.
+                        if (r.refusedTruncated) break;
+                    }
+                }
+                return true;
+            };
+            LadderResult rel;
+            if (!attempt(k, rel)) { ++nNoPath; continue; }
+            // TESSERACT_GAPFILL_MULTIK: a gap the k-word ladder and back-off left open is tried again
+            // at 25 and 21. On 19 A. baumannii isolates at 8-20x, 183 pair-linked gaps of <= 500 bases
+            // that SPAdes spans had an unbroken chain of raw-read 31-mers across them in 91 cases,
+            // of 25-mers in 132 and of 21-mers in 146: at thin coverage the reads overlapping inside
+            // the hole often overlap by less than 31 bases. Each shorter attempt runs the same
+            // ladder, dominance rule, floor-1 vote and locus check; the release attempt and its
+            // counters are unchanged, and the gap is counted as the release attempt left it.
+            if (multiK && !closed[g]) {
+                for (const int kAlt : {25, 21}) {
+                    if (kAlt >= k) continue;
+                    LadderResult r2;
+                    ++nMultiKTried;
+                    if (attempt(kAlt, r2) && closed[g]) { ++nMultiKClosed; break; }
+                }
+                kc = k;
+            }
+            // TESSERACT_GAPFILL_OVERLAP: a pair-linked gap whose two sides in fact overlap cannot be
+            // walked (the target k-mer lies behind the seed), and the exact-overlap closers miss it
+            // when one side carries an error inside the overlap. On 19 A. baumannii isolates at
+            // 8-20x, 80 linked gaps SPAdes spans were such overlaps: 52 with 1-5 edits, mostly one
+            // indel beside a homopolymer near a contig tip. The suffix of the left side and the
+            // prefix of the right are aligned (banded, kOvlBand indels); the join needs an overlap
+            // of >= kOvlMin bases, exact below kOvlExactBelow (the layout has often already cut
+            // k-1 bases off one side, leaving 20-40 overlapping bases) and otherwise with at most
+            // 1 + overlap/kOvlPerEdit edits, and no other overlap
+            // length within kOvlUnique edits of it (a tandem repeat offers several). Each block of
+            // disagreement is spelled as the recruited reads spell it (the higher minimum 21-mer
+            // count across the block); a tie or no read support leaves the gap open.
+            if (overlapJoin && !closed[g]) {
+                ++nOvlTried;
+                const size_t rBeg = gp.start + gp.len;
+                size_t lClean = 0, rClean = 0;
+                const size_t W = static_cast<size_t>(flank);
+                while (lClean < W && lClean < gp.start && baseCode(s[gp.start - 1 - lClean]) >= 0) ++lClean;
+                while (rClean < W && rBeg + rClean < s.size() && baseCode(s[rBeg + rClean]) >= 0) ++rClean;
+                const int D = kOvlBand;
+                const int BW = 2 * D + 1;
+                const int INF = 1 << 28;
+                std::vector<int> dp, best(lClean + 1, INF), bestJ(lClean + 1, -1);
+                auto align = [&](size_t a, std::vector<int>& cell) -> void {
+                    const size_t ylen = std::min(rClean, a + static_cast<size_t>(D));
+                    cell.assign((a + 1) * static_cast<size_t>(BW), INF);
+                    auto at = [&](size_t i, long j) -> int& { return cell[i * BW + static_cast<size_t>(j - static_cast<long>(i) + D)]; };
+                    for (size_t i = 0; i <= a; ++i) {
+                        for (long j = static_cast<long>(i) - D; j <= static_cast<long>(i) + D; ++j) {
+                            if (j < 0 || j > static_cast<long>(ylen)) continue;
+                            if (i == 0) { at(0, j) = static_cast<int>(j); continue; }
+                            int v = INF;
+                            if (j == 0) v = static_cast<int>(i);
+                            else {
+                                const char x = s[gp.start - a + i - 1], y = s[rBeg + static_cast<size_t>(j) - 1];
+                                if (j - 1 >= static_cast<long>(i) - 1 - D) v = std::min(v, at(i - 1, j - 1) + (x != y));
+                                if (j - 1 >= static_cast<long>(i) - D) v = std::min(v, at(i, j - 1) + 1);
+                            }
+                            if (j <= static_cast<long>(i) - 1 + D) v = std::min(v, at(i - 1, j) + 1);
+                            at(i, j) = v;
+                        }
+                    }
+                };
+                for (size_t a = kOvlMin; a <= lClean; ++a) {
+                    if (a > rClean + static_cast<size_t>(D)) break;
+                    align(a, dp);
+                    const size_t ylen = std::min(rClean, a + static_cast<size_t>(D));
+                    for (long j = static_cast<long>(a) - D; j <= static_cast<long>(a) + D; ++j) {
+                        if (j < 0 || j > static_cast<long>(ylen)) continue;
+                        const int v = dp[a * BW + static_cast<size_t>(j - static_cast<long>(a) + D)];
+                        if (v < best[a]) { best[a] = v; bestJ[a] = static_cast<int>(j); }
+                    }
+                }
+                size_t aStar = 0;
+                for (size_t a = kOvlMin; a <= lClean; ++a)
+                    if (best[a] < INF && (aStar == 0 || best[a] < best[aStar] || (best[a] == best[aStar] && a > aStar))) aStar = a;
+                bool ok = aStar > 0 && best[aStar] <= (aStar < kOvlExactBelow ? 0 : 1 + static_cast<int>(aStar / kOvlPerEdit));
+                if (ok) {
+                    for (size_t a = kOvlMin; a <= lClean && ok; ++a)
+                        if ((a + 2 * D < aStar || a > aStar + 2 * D) && best[a] <= best[aStar] + kOvlUnique) ok = false;
+                    if (!ok) ++nOvlAmbiguous;
+                }
+                if (ok) {
+                    // traceback of the chosen alignment into columns (x, y; '-' for a gap)
+                    align(aStar, dp);
+                    auto at = [&](size_t i, long j) -> int { return dp[i * BW + static_cast<size_t>(j - static_cast<long>(i) + D)]; };
+                    std::string cx, cy;
+                    size_t i = aStar; long j = bestJ[aStar];
+                    while (i > 0 || j > 0) {
+                        const int v = at(i, j);
+                        if (i > 0 && j > 0 && j - 1 >= static_cast<long>(i) - 1 - D &&
+                            at(i - 1, j - 1) + (s[gp.start - aStar + i - 1] != s[rBeg + static_cast<size_t>(j) - 1]) == v) {
+                            cx += s[gp.start - aStar + i - 1]; cy += s[rBeg + static_cast<size_t>(j) - 1]; --i; --j;
+                        } else if (j > 0 && j - 1 >= static_cast<long>(i) - D && at(i, j - 1) + 1 == v) {
+                            cx += '-'; cy += s[rBeg + static_cast<size_t>(j) - 1]; --j;
+                        } else {
+                            cx += s[gp.start - aStar + i - 1]; cy += '-'; --i;
+                        }
+                    }
+                    std::reverse(cx.begin(), cx.end());
+                    std::reverse(cy.begin(), cy.end());
+                    // 21-mer counts of the recruited reads
+                    std::unordered_map<Kmer, uint16_t, KmerHasher> c21;
+                    for (uint32_t r : bucket[g]) {
+                        auto count = [&](const Kmer& km, uint32_t) { uint16_t& c = c21[km]; if (c < kCountCeil) ++c; };
+                        if (hadInputN(r)) forEachKmer(reads, r, kOvlVoteK, count);
+                        else forEachKmerRaw(reads, r, kOvlVoteK, count);
+                    }
+                    auto minCount = [&](const std::string& t) -> uint16_t {
+                        uint16_t m = UINT16_MAX;
+                        for (size_t p = 0; p + kOvlVoteK <= t.size(); ++p) {
+                            bool okk = false;
+                            const Kmer km = stringToKmer(t.substr(p, kOvlVoteK), kOvlVoteK, okk);
+                            if (!okk) return 0;
+                            auto it = c21.find(canonical(km, kOvlVoteK));
+                            m = std::min<uint16_t>(m, it == c21.end() ? 0 : it->second);
+                        }
+                        return m == UINT16_MAX ? 0 : m;
+                    };
+                    // blocks of disagreeing columns, merged when fewer than kOvlVoteK columns apart
+                    std::vector<std::pair<size_t, size_t>> blocks;
+                    for (size_t c = 0; c < cx.size(); ++c) {
+                        if (cx[c] == cy[c]) continue;
+                        if (!blocks.empty() && c - blocks.back().second < static_cast<size_t>(kOvlVoteK)) blocks.back().second = c + 1;
+                        else blocks.push_back({c, c + 1});
+                    }
+                    const std::string pre = s.substr(gp.start - aStar - std::min<size_t>(gp.start - aStar, kOvlVoteK), std::min<size_t>(gp.start - aStar, kOvlVoteK));
+                    const size_t yEnd = rBeg + static_cast<size_t>(bestJ[aStar]);
+                    const std::string post = s.substr(yEnd, std::min<size_t>(s.size() - yEnd, kOvlVoteK));
+                    std::string out = pre;   // consensus so far, with a context prefix that is cut off later
+                    size_t c = 0;
+                    for (const auto& bk : blocks) {
+                        for (; c < bk.first; ++c) out += cx[c];
+                        std::string vx, vy;
+                        for (size_t q = bk.first; q < bk.second; ++q) { if (cx[q] != '-') vx += cx[q]; if (cy[q] != '-') vy += cy[q]; }
+                        std::string after;
+                        for (size_t q = bk.second; q < cx.size() && after.size() < static_cast<size_t>(kOvlVoteK) - 1; ++q) after += cx[q] == '-' ? cy[q] : cx[q];
+                        if (after.size() < static_cast<size_t>(kOvlVoteK) - 1) after += post.substr(0, kOvlVoteK - 1 - after.size());
+                        const std::string before = out.substr(out.size() - std::min<size_t>(out.size(), kOvlVoteK - 1));
+                        const uint16_t sx = minCount(before + vx + after), sy = minCount(before + vy + after);
+                        if (sx == sy || std::max(sx, sy) == 0) { ok = false; ++nOvlTie; break; }
+                        out += sx > sy ? vx : vy;
+                        c = bk.second;
+                    }
+                    if (ok) {
+                        for (; c < cx.size(); ++c) out += cx[c] == '-' ? cy[c] : cx[c];
+                        // columns outside blocks match, so '-' cannot occur there; drop the context prefix
+                        fill[g] = out.substr(pre.size());
+                        repStart[g] = static_cast<uint32_t>(gp.start - aStar);
+                        repLen[g] = static_cast<uint32_t>(aStar + gp.len + static_cast<size_t>(bestJ[aStar]));
                         closed[g] = 1;
-                        repStart[g] = static_cast<uint32_t>(at.seedPos) + static_cast<uint32_t>(k);
-                        repLen[g] = expect;
-                        backedOff[g] = rel.solutions > 0 ? 1 : (rel.expansions > kMaxExpansions ? 3 : 2);
-                        if (unspannedTry) ++nUnspannedClosed;
-                        break;
+                        ovlJoined[g] = 1;
+                        backedOff[g] = rel.solutions > 0 ? 1 : 2;   // so a clash with a release closure drops this one
+                        ++nOvlJoined;
+                        nOvlEdits += static_cast<size_t>(best[aStar]);
                     }
-                    // A strict-budget refusal is ambiguity; no other anchor overrides it.
-                    if (r.refusedTruncated) break;
                 }
             }
 
@@ -984,6 +1189,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         for (size_t gi = 0; gi < gaps.size(); ++gi) {
             if (!closed[gi] || reps[gi].closed) continue;
             closed[gi] = 0;
+            if (ovlJoined[gi]) { ovlJoined[gi] = 0; --nOvlJoined; }
             if (backedOff[gi] == 1) ++nAmbiguous;
             else {
                 ++nNoPath;
@@ -1014,6 +1220,12 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                      "unthreaded=%zu\n",
                      kFloor1MaxFill, kFloor1VoteK, nFloor1Tried.load(), nFloor1Closed.load(),
                      nFloor1Vetoed.load(), nFloor1Unthreaded.load());
+    if (overlapJoin)   // printed only when the flag is on
+        std::fprintf(stderr, "[gapfill-overlap] enabled=1 minOverlap=%zu tried=%zu joined=%zu ambiguous=%zu tie=%zu edits=%zu\n",
+                     kOvlMin, nOvlTried.load(), nOvlJoined.load(), nOvlAmbiguous.load(), nOvlTie.load(), nOvlEdits.load());
+    if (multiK)   // printed only when the flag is on, so default logs are unchanged
+        std::fprintf(stderr, "[gapfill-multik] enabled=1 ks=25,21 tried=%zu closed=%zu vetoed=%zu\n",
+                     nMultiKTried.load(), nMultiKClosed.load(), nMultiKVetoed.load());
     stats.kmersSkippedInputN = nKmersSkippedInputN.load();
     stats.searches = nSearches.load();
     const size_t nWorked = gaps.size() - nThinPool.load();
@@ -1029,7 +1241,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         ++stats.gapsClosed;
         stats.nBasesRemoved += gp.len;
         stats.basesInserted += fill[gi].size();
-        if (backedOff[gi]) {
+        if (backedOff[gi] && !ovlJoined[gi]) {
             stats.trimmedBp += repLen[gi] - gp.len;
             ++stats.closedAfterBackoff;
         }

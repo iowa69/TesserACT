@@ -218,6 +218,24 @@ inline void forEachKmerRaw(const SequenceStore& store, size_t read, int k, Fn&& 
     }
 }
 
+// As forEachKmer, over the bases as sequenced (before correction) when the store retained
+// them. An ambiguous input base or one below `minQ` (when qualities exist) restarts the window.
+template <typename Fn>
+inline void forEachKmerOriginal(const SequenceStore& store, size_t read, int k, int minQ, Fn&& fn) {
+    const uint32_t len = store.length(read);
+    if (len < static_cast<uint32_t>(k)) return;
+    Kmer fwd = 0, rc = 0;
+    int valid = 0;
+    for (uint32_t p = 0; p < len; ++p) {
+        const int c = store.originalBaseAt(read, p);
+        const int q = store.originalQualityAt(read, p);
+        if (c < 0 || (q >= 0 && q < minQ)) { valid = 0; fwd = 0; rc = 0; continue; }
+        fwd = pushBack(fwd, c, k);
+        rc = pushFrontRc(rc, c, k);
+        if (++valid >= k) fn(fwd < rc ? fwd : rc, p + 1 - static_cast<uint32_t>(k));
+    }
+}
+
 // Writes contigs to a FASTA file with standard line wrapping.
 bool writeFasta(const std::string& path, const std::vector<std::string>& seqs,
                 const std::vector<std::string>& names, int lineWidth, std::string& error);

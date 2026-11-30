@@ -61,6 +61,9 @@ const Spec kTable[] = {
     I("TESSERACT_GAPCLOSE_STUB_MIN", 0, kIntMax),            // size_t, min overlap after shedding
     K("TESSERACT_GAPFILL_BACKOFF_UNSPANNED", Kind::Switch),  // gapfill.cpp: T11 for unspanned gaps
     K("TESSERACT_GAPFILL_FLOOR1", Kind::Switch),             // gapfill.cpp: unique-path floor-1 fallback
+    K("TESSERACT_GAPFILL_MULTIK", Kind::Switch),             // gapfill.cpp: retry open gaps at k=25,21
+    K("TESSERACT_GAPFILL_OVERLAP", Kind::Switch),            // gapfill.cpp: join linked gaps whose sides overlap inexactly
+    K("TESSERACT_GAPFILL_ORIGINAL", Kind::Switch),           // gapfill.cpp/seqio.cpp: floor-1 checks read uncorrected bases
     K("TESSERACT_GAP_ORIENTED", Kind::Binary),
     K("TESSERACT_GAP_SEQUENCE_COMPETITION", Kind::Binary),
     // read correction, coverage and polishing
