@@ -1,5 +1,6 @@
 #include "seqio.h"
 #include "polish_quality.h"
+#include "defaults.h"
 
 #include <zlib.h>
 
@@ -431,7 +432,7 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
     loadStats_ = LoadStats();
     // TESSERACT_GAPFILL_ORIGINAL: the gap filler's floor-1 checks read the bases as sequenced.
     // Retaining them does not change polishing, which uses them only under its own flag.
-    const bool retainOriginalQuality = quality_consensus::enabled() || env::on("TESSERACT_GAPFILL_ORIGINAL", false);
+    const bool retainOriginalQuality = quality_consensus::enabled() || defaults::gapfillOriginal();
 
     std::vector<FileSlot> slots;
     std::vector<LibPlan> plans;
@@ -727,6 +728,13 @@ void SequenceStore::decode(size_t read, std::string& out) const {
         }
         out[p] = codeBase(static_cast<int>((data_[bit >> 5] >> ((bit & 31) * 2)) & 3));
     }
+}
+
+void SequenceStore::dropOriginals() {
+    std::vector<uint64_t>().swap(originalData_);
+    std::vector<uint64_t>().swap(originalAmbiguous_);
+    std::vector<uint8_t>().swap(originalQualities_);
+    originalQualitiesRetained_ = false;
 }
 
 void SequenceStore::setBase(size_t read, uint32_t pos, int code) {

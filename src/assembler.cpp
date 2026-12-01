@@ -2,6 +2,7 @@
 #include <set>
 #include "assembler.h"
 #include "defaults.h"
+#include "polish_quality.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1066,6 +1067,22 @@ bool Assembler::run(std::string& error) {
                          qc_.readDepth, qc_.genomeSize / 1e6, qc_.errorRate * 100.0,
                          qc_.insertPeak, qc_.spectrumReliable ? "" : "  [spectrum flagged unreliable]");
         }
+    }
+
+    // TESSERACT_GAPFILL_ORIGINAL (opt-in, src/defaults.h): the gap filler's floor-1 checks read the
+    // reads as sequenced, which needs a copy of every read taken before correction. Those paths matter
+    // on thin libraries; on a deep one the copy would only cost memory (805 MB at 217x on a 2.7 Mb
+    // genome), so it is dropped here, before the first k-mer is counted, when the estimated depth
+    // exceeds kOriginalMaxDepth. The estimate is the QC report's depth when one was given, else
+    // the loaded bases over 5 Mb (the engine has no genome size of its own). The quality-aware
+    // polisher, when on, keeps the copy regardless.
+    if (reads_.hasOriginalQualities() && !quality_consensus::enabled()) {
+        const bool fromQc = !opt_.qcPath.empty() && qc_.readDepth > 0;
+        const double depth = fromQc ? qc_.readDepth : static_cast<double>(reads_.totalBases()) / 5e6;
+        const bool keep = depth <= defaults::kOriginalMaxDepth;
+        if (!keep) reads_.dropOriginals();
+        std::fprintf(stderr, "[gapfill-original] depth=%.1f source=%s max=%.0f kept=%d\n", depth,
+                     fromQc ? "qc" : "bases/5Mb", defaults::kOriginalMaxDepth, keep ? 1 : 0);
     }
 
     const std::vector<int> ladder = resolveKLadder();

@@ -108,6 +108,11 @@ Closed closeWith(const std::vector<std::string>& contigs, const ts::SequenceStor
                  const char* backoff, int flank = 300) {
     if (backoff) setenv("TESSERACT_GAPFILL_BACKOFF", backoff, 1);
     else unsetenv("TESSERACT_GAPFILL_BACKOFF");
+    // This file tests T11 as released; the 1.7.0 gap-filler defaults (unspanned back-off,
+    // floor 1, shorter-word retry, overlap join) are pinned off so they cannot close its gaps.
+    for (const char* f : {"TESSERACT_GAPFILL_BACKOFF_UNSPANNED", "TESSERACT_GAPFILL_FLOOR1",
+                          "TESSERACT_GAPFILL_MULTIK", "TESSERACT_GAPFILL_OVERLAP"})
+        setenv(f, "0", 1);
     Closed r{contigs, {}};
     r.st = ts::closeGaps(r.contigs, reads, 2, 31, flank);
     unsetenv("TESSERACT_GAPFILL_BACKOFF");

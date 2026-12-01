@@ -140,10 +140,9 @@ std::string closeOne(const std::string& g, const std::vector<size_t>& errors, bo
                      size_t holeLeftEnd = kHoleLeftEnd, size_t holeRightStart = kHoleRightStart,
                      const std::string* mate = nullptr, const std::vector<size_t>& contigSubs = {},
                      const Extra* x = nullptr) {
-    if (floor1) setenv("TESSERACT_GAPFILL_FLOOR1", "1", 1);
-    else unsetenv("TESSERACT_GAPFILL_FLOOR1");
-    if (x && x->multiK) setenv("TESSERACT_GAPFILL_MULTIK", "1", 1);
-    else unsetenv("TESSERACT_GAPFILL_MULTIK");
+    // Pinned both ways: since 1.7.0 both are on when unset.
+    setenv("TESSERACT_GAPFILL_FLOOR1", floor1 ? "1" : "0", 1);
+    setenv("TESSERACT_GAPFILL_MULTIK", x && x->multiK ? "1" : "0", 1);
     const ts::SequenceStore st = store(reads(g, errors, holeLeftEnd, holeRightStart, mate, x));
     std::string left = g.substr(0, kGapStart);
     for (size_t p : contigSubs) left = mutate(left, p);

@@ -1,5 +1,6 @@
 #include "gapfill.h"
 #include "envflags.h"
+#include "defaults.h"
 
 #include <algorithm>
 #include <array>
@@ -280,7 +281,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // "low", yet no walk from it reaches the target. Measured on ACIBAU-45 (17x): seed counts
     // 2-4 against target counts 5-37 at the open gaps. Default off; every gap T11 already
     // handles, and every release closure, is unchanged.
-    const bool backoffUnspanned = env::on("TESSERACT_GAPFILL_BACKOFF_UNSPANNED", false);
+    const bool backoffUnspanned = defaults::gapfillBackoffUnspanned();   // opt-in (src/defaults.h)
     std::atomic<size_t> nUnspannedTried{0}, nUnspannedClosed{0};
     // A last floor of 1, tried only when floors {minCount,3,2} found NO path (never after an
     // ambiguous result: a lower floor can only add paths). On thin libraries the junction a
@@ -289,15 +290,15 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // the junction -- unreachable at any floor >= 2, while SPAdes, which keeps count-1 k-mers of
     // corrected reads, crosses them. Accepted only as the single path, from an untruncated
     // search, and no longer than one read can vouch for (kFloor1MaxFill). Default off.
-    const bool floor1 = env::on("TESSERACT_GAPFILL_FLOOR1", false);
-    const bool multiK = env::on("TESSERACT_GAPFILL_MULTIK", false);
-    const bool overlapJoin = env::on("TESSERACT_GAPFILL_OVERLAP", false);
+    const bool floor1 = defaults::gapfillFloor1();   // opt-in (src/defaults.h)
+    const bool multiK = defaults::gapfillMultiK();   // opt-in (src/defaults.h)
+    const bool overlapJoin = defaults::gapfillOverlap();   // opt-in (src/defaults.h)
     // TESSERACT_GAPFILL_ORIGINAL: the floor-1 vote and locus check (and so every retry closure)
     // read the bases as sequenced instead of as corrected. On thin libraries the corrector can
     // rewrite a read of this locus to a paralog's spelling, and a fill spelled from the paralog then
     // finds the corrected reads agreeing with it (ACIBAU-48 NODE_974, and the 4 retry fills the
     // corrected-read checks passed there). Bases below kOriginalMinQ count as unknown.
-    const bool originalEvidence = env::on("TESSERACT_GAPFILL_ORIGINAL", false) && reads.hasOriginalQualities();
+    const bool originalEvidence = defaults::gapfillOriginal() && reads.hasOriginalQualities();
     constexpr int kOriginalMinQ = 10;
     constexpr size_t kOvlMin = 20;
     constexpr size_t kOvlExactBelow = 40;   // overlaps shorter than this must match exactly
@@ -505,6 +506,9 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
 
     auto solve = [&](int) {
         int kc = k;   // word length of the attempt in progress (TESSERACT_GAPFILL_MULTIK)
+        // True during a shorter-word retry: the release counters (and the counter lines built from
+        // them) describe the 31-word attempt only; the retry reports on its own line.
+        bool quiet = false;
         Local local;
         std::string path;
         // The floor-1 vote's short k-mer counts for the gap being solved, built on first use.
@@ -724,7 +728,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 Walker w{local, kc, target, static_cast<uint32_t>(kc), maxLen, floors[f], 0, {}};
                 path.clear();
                 w.walk(seed, path, kCountCeil);
-                ++nSearches;
+                if (!quiet) ++nSearches;
                 res.solutions = w.solutions.size();
                 res.expansions = w.expansions;
                 res.totalExpansions += w.expansions;
@@ -762,7 +766,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     // ambiguity, not a closure (and the ladder does not step down after it).
                     if (w.truncated && strictBudget) {
                         res.refusedTruncated = true;
-                        ++nTruncRefused;
+                        if (!quiet) ++nTruncRefused;
                     } else if (kc < k && !retryFillOk(seed, target, w.solutions[bestI].seq)) {
                         // TESSERACT_GAPFILL_MULTIK: a shorter word is shared by more copies of a
                         // repeat; a retry closure at any floor must pass the floor-1 vote and locus
@@ -772,8 +776,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     } else {
                         fillOut = w.solutions[bestI].seq;
                         res.closed = true;
-                        if (w.truncated) ++nTruncAccepted;
-                        if (res.capped) ++nCappedAccepted;
+                        if (w.truncated) if (!quiet) ++nTruncAccepted;
+                        if (res.capped) if (!quiet) ++nCappedAccepted;
                     }
                 }
                 break;
@@ -782,8 +786,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 Walker w{local, kc, target, static_cast<uint32_t>(kc), maxLen, 1, 0, {}};
                 path.clear();
                 w.walk(seed, path, kCountCeil);
-                ++nSearches;
-                ++nFloor1Tried;
+                if (!quiet) ++nSearches;
+                if (!quiet) ++nFloor1Tried;
                 res.solutions = w.solutions.size();
                 res.expansions = w.expansions;
                 res.totalExpansions += w.expansions;
@@ -794,13 +798,13 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     const size_t ks = static_cast<size_t>(kc);
                     const std::string core = kmerToString(seed, kc) + f + kmerToString(target, kc);
                     if (!floor1VoteOk(core, ks, ks + f.size())) {
-                        ++nFloor1Vetoed;
+                        if (!quiet) ++nFloor1Vetoed;
                     } else if (!floor1LocusOk(core, f.size())) {
-                        ++nFloor1Unthreaded;
+                        if (!quiet) ++nFloor1Unthreaded;
                     } else {
                         fillOut = f;
                         res.closed = true;
-                        ++nFloor1Closed;
+                        if (!quiet) ++nFloor1Closed;
                     }
                 }
             }
@@ -846,7 +850,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                         forEachKmerRaw(reads, r, kc, count);
                     }
                 }
-                nKmersSkippedInputN += skippedHere;
+                if (!quiet) nKmersSkippedInputN += skippedHere;
 
                 // Abundance floor for the local graph. The reads here cover roughly
                 // 2*flank + gap bases, so their depth is knowable, and an error
@@ -871,10 +875,10 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 // separately from a gap nothing spans.
                 const bool seedLow = local.at(seed, kc) < minCount;
                 const bool targetLow = local.at(target, kc) < minCount;
-                if (seedLow) ++nSeedGone;
-                if (targetLow) ++nTargetGone;
-                dbgDepth += static_cast<size_t>(depth);
-                dbgFloor += minCount;
+                if (seedLow) if (!quiet) ++nSeedGone;
+                if (targetLow) if (!quiet) ++nTargetGone;
+                if (!quiet) dbgDepth += static_cast<size_t>(depth);
+                if (!quiet) dbgFloor += minCount;
 
                 if (debug && g < 12) {
                     char buf[256];
@@ -897,8 +901,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 relOut = ladder(
                     seed, target, gp.len,
                     gp.len + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(kc), minCount, fill[g]);
-                if (relOut.truncated) ++nTruncated;
-                if (relOut.capped) ++nCapped;
+                if (relOut.truncated) if (!quiet) ++nTruncated;
+                if (relOut.capped) if (!quiet) ++nCapped;
                 if (relOut.closed) {
                     closed[g] = 1;
                     repStart[g] = gp.start;
@@ -918,7 +922,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 // re-spells the stepped-over tip bases from the same local reads, with the ladder
                 // and the dominance rule unchanged; the first closure wins.
                 const bool unspannedTry = backoffUnspanned && !seedLow && !targetLow && relOut.solutions == 0;
-                if (!closed[g] && unspannedTry && backoff > 0 && !relOut.refusedTruncated) ++nUnspannedTried;
+                if (!closed[g] && unspannedTry && backoff > 0 && !relOut.refusedTruncated) if (!quiet) ++nUnspannedTried;
                 if (!closed[g] && backoff > 0 && !relOut.refusedTruncated && (seedLow || targetLow || unspannedTry)) {
                     const size_t ls = gp.start > static_cast<uint32_t>(flank)
                                           ? gp.start - static_cast<uint32_t>(flank) : 0;
@@ -967,8 +971,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                         }
                         order(targetC);
                     }
-                    if (!seedC.empty()) ++nSeedBackedOff;
-                    if (!targetC.empty()) ++nTargetBackedOff;
+                    if (!seedC.empty()) if (!quiet) ++nSeedBackedOff;
+                    if (!targetC.empty()) if (!quiet) ++nTargetBackedOff;
 
                     struct Attempt { size_t seedPos; Kmer seed; size_t targetPos; Kmer target; };
                     std::vector<Attempt> attempts;
@@ -983,7 +987,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                         const uint32_t shiftL = static_cast<uint32_t>(seedPos0 - at.seedPos);
                         const uint32_t shiftR = static_cast<uint32_t>(at.targetPos - targetPos0);
                         const uint32_t expect = gp.len + shiftL + shiftR;
-                        ++nAttempts;
+                        if (!quiet) ++nAttempts;
                         ctxSeedPos = at.seedPos;
                         ctxTargetPos = at.targetPos;
                         const LadderResult r = ladder(
@@ -996,7 +1000,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                             repStart[g] = static_cast<uint32_t>(at.seedPos) + static_cast<uint32_t>(kc);
                             repLen[g] = expect;
                             backedOff[g] = relOut.solutions > 0 ? 1 : (relOut.expansions > kMaxExpansions ? 3 : 2);
-                            if (unspannedTry) ++nUnspannedClosed;
+                            if (unspannedTry) if (!quiet) ++nUnspannedClosed;
                             break;
                         }
                         // A strict-budget refusal is ambiguity; no other anchor overrides it.
@@ -1019,7 +1023,10 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     if (kAlt >= k) continue;
                     LadderResult r2;
                     ++nMultiKTried;
-                    if (attempt(kAlt, r2) && closed[g]) { ++nMultiKClosed; break; }
+                    quiet = true;
+                    const bool ran = attempt(kAlt, r2);
+                    quiet = false;
+                    if (ran && closed[g]) { ++nMultiKClosed; break; }
                 }
                 kc = k;
             }

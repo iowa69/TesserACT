@@ -110,6 +110,8 @@ public:
 
     // Overwrite a base, used by the read error corrector.
     void setBase(size_t read, uint32_t pos, int code);
+    // Frees the uncorrected copy (originalBaseAt then returns -1 everywhere).
+    void dropOriginals();
 
     // Marks [from, to) of a read ambiguous so every k-mer spanning it is
     // skipped. The corrector uses this to discard stretches it cannot vouch

@@ -52,6 +52,10 @@ void clearEnv() {
         unsetenv(v);
     // 1.4.0: an unset umbrella is on (src/defaults.h); the release 1.3.0 state is TESSERACT_FIXES=0.
     setenv("TESSERACT_FIXES", "0", 1);
+    // 1.7.0: the low-depth gap-filler paths are on by default; these fixtures pin the release filler.
+    for (const char* v : {"TESSERACT_GAPFILL_BACKOFF_UNSPANNED", "TESSERACT_GAPFILL_FLOOR1",
+                          "TESSERACT_GAPFILL_MULTIK", "TESSERACT_GAPFILL_OVERLAP", "TESSERACT_GAPFILL_ORIGINAL"})
+        setenv(v, "0", 1);
 }
 
 std::string scratch() {

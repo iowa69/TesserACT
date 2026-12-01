@@ -1186,7 +1186,7 @@ if asm "$D/def" -1 "$TMP/t15d/r_1.fq.gz" -2 "$TMP/t15d/r_2.fq.gz" -t 4; then
     grep -q '^\[fixes-emit\] umbrella=1 ' "$LOG" || miss="$miss fixes-emit:umbrella=1"
     grep -q '^\[dropoutbridge\] .* enabled=1$' "$LOG" || miss="$miss dropoutbridge:enabled=1"
     grep -q '^\[endext\] budget=250 ' "$LOG" || miss="$miss endext:budget=250"
-    grep -qx '\[defaults\] tie_ratio=3.000 common_prefix=250 prefix_min_body=reach min_fallback_dest=1000000000 require_support_single=1 exclude_shared_repeat_support=1 fixes=1 dropout_bridge=1 gap_close=10 gap_close_stub=3' "$LOG" \
+    grep -qx '\[defaults\] tie_ratio=3.000 common_prefix=250 prefix_min_body=reach min_fallback_dest=1000000000 require_support_single=1 exclude_shared_repeat_support=1 fixes=1 dropout_bridge=1 gap_close=10 gap_close_stub=3 gapfill_unspanned=0 gapfill_floor1=0 gapfill_multik=0 gapfill_overlap=0 gapfill_original=0' "$LOG" \
         || miss="$miss [defaults]"
     if [ -z "$miss" ]; then
         pass "default run reports the 1.7.0 defaults" "resolveflags, fixes-emit, dropoutbridge, endext, [defaults]"
@@ -1220,6 +1220,8 @@ optout130() {
     TESSERACT_FIXES=0 TESSERACT_COMMON_PREFIX=3000 TESSERACT_PREFIX_MIN_BODY=0 \
     TESSERACT_MIN_FALLBACK_DEST=0 TESSERACT_REQUIRE_SUPPORT_SINGLE=0 \
     TESSERACT_EXCLUDE_SHARED_REPEAT_SUPPORT=0 TESSERACT_DROPOUT_BRIDGE=0 \
+    TESSERACT_GAPCLOSE=0 TESSERACT_GAPFILL_BACKOFF_UNSPANNED=0 TESSERACT_GAPFILL_FLOOR1=0 \
+    TESSERACT_GAPFILL_MULTIK=0 TESSERACT_GAPFILL_OVERLAP=0 TESSERACT_GAPFILL_ORIGINAL=0 \
         $TIMEOUT "$TESSERACT" --tie-ratio 1.02 "$@" -o "$out" -q >"$LOG" 2>&1
 }
 GOLD=$ROOT/tests/golden_130.md5

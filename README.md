@@ -146,7 +146,9 @@ You do not need to tune anything for the usual cases; `tesseract` adapts to the 
   retries with smaller ones and says so;
 - **thin data** (8-20x): where a coverage dip breaks the graph, the two dead ends are joined
   again when read pairs link them, even through a 1-3 base error stub (new in 1.7.0;
-  `TESSERACT_GAPCLOSE=0` turns it off);
+  `TESSERACT_GAPCLOSE=0` turns it off). For still more contiguity on thin data, at the cost
+  of some read-disputed bases, `--help` lists opt-in gap-filler switches
+  (`TESSERACT_GAPFILL_FLOOR1=1`, `TESSERACT_GAPFILL_OVERLAP=1`, ...) and `-c 1`;
 - **unusual libraries** (mate-pair, wrong orientation): detected, and read-pair joins are
   switched off for that run;
 - **PhiX spike-in**: PhiX contigs are labelled `_spikein` so you can remove them.

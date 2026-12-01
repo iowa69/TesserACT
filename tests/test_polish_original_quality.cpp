@@ -58,6 +58,9 @@ void nativeStats(const ts::PolishStats& a,const ts::PolishStats& b){
 }
 int main(){
     testenv::clearTesseractEnv();  // first: flags are cached in statics on first use
+    // This file pins the polisher's own provenance contract, so the 1.7.0 gap-filler switch that
+    // also keeps the uncorrected copy (TESSERACT_GAPFILL_ORIGINAL) is pinned off except where noted.
+    setenv("TESSERACT_GAPFILL_ORIGINAL","0",1);
     dir=std::filesystem::temp_directory_path()/("test-original-quality-"+std::to_string(getpid()));std::filesystem::create_directory(dir);
     const std::string s=sequence(91526);auto pairs=fixture(s);auto reads=load(pairs);
     check(reads.hasOriginalQualities() && reads.size()==40 && reads.pairedReads()==40,"original Q enabled with stable paired IDs");
@@ -65,10 +68,19 @@ int main(){
     check(reads.originalBaseAt(0,75)==0 && reads.originalBaseAt(1,75)==3 && reads.originalQualityAt(1,75)==30,"original alleles/Q remain in raw orientation");
     std::vector<std::string> before{s};auto ordinary=nativeBaselinePolish(before,reads,2,31,15,.9);
     check(before[0]==s && ordinary.basesChanged==0,"fixture has mixed unchanged native pile");
+    // 1.7.0: the gap filler's floor-1 checks (TESSERACT_GAPFILL_ORIGINAL, opt-in) also keep the
+    // uncorrected copy. Off, nothing is retained; on, the copy is there but the polisher still
+    // ignores it unless its own flag is literally 1.
     for(const char* v:{static_cast<const char*>(nullptr),"0"}){
         auto off=load(pairs,v);check(!off.hasOriginalQualities() && off.originalQualityBytes()==0,"only literal1 retains input provenance");
         std::vector<std::string> actual{s};auto stats=ts::polishContigs(actual,off,3,31,15,.9);check(actual==before,"off output equals actual old native function");nativeStats(stats,ordinary);
     }
+    setenv("TESSERACT_GAPFILL_ORIGINAL","1",1);   // the gap-filler switch, on
+    for(const char* v:{static_cast<const char*>(nullptr),"0"}){
+        auto kept=load(pairs,v);check(kept.hasOriginalQualities(),"gap-filler switch retains the uncorrected copy");
+        std::vector<std::string> actual{s};auto stats=ts::polishContigs(actual,kept,3,31,15,.9);check(actual==before,"retained copy leaves polishing native");nativeStats(stats,ordinary);
+    }
+    setenv("TESSERACT_GAPFILL_ORIGINAL","0",1);
     // build_v3 (T16, envflags): a malformed value is no longer read as off; it is refused with
     // exit status 2 naming the flag (checked in a forked child), so "only literal 1 enables" holds.
     for(const char* v:{"true","01","1 ",""}){

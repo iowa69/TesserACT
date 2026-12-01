@@ -61,11 +61,11 @@ ts::SequenceStore store(const std::string& g) {
     return st;
 }
 std::string run(const ts::SequenceStore& st, const std::string& scaffold, bool on) {
-    unsetenv("TESSERACT_GAPFILL_FLOOR1");
-    unsetenv("TESSERACT_GAPFILL_MULTIK");
-    unsetenv("TESSERACT_GAPFILL_BACKOFF_UNSPANNED");
-    if (on) setenv("TESSERACT_GAPFILL_OVERLAP", "1", 1);
-    else unsetenv("TESSERACT_GAPFILL_OVERLAP");
+    // The other low-depth paths are pinned off (on by default since 1.7.0) so only the join is tested.
+    setenv("TESSERACT_GAPFILL_FLOOR1", "0", 1);
+    setenv("TESSERACT_GAPFILL_MULTIK", "0", 1);
+    setenv("TESSERACT_GAPFILL_BACKOFF_UNSPANNED", "0", 1);
+    setenv("TESSERACT_GAPFILL_OVERLAP", on ? "1" : "0", 1);
     std::vector<std::string> contigs{scaffold};
     ts::closeGaps(contigs, st, 1, 31, 300);
     unsetenv("TESSERACT_GAPFILL_OVERLAP");
