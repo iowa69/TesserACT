@@ -159,7 +159,7 @@ void KmerCounter::count(const SequenceStore& store, const std::vector<std::strin
     size_t nThreads = static_cast<size_t>(threads_);
     if (nThreads > nBlocks + extraSeqs.size()) nThreads = std::max<size_t>(1, nBlocks + extraSeqs.size());
 
-    auto worker = [&]() {
+    auto worker = [&](bool doReads, bool doExtra) {
         std::vector<Kmer> buf(nShards * perShard);
         std::vector<uint32_t> fill(nShards, 0);
         uint64_t local = 0;
@@ -186,7 +186,7 @@ void KmerCounter::count(const SequenceStore& store, const std::vector<std::strin
             local += weight;
         };
 
-        for (;;) {
+        for (; doReads;) {
             const size_t b = nextBlock.fetch_add(1, std::memory_order_relaxed);
             if (b >= nBlocks) break;
             // Checked once per block rather than per k-mer: reading /proc is a
@@ -208,7 +208,7 @@ void KmerCounter::count(const SequenceStore& store, const std::vector<std::strin
         // Contigs carried over from a smaller k are trusted evidence, so each of
         // their k-mers is worth `extraWeight` observations.
         weight = extraWeight;
-        if (extraWeight > 0) {
+        if (extraWeight > 0 && doExtra) {
             for (;;) {
                 const size_t i = nextExtra.fetch_add(1, std::memory_order_relaxed);
                 if (i >= extraSeqs.size()) break;
@@ -234,15 +234,29 @@ void KmerCounter::count(const SequenceStore& store, const std::vector<std::strin
         totalKmers.fetch_add(local, std::memory_order_relaxed);
     };
 
-    if (nThreads <= 1) {
-        worker();
+    auto runPool = [&](bool doReads, bool doExtra) {
+        if (nThreads <= 1) {
+            worker(doReads, doExtra);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(nThreads);
+            for (size_t t = 0; t < nThreads; ++t) pool.emplace_back(worker, doReads, doExtra);
+            for (auto& th : pool) th.join();
+        }
         if (stop.load(std::memory_order_relaxed)) exceeded_ = true;
+    };
+    // graph-8: with a carry-over, two phases (reads, then contigs) so that the reads-only
+    // histogram can be taken between them; the final table is the same.
+    if (wantReadsHistogram_ && extraWeight > 0 && !extraSeqs.empty()) {
+        runPool(true, false);
+        if (!exceeded_) {
+            stats_.readsOnlyHistogram = histogramOfShards();
+            while (!stats_.readsOnlyHistogram.empty() && stats_.readsOnlyHistogram.back() == 0)
+                stats_.readsOnlyHistogram.pop_back();
+            runPool(false, true);
+        }
     } else {
-        std::vector<std::thread> pool;
-        pool.reserve(nThreads);
-        for (size_t t = 0; t < nThreads; ++t) pool.emplace_back(worker);
-        for (auto& th : pool) th.join();
-        if (stop.load(std::memory_order_relaxed)) exceeded_ = true;
+        runPool(true, true);
     }
 
     uint64_t distinct = 0;
@@ -403,7 +417,7 @@ size_t KmerCounter::addTrusted(const std::vector<std::string>& seqs, KmerTable& 
     return added;
 }
 
-void KmerCounter::extractSolid(uint32_t forcedCutoff, KmerTable& out) {
+std::vector<uint64_t> KmerCounter::histogramOfShards() const {
     std::vector<uint64_t> hist(kHistMax + 1, 0);
     const size_t nShards = shards_.size();
 
@@ -433,6 +447,13 @@ void KmerCounter::extractSolid(uint32_t forcedCutoff, KmerTable& out) {
             for (auto& th : pool) th.join();
         }
     }
+
+    return hist;
+}
+
+void KmerCounter::extractSolid(uint32_t forcedCutoff, KmerTable& out) {
+    std::vector<uint64_t> hist = histogramOfShards();
+    const size_t nShards = shards_.size();
 
     double peak = 0;
     double fittedErr = 0;

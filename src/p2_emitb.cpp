@@ -28,7 +28,8 @@ bool putFile(const std::string& path, const std::string& body, std::string& erro
 
 EmitBOptions EmitBOptions::fromEnv() {
     EmitBOptions o;
-    o.ends = env::on("TESSERACT_P2_ENDS", false);
+    // v1.8 R9: TESSERACT_REPEAT_END_MARK needs the ends audit and implies it.
+    o.ends = env::on("TESSERACT_P2_ENDS", false) || env::on("TESSERACT_REPEAT_END_MARK", false);
     o.lowercase = env::on("TESSERACT_P2_TIPS_LOWERCASE", false);
     o.selfQa = env::on("TESSERACT_P2_SELF_QA", false);
     o.provenance = env::on("TESSERACT_P2_PROVENANCE", false);

@@ -17,7 +17,7 @@
 #                 that has a model, the summary says so -- it never applies the model by itself.
 set -uo pipefail
 
-VERSION="1.7.0"
+VERSION="1.8.0b1"
 # Where this script really lives, following symlinks without GNU readlink -f (macOS).
 src="${BASH_SOURCE[0]}"
 while [ -h "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case "$src" in /*) ;; *) src="$d/$src" ;; esac; done
@@ -35,6 +35,12 @@ for c in "$here/../libexec/tesseract/tesseract-get-models" "$here/scripts/tesser
     [ -x "$c" ] && { GETMODELS="$c"; break; }
 done
 [ -n "$GETMODELS" ] || GETMODELS="$(command -v tesseract-get-models || true)"
+# The graph drawer (v1.8): the engine runs it as `tesseract-draw-graph <gfa> <svg> [<highlight>]`.
+DRAWER=""
+for c in "$here/../libexec/tesseract/tesseract-draw-graph" "$here/scripts/tesseract-draw-graph" "$here/tesseract-draw-graph"; do
+    [ -x "$c" ] && { DRAWER="$c"; break; }
+done
+[ -n "$DRAWER" ] || DRAWER="$(command -v tesseract-draw-graph || true)"
 
 say()  { printf '%s\n' "$*"; }
 die()  { printf 'tesseract: %s\n' "$*" >&2; exit 2; }
@@ -67,11 +73,40 @@ ASSEMBLY OPTIONS (rarely needed)
                        aggressive: collapses diverged repeat copies for contiguity
                        (about one more misassembly per genome)
   --min-contig N       shortest contig to report (default: 2k)
+  --gc-robust MODE     auto (default) | on | off. GC coverage bias (GC-rich fragments sequenced
+                       several times deeper than the rest, e.g. some NextSeq 2x300 libraries)
+                       makes error branches and unique GC-rich sequence look like repeats.
+                       on: judge them by local, not genome-wide, depth. auto: assemble once,
+                       and if the run measures gc_bias >= 1.8, assemble again with 'on'
+                       (the first attempt is kept in attempt1_gc_default/). off: never.
+  --self-calibration MODE   auto (default) | on | off. Before removing a weak branch, the
+                       assembler counts the reads that carry it on each strand and fits this
+                       library's own error model from its clear cases: a branch seen on one
+                       strand only is a sequencing error and is removed even when it is fairly
+                       deep; a branch both strands support is kept as the base rules decide.
+                       The fit switches itself off where errors and real sequence do not
+                       separate (shallow or strand-skewed reads); report.json 'selfcal' shows
+                       the formula. auto: only in the GC-robust assembly (--gc-robust on, or
+                       the auto re-assembly), so the GC bias check itself is unchanged.
+                       on: in every assembly. off: never.
   -k LIST              k-mer sizes, e.g. 21,33,55,77 (default: chosen from the read length)
   --max-memory GB      stop cleanly above this much memory (default: 80% of RAM)
   --map-polish bwa|bowtie2   polish against a full read alignment (needs the mapper)
   --no-scaffold, --no-polish, --no-gfa, --no-html     skip a step or an output
   --help-all           list every assembler setting
+
+REPORT OPTIONS (none of them changes contigs.fasta)
+  --evaluate MODE      auto (default) | on | off. Evaluate the finished assembly without a
+                       reference: the junctions each contig crosses, the read evidence for
+                       them and one integrity verdict, in report.html and report.json. Its read
+                       audit needs minimap2 or bwa. auto: on when one of them is on the PATH.
+                       on: also without a mapper (the read audit is then reported as not run).
+  --graph-figure MODE  auto (default) | on | off. Draw the assembly graph into report.html and
+                       graph.svg with Plastr. auto: on when plastr (with its 'draw' command,
+                       also in the 'plastr' conda environment) and node are found. on: try anyway; a figure that cannot be drawn
+                       is one line in the report, never a failed run.
+  --ledger             write decisions.tsv: one row for every decision the assembler took on a
+                       graph node or a join, with the numbers it was taken on
 
 RUN CONTROL
   --force              assemble even if the read check fails
@@ -83,6 +118,8 @@ OUTPUT (in OUTDIR)
   SUMMARY.txt          what was checked, every warning, and what to do about it
   report.html          the run in a browser; report.json for scripts
   assembly_graph.gfa   the assembly graph (opens in Bandage)
+  graph.svg            the picture of that graph shown in report.html (with --graph-figure)
+  decisions.tsv        the decision ledger (with --ledger; decisions.tsv.gz when TESSERACT_LEDGER_GZIP_BYTES made it)
 
 EXIT STATUS
   0 every check passed (warnings are in SUMMARY.txt), 1 a check failed, 2 usage error.
@@ -108,13 +145,23 @@ case "${1:-}" in
         [ -n "$ASM" ] || die "assembler engine not found"
         "$ASM" --help 2>&1 | sed -n '/^OUTPUT/,$p' | sed 's/tesseract-asm/tesseract/g; s/tesseract-get-models/tesseract models download/g'
         exit 0 ;;
+    evaluate)   # the evaluation of existing contigs is the engine's own subcommand
+        [ -n "$ASM" ] || die "assembler engine not found"
+        shift; exec "$ASM" evaluate "$@" ;;
     check) cmd=check; shift ;;
     run) shift ;;
     version|--version|-v) say "TesserACT $VERSION"; exit 0 ;;
     ""|-h|--help|help) usage; exit 0 ;;
 esac
 R1=""; R2=""; OUT=""; TH="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"; ORG=""; GSIZE=""; FORCE=0; KEEPGOING=0; EXTRA=()
+GCROBUST=auto
+SELFCALMODE=auto
+EVALUATE=auto; GRAPHFIG=auto; LEDGER=0
 while [ $# -gt 0 ]; do
+    case "$1" in
+        -1|--read1|-2|--read2|-o|--out|-t|--threads|--organism|-organism|--genome-size|--gc-robust|--self-calibration|--evaluate|--graph-figure)
+            [ $# -ge 2 ] || die "$1 needs a value" ;;
+    esac
     case "$1" in
         -1|--read1) R1="${2:-}"; shift 2 ;;
         -2|--read2) R2="${2:-}"; shift 2 ;;
@@ -123,6 +170,11 @@ while [ $# -gt 0 ]; do
         --organism|-organism) ORG="${2:-}"; shift 2 ;;
         --genome-size) GSIZE="${2:-}"; shift 2 ;;
         --force) FORCE=1; shift ;;
+        --gc-robust) GCROBUST="${2:-}"; shift 2 ;;
+        --self-calibration) SELFCALMODE="${2:-}"; shift 2 ;;
+        --evaluate) EVALUATE="${2:-}"; shift 2 ;;
+        --graph-figure) GRAPHFIG="${2:-}"; shift 2 ;;
+        --ledger) LEDGER=1; shift ;;
         --keep-going) KEEPGOING=1; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; EXTRA+=("$@"); break ;;
@@ -132,6 +184,10 @@ done
 [ -n "$R1" ] && [ -n "$R2" ] || die "give both read files: -1 R1.fq.gz -2 R2.fq.gz"
 [ "$cmd" = check ] || [ -n "$OUT" ] || die "give an output directory: -o OUTDIR"
 [[ "$TH" =~ ^[0-9]+$ ]] && [ "$TH" -ge 1 ] || die "-t needs a positive integer"
+case "$GCROBUST" in auto|on|off) ;; *) die "--gc-robust needs auto, on or off" ;; esac
+case "$SELFCALMODE" in auto|on|off) ;; *) die "--self-calibration needs auto, on or off" ;; esac
+case "$EVALUATE" in auto|on|off) ;; *) die "--evaluate needs auto, on or off" ;; esac
+case "$GRAPHFIG" in auto|on|off) ;; *) die "--graph-figure needs auto, on or off" ;; esac
 case "$ORG" in klebsiella) ORG=kpneumoniae ;; salmonella) ORG=senterica ;; esac
 case "$ORG" in ""|kpneumoniae|ecoli|ecloacae|abaumannii|paeruginosa|saureus|efaecium|senterica) ;;
     *) die "unknown organism '$ORG' (kpneumoniae, ecoli, ecloacae, abaumannii, paeruginosa, saureus, efaecium, senterica)" ;; esac
@@ -264,6 +320,99 @@ PROFILE=(TESSERACT_P2_LIBGUARD=1 TESSERACT_P2_CIRC=verify TESSERACT_P2_SPIKEIN=1
 [ -n "$SKETCH" ] && PROFILE+=(TESSERACT_P2_DETECT_REPORT=1 "TESSERACT_P2_DETECT_SKETCH=$SKETCH")
 ENVS=()
 for kv in "${PROFILE[@]}"; do k="${kv%%=*}"; [ -n "${!k:-}" ] || ENVS+=("$kv"); done
+# The GC-robust profile (gc-aware-repeat): relative erroneous-connection and bubble cuts, the
+# GC-aware repeat test, and the cross-source guard (a collapsed two-copy core whose both ends branch
+# counts as shared repeat evidence). Values the user sets in the environment win, as for the
+# profile above.
+GC_PROFILE=(TESSERACT_EC_RELATIVE=0.1 TESSERACT_BUBBLE_RELATIVE=0.3 TESSERACT_GC_AWARE_REPEAT=1
+            TESSERACT_CROSS_SOURCE_EXCLUSION=1)
+GC_BIAS_MIN=1.8
+GCENVS=()
+for kv in "${GC_PROFILE[@]}"; do k="${kv%%=*}"; [ -n "${!k:-}" ] || GCENVS+=("$kv"); done
+# Self-calibration in auto mode belongs to the GC-robust profile: it changes the graph the
+# gc_bias statistic is measured on, so the first (default) attempt runs without it and the
+# re-assembly decision stays that of the plain run.
+SELFCAL_IN_GC=0
+[ "$SELFCALMODE" = auto ] && [ -z "${TESSERACT_SELFCAL:-}" ] && { GCENVS+=(TESSERACT_SELFCAL=1); SELFCAL_IN_GC=1; }
+GCAPPLIED=0
+[ "$GCROBUST" = on ] && { ENVS+=("${GCENVS[@]}"); GCAPPLIED=1; }
+# Self-calibration (1.8): strand evidence and a per-library error model decide weak branches
+# (additive: it only adds removals of one-strand error branches to the base rules). It gates
+# itself off where the library does not separate errors from real sequence. An explicit on/off
+# on the command line wins; in auto mode a value the user exported wins, otherwise it rides
+# with the GC-robust profile (above).
+SELFCALON=0
+case "$SELFCALMODE" in
+    on)   if [ "${TESSERACT_SELFCAL:-}" != 1 ]; then ENVS+=(TESSERACT_SELFCAL=1); fi; SELFCALON=1 ;;
+    off)  [ -n "${TESSERACT_SELFCAL:-}" ] && ENVS+=(TESSERACT_SELFCAL=0) ;;
+    auto) [ "${TESSERACT_SELFCAL:-}" = 1 ] && SELFCALON=1 ;;
+esac
+
+# The 1.8 report-only switches. The engine does the work (it writes report.json and report.html
+# before this script's postflight runs); this script only decides whether to ask for it. None of
+# them changes contigs.fasta. An explicit on/off on the command line wins over the environment;
+# in auto mode a value the user exported wins, as for the profiles above.
+#   --evaluate      TESSERACT_EVALUATE=1 plus TESSERACT_EVAL_MAPPER=<path of minimap2 or bwa>
+#   --graph-figure  TESSERACT_GRAPH_FIGURE_CMD=<command>, which the engine runs as CMD <gfa> <svg-out>
+#   --ledger        TESSERACT_LEDGER=1
+UNSETS=()
+EVALMAPPER="${TESSERACT_EVAL_MAPPER:-}"
+if [ -z "$EVALMAPPER" ]; then
+    for m in minimap2 bwa; do
+        mp="$(command -v "$m" 2>/dev/null || true)"
+        [ -n "$mp" ] && { EVALMAPPER="$mp"; break; }
+    done
+fi
+EVALON=0
+case "$EVALUATE" in
+    on)   EVALON=1; ENVS+=(TESSERACT_EVALUATE=1) ;;
+    off)  [ -n "${TESSERACT_EVALUATE:-}" ] && ENVS+=(TESSERACT_EVALUATE=0) ;;
+    auto) if [ -n "${TESSERACT_EVALUATE:-}" ]; then [ "$TESSERACT_EVALUATE" = 1 ] && EVALON=1
+          elif [ -n "$EVALMAPPER" ]; then EVALON=1; ENVS+=(TESSERACT_EVALUATE=1); fi ;;
+esac
+[ "$EVALON" -eq 1 ] && [ -n "$EVALMAPPER" ] && [ -z "${TESSERACT_EVAL_MAPPER:-}" ] && ENVS+=("TESSERACT_EVAL_MAPPER=$EVALMAPPER")
+# The figure command. The engine appends the paths to the command it is given
+# (CMD <gfa> <svg-out> [<highlight-ids>]) and stops it after 120 s; the command is the
+# tesseract-draw-graph wrapper, which runs Plastr's headless `plastr draw` (PLASTR_BIN, plastr on
+# the PATH, or the `plastr` conda environment) and needs Node.js >= 18 (PATH, beside plastr, or
+# PLASTR_NODE). auto asks for the figure only when the drawer, a plastr with its draw command and
+# Node.js are all found; on asks regardless (a figure that cannot be drawn is one line in the report).
+find_plastr() {
+    local c d
+    [ -n "${PLASTR_BIN:-}" ] && { printf '%s\n' "$PLASTR_BIN"; return 0; }
+    command -v plastr 2>/dev/null && return 0
+    for d in "${CONDA_PREFIX:+$CONDA_PREFIX/envs/plastr}" "${CONDA_PREFIX:+$(dirname "$CONDA_PREFIX")/plastr}" "$HOME/miniconda3/envs/plastr" "$HOME/miniforge3/envs/plastr" \
+             "$HOME/mambaforge/envs/plastr" "$HOME/anaconda3/envs/plastr"; do
+        [ -n "$d" ] && [ -x "$d/bin/plastr" ] && { printf '%s\n' "$d/bin/plastr"; return 0; }
+    done
+    return 1
+}
+figure_possible() {
+    local pl nd
+    [ -n "$DRAWER" ] || return 1
+    pl="$(find_plastr)" || return 1
+    if [ -x "${PLASTR_NODE:-}" ]; then nd="$PLASTR_NODE"
+    else nd="$(PATH="$(dirname "$pl"):$PATH" command -v node 2>/dev/null)" || return 1; fi
+    [ -n "$nd" ] || return 1
+    local nv; nv="$("$nd" --version 2>/dev/null)" || return 1
+    nv="${nv#v}"; nv="${nv%%.*}"
+    [[ "$nv" =~ ^[0-9]+$ ]] && [ "$nv" -ge 18 ] || return 1   # plastr draw needs Node.js >= 18
+    PATH="$(dirname "$pl"):$PATH" "$pl" draw --help >/dev/null 2>&1
+}
+# The engine runs the command through /bin/sh (dash on Debian/Ubuntu), so quote for POSIX sh
+# (single quotes), not with bash's printf %q, whose $'...' form dash does not read.
+shq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+FIGDEFAULT="$(shq "${DRAWER:-tesseract-draw-graph}")"
+FIGCMD="${TESSERACT_GRAPH_FIGURE_CMD:-}"
+FIGON=0
+case "$GRAPHFIG" in
+    off)  [ -n "$FIGCMD" ] && UNSETS+=(-u TESSERACT_GRAPH_FIGURE_CMD) ;;
+    on)   FIGON=1; [ -n "$FIGCMD" ] || ENVS+=("TESSERACT_GRAPH_FIGURE_CMD=$FIGDEFAULT") ;;
+    auto) if [ -n "$FIGCMD" ]; then FIGON=1
+          elif figure_possible; then FIGON=1; ENVS+=("TESSERACT_GRAPH_FIGURE_CMD=$FIGDEFAULT" "PLASTR_BIN=$(find_plastr)")
+          fi ;;
+esac
+[ "$LEDGER" -eq 1 ] && ENVS+=(TESSERACT_LEDGER=1)
 
 MODEL_ARGS=()
 if [ -n "$ORG" ]; then
@@ -272,8 +421,30 @@ if [ -n "$ORG" ]; then
     MODEL_ARGS=(--organism "$ORG")
     ENVS+=("TESSERACT_MODEL_DIR=$MODEL_DIR")
 fi
+# Files that were in OUT before the first assembly are the user's (reads, notes, ...): a retry
+# moves aside only what the engine wrote, and puts it back if the retry fails.
+PRE=(); for f in "$OUT"/* "$OUT"/.[!.]*; do [ -e "$f" ] && PRE+=("$(basename "$f")"); done
+is_pre() { local x; for x in "${PRE[@]:-}"; do [ "$x" = "$1" ] && return 0; done; return 1; }
+engine_files() {   # the entries of OUT the engine wrote (not the user's, preflight.txt or an attempt dir)
+    local f b
+    for f in "$OUT"/* "$OUT"/.[!.]*; do
+        [ -e "$f" ] || continue; b="$(basename "$f")"
+        case "$b" in preflight.txt|attempt1_default_k|attempt1_gc_default) continue ;; esac
+        is_pre "$b" || printf '%s\n' "$b"
+    done
+}
+stash_attempt() {   # $1 = directory name under OUT
+    local b; mkdir -p "$OUT/$1"
+    while IFS= read -r b; do [ -n "$b" ] && mv "$OUT/$b" "$OUT/$1/"; done < <(engine_files)
+}
+restore_attempt() {   # the retry failed: drop what it wrote and put the first attempt back
+    local b; cp "$OUT/assembly.log" "$OUT/retry_failed.log" 2>/dev/null
+    while IFS= read -r b; do [ -n "$b" ] && [ "$b" != retry_failed.log ] && rm -rf "${OUT:?}/$b"; done < <(engine_files)
+    for b in "$OUT/$1"/* "$OUT/$1"/.[!.]*; do [ -e "$b" ] && mv "$b" "$OUT/"; done
+    mv "$OUT/retry_failed.log" "$OUT/$1.failed.log" 2>/dev/null; rmdir "$OUT/$1" 2>/dev/null
+}
 say "assembling into $OUT $( [ -n "$ORG" ] && echo "with the $ORG model" || echo "(vanilla)") ..."
-env "${ENVS[@]}" "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" "${MODEL_ARGS[@]}" "${EXTRA[@]}" > "$OUT/assembly.log" 2>&1
+env "${UNSETS[@]}" "${ENVS[@]}" "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" "${MODEL_ARGS[@]}" "${EXTRA[@]}" > "$OUT/assembly.log" 2>&1
 rc_v=$?
 # Very thin libraries (about 10x and below) can leave the default k ladder with nothing at its
 # top rung. Measured: S. aureus at ~10x gave 0 contigs with the default ladder and 1,590 contigs
@@ -281,7 +452,7 @@ rc_v=$?
 # 73 kb). So the short ladder is a retry, not a default: it runs only when the default assembly
 # covers less than a fifth of the expected genome AND its top rung was left with almost no k-mer
 # depth, and only if -k was not given.
-RETRIED=0
+RETRIED=0; THINFAILED=0; GCFAILED=0
 if [ "$rc_v" -eq 0 ] && ! printf '%s\n' "${EXTRA[@]:-}" | grep -qxE -- '-k|--kmers'; then
     got=$(grep -v '^>' "$OUT/contigs.fasta" 2>/dev/null | tr -d '\n' | wc -c)
     want=$(awk -v g="${gs:-5}" 'BEGIN { printf "%d", g * 1e6 * 0.2 }')
@@ -290,10 +461,27 @@ if [ "$rc_v" -eq 0 ] && ! printf '%s\n' "${EXTRA[@]:-}" | grep -qxE -- '-k|--kme
     kdepth=$(grep -o 'k-mer depth *[0-9.]*x' "$OUT/assembly.log" 2>/dev/null | tail -1 | grep -o '[0-9.]*' | head -1)
     if [ "${got:-0}" -lt "$want" ] && awk -v d="${kdepth:-99}" 'BEGIN { exit !(d < 2) }'; then
         say "the assembly holds only ${got:-0} bp: retrying with a short k ladder (21,33,55) for thin data ..."
-        mkdir -p "$OUT/attempt1_default_k"
-        for f in "$OUT"/*; do case "$(basename "$f")" in preflight.txt|attempt1_default_k) ;; *) mv "$f" "$OUT/attempt1_default_k/" ;; esac; done
-        env "${ENVS[@]}" "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" -k 21,33,55 "${MODEL_ARGS[@]}" "${EXTRA[@]}" > "$OUT/assembly.log" 2>&1
+        stash_attempt attempt1_default_k
+        env "${UNSETS[@]}" "${ENVS[@]}" "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" -k 21,33,55 "${MODEL_ARGS[@]}" "${EXTRA[@]}" > "$OUT/assembly.log" 2>&1
         rc_v=$?; RETRIED=1
+        if [ "$rc_v" -ne 0 ]; then   # keep the first attempt: it is complete, only thin
+            restore_attempt attempt1_default_k; rc_v=0; RETRIED=0; THINFAILED=1
+        fi
+    fi
+fi
+# GC coverage bias: the engine logs a gc_bias score on every resolver run ([gc-repeat] line; only that line counts, the report-only [evaluate] line has its own eval_gc_bias). In auto
+# mode a biased library is assembled again with the GC-robust profile; the first attempt is kept.
+gcbias_of() { grep "^\[gc-repeat\]" "$1" 2>/dev/null | grep -o 'gc_bias=[0-9.]*' | head -1 | cut -d= -f2; }
+GCBIAS="$(gcbias_of "$OUT/assembly.log")"; GCRETRIED=0
+if [ "$rc_v" -eq 0 ] && [ "$GCROBUST" = auto ] && [ -n "$GCBIAS" ] && \
+   awk -v b="$GCBIAS" -v m="$GC_BIAS_MIN" 'BEGIN { exit !(b >= m) }'; then
+    say "GC coverage bias ${GCBIAS}x: assembling again with the GC-robust profile ..."
+    stash_attempt attempt1_gc_default
+    KARGS=(); [ "$RETRIED" -eq 1 ] && KARGS=(-k 21,33,55)
+    env "${UNSETS[@]}" "${ENVS[@]}" "${GCENVS[@]}" "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" "${KARGS[@]}" "${MODEL_ARGS[@]}" "${EXTRA[@]}" > "$OUT/assembly.log" 2>&1
+    rc_v=$?; GCRETRIED=1; GCAPPLIED=1
+    if [ "$rc_v" -ne 0 ]; then   # keep the good first attempt and say so
+        restore_attempt attempt1_gc_default; rc_v=0; GCRETRIED=0; GCAPPLIED=0; GCFAILED=1
     fi
 fi
 detected=""
@@ -308,7 +496,7 @@ fails=0; warns=0
 say "TesserACT $VERSION run summary" | tee -a "$SUM"
 say "  reads    $R1 + $R2" | tee -a "$SUM"
 say "  version  tesseract $VERSION, engine $("$ASM" --version 2>/dev/null | grep -m1 TesserACT)" | tee -a "$SUM"
-say "  settings standard (read-verified circles, library check, PhiX label, small-plasmid recovery, self-check)$( [ -n "$ORG" ] && echo " + $ORG model")" | tee -a "$SUM"
+say "  settings standard (read-verified circles, library check, PhiX label, small-plasmid recovery, self-check)$( [ -n "$ORG" ] && echo " + $ORG model")$( [ "$GCAPPLIED" -eq 1 ] && echo " + GC-robust profile")$( { [ "$SELFCALON" -eq 1 ] || { [ "$SELFCAL_IN_GC" -eq 1 ] && [ "$GCAPPLIED" -eq 1 ]; }; } && echo " + self-calibration")" | tee -a "$SUM"
 say "  preflight $(tail -1 "$OUT/preflight.txt")" | tee -a "$SUM"
 
 check_dir() {   # $1 = assembly dir, $2 = label, $3 = assembler exit status
@@ -399,11 +587,78 @@ check_dir() {   # $1 = assembly dir, $2 = label, $3 = assembler exit status
                 || pf OK "map-back" "${mapped}% of ${nreads} sampled reads map back, ${proper}% as proper pairs ($mapper)"
         fi
     else
-        pf OK "map-back" "skipped: install bwa or minimap2 to measure how many reads map back"
+        # Flags off: the 1.7 line, byte for byte. Asked for an evaluation: a skipped check is a warning.
+        if [ "$EVALON" -eq 1 ]; then
+            pf WARN "map-back" "skipped, NOT checked: bwa or minimap2 is not on the PATH, so nothing says how many reads map back"
+        else
+            pf OK "map-back" "skipped: install bwa or minimap2 to measure how many reads map back"
+        fi
+    fi
+    # The 1.8 report-only switches, as the engine reported them. A check that was asked for and
+    # did not run is a warning, never an OK.
+    if [ "$EVALON" -eq 1 ]; then
+        local ev; ev=$(printf '%s' "$js" | grep -o '"evaluation": *{.*' | head -1)
+        if [ -z "$ev" ]; then
+            pf WARN "evaluation" "asked for, but report.json carries no evaluation"
+        elif printf '%s' "$ev" | grep -q '^"evaluation": *{"enabled": *true, *"implemented": *false'; then
+            pf WARN "evaluation" "not run: this engine build carries only the evaluation hook, so no junction or read check was made and there is no verdict"
+        else
+            local everd; everd=$(printf '%s' "$ev" | grep -o '"verdict": *"[A-Za-z_]*"' | head -1 | sed 's/.*: *"//; s/"$//')
+            local evn="" ev_get=""
+            ev_get() { local v; v=$(printf '%s' "$ev" | grep -o "\"$1\": *[0-9]*" | head -1 | sed 's/.*: *//'); printf '%s' "${v:-?}"; }
+            # v1.8 evaluation-8: with no graph the engine writes null for the junction counts: n/a, never 0.
+            ev_na() { if printf '%s' "$ev" | grep -q "\"$1\": *null"; then printf 'n/a (no graph)'; else ev_get "$1"; fi; }
+            evn="$(ev_na verified) verified, $(ev_na unverified) unverified, $(ev_na refuted) refuted, $(ev_get breakpoints) breakpoints; read-supported N50 $(ev_get read_supported_n50)"
+            # v1.8 evaluation-7: rows merged into events, when the engine did it
+            if printf '%s' "$ev" | grep -q '"events_refuted": *[0-9]'; then
+                evn="$evn; $(ev_get events_refuted) refuted event(s), $(ev_get events_flagged) flagged"
+            fi
+            case "$everd" in
+                PASS) pf OK "evaluation" "integrity verdict PASS ($evn; details in report.html)" ;;
+                "")   pf WARN "evaluation" "ran without reaching a verdict: no read audit, so this is NOT a pass (details in report.html)" ;;
+                *)    pf WARN "evaluation" "integrity verdict $everd ($evn; details in report.html)" ;;
+            esac
+        fi
+    fi
+    if [ "$FIGON" -eq 1 ]; then
+        local fgl; fgl="$(grep -m1 '^\[graph-figure\] status=' "$d/assembly.log" 2>/dev/null)"
+        case "$fgl" in
+            *"status=drawn"*)
+                if [ -s "$d/report.html" ] && grep -q 'class="graphfig"' "$d/report.html" 2>/dev/null; then
+                    pf OK "graph figure" "drawn into report.html (also graph.svg)"
+                elif [ -s "$d/graph.svg" ]; then pf OK "graph figure" "drawn to graph.svg (no report.html to embed it in)"
+                else pf WARN "graph figure" "not drawn; the assembly is not affected"; fi ;;
+            *"reason=\"no assembly graph was written"*)
+                [ "$GRAPHFIG" = on ] && pf WARN "graph figure" "not drawn: no assembly graph was written (--no-gfa)" ;;
+            *) pf WARN "graph figure" "not drawn$( [ -n "$fgl" ] && printf ': %s' "$(printf '%s' "$fgl" | sed 's/.*reason=//; s/^"//; s/"$//')"); the assembly is not affected" ;;
+        esac
+    fi
+    if [ "$LEDGER" -eq 1 ]; then
+        if [ -s "$d/decisions.tsv" ]; then
+            pf OK "ledger" "$(( $(wc -l < "$d/decisions.tsv") - 1 )) rows in decisions.tsv"
+        elif [ -s "$d/decisions.tsv.gz" ]; then   # TESSERACT_LEDGER_GZIP_BYTES: a large ledger is compressed
+            pf OK "ledger" "$(( $(gzip -dc "$d/decisions.tsv.gz" | wc -l) - 1 )) rows in decisions.tsv.gz"
+        else
+            pf WARN "ledger" "decisions.tsv was not written"
+        fi
     fi
     printf '%s\n' "metric	value" "${STATS[@]}" > "$d/assembly_stats.tsv"
 }
 check_dir "$OUT" "$( [ -n "$ORG" ] && echo "assembly with the $ORG model" || echo "vanilla assembly")" "$rc_v"
+if [ -n "$GCBIAS" ]; then
+    if [ "$GCFAILED" -eq 1 ]; then
+        pf WARN "GC bias" "${GCBIAS}x, but the GC-robust re-assembly failed (log: attempt1_gc_default.failed.log); this result is the first, default-profile assembly"
+    elif [ "$GCRETRIED" -eq 1 ]; then
+        pf OK "GC bias" "${GCBIAS}x more depth at the GC-rich tail than at the median GC: assembled again with the GC-robust profile (first attempt in attempt1_gc_default/)"
+    elif [ "$GCAPPLIED" -eq 1 ]; then
+        pf OK "GC bias" "${GCBIAS}x (GC-robust profile on, --gc-robust on)"
+    elif awk -v b="$GCBIAS" -v m="$GC_BIAS_MIN" 'BEGIN { exit !(b >= m) }'; then
+        pf WARN "GC bias" "${GCBIAS}x more depth at the GC-rich tail than at the median GC: unique GC-rich sequence looks repetitive and contigs break there; rerun with --gc-robust on"
+    else
+        pf OK "GC bias" "${GCBIAS}x: no GC coverage bias to correct"
+    fi
+fi
+[ "$THINFAILED" -eq 1 ] && pf WARN "thin data" "the short-k-ladder retry failed (log: attempt1_default_k.failed.log); this result is the first assembly"
 [ "$RETRIED" -eq 1 ] && pf WARN "thin data" "the default k ladder assembled almost nothing; this result uses k = 21,33,55 (the first attempt is in attempt1_default_k/). Expect a fragmented assembly: sequence more deeply if you can"
 if [ -n "$detected" ] && [ -z "$ORG" ]; then
     say "  hint     the reads look like $detected, which has an organism model. To use it (your choice): tesseract models download $detected, then rerun with --organism $detected" | tee -a "$SUM"

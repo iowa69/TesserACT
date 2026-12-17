@@ -23,7 +23,9 @@
 #include "emit_post.h"
 #include "dropout_bridge.h"
 #include "counter.h"
+#include "ec_fit.h"
 #include "envflags.h"
+#include "evaluate.h"
 #include "gapfill.h"
 #include "gap_evidence.h"
 #include "mappolish.h"
@@ -38,10 +40,15 @@
 #include "replicon.h"
 #include "gfa.h"
 #include "graph_fix_flags.h"
+#include "dm_audit.h"
+#include "ledger.h"
 #include "polish.h"
 #include "resolve.h"
+#include "selfcal.h"
 #include "read_coverage.h"
+#include "report_graph.h"
 #include "util.h"
+#include "v18_flags.h"
 #include "version.h"
 
 namespace ts {
@@ -610,8 +617,22 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     it.k = k;
     it.carryOverContigs = carryOver.size();
 
+    // ---- v1.8 WP-G: TESSERACT_SPADES_EC_BOUND (PORT_SPEC 5.9) and EARLY_GAPCLOSE (5.11) ----
+    // The fitted connection bound needs the histogram of the READS ALONE. When the main count
+    // below carries the previous rung's contigs at weight 4 (the default), its histogram has
+    // them in it; the counter therefore snapshots the reads-only histogram between the reads and
+    // the carry-over (no second count). With the trusted carry (or no carry-over)
+    // the main histogram is already reads-only and is used as it is.
+    const v18::GraphRules v18a = v18::graphRules();
+    const bool ecBoundOn = v18a.spadesEcBound && v18a.spadesEcOrder && v18a.spadesSchedule;
+    std::vector<uint64_t> readsOnlyHist;
+    bool readsOnlyUnavailable = false;   // carry-over present and the reads-only count not made
+    const bool wantReadsOnly = ecBoundOn && !carryOver.empty() && !env::on("TESSERACT_TRUSTED_CARRY", false);
+
     KmerCounter counter(k, opt_.threads);
     counter.setMemoryLimit(opt_.maxMemoryBytes);
+    // graph-8: the reads-only histogram comes from this one count, taken before the carry-over is added.
+    counter.setReadsOnlyHistogram(wantReadsOnly);
     // Contigs from the previous, smaller k are trusted sequence: weighting them
     // keeps them above the abundance cutoff without letting them dominate the
     // histogram that cutoff is chosen from.
@@ -745,6 +766,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     KmerTable solid;
     counter.extractSolid(opt_.forcedCutoff, solid);
     const CountingStats& cs = counter.stats();
+    if (wantReadsOnly) readsOnlyHist = cs.readsOnlyHistogram;
     // T01 (build_v3): a junction the previous rung formed across a short word shared by two
     // loci has no read support at this k and is solid only through the carry weight. Mode 0
     // (flag unset) is a dry run that changes nothing; see carry_gate.h. The counter line is
@@ -834,10 +856,112 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
         basePeak_ = cs.peakCoverage;
         baseK_ = k;
     }
+    // v1.8 PORT 5.9: the connection / long-tip bound fitted from the reads-only histogram, judged
+    // against the depth the library projects (guard), else the previous rung's ratio, else the
+    // 1.7.0 clamp. Default off: ecBound is cs.errorThreshold, as before.
+    double ecBound = cs.errorThreshold;
+    if (ecBoundOn && readsOnlyUnavailable) {
+        // The main histogram carries the weight-4 contigs: fitting it would inflate the valley
+        // and the mean. Do without the fit: the previous rung's ratio, else the 1.7 clamp.
+        const bool prev = ecBoundRatio_ > 0 && basePeak_ > 0;
+        if (prev) {
+            double reference = basePeak_;
+            if (baseK_ > 0 && k != baseK_) {
+                const double L = static_cast<double>(reads_.maxReadLength());
+                const double num = L - static_cast<double>(k) + 1.0, den = L - static_cast<double>(baseK_) + 1.0;
+                if (num > 0 && den > 0) reference = basePeak_ * num / den;
+            }
+            ecBound = ecBoundRatio_ * reference;
+        }
+        if (opt_.verbose) {
+            std::fprintf(stderr, "  k=%-3d [ec_bound] reads-only count unavailable (memory): fit skipped, used=%s bound=%.2f\n",
+                         k, prev ? "previous_ratio" : "clamp_1.7", ecBound);
+        }
+    } else if (ecBoundOn) {
+        const std::vector<uint64_t>& h = readsOnlyHist.empty() ? cs.histogram : readsOnlyHist;
+        double readsPeak = 0, readsClamp = 0;
+        KmerCounter::chooseCutoff(h, readsPeak, &readsClamp);
+        double reference = readsPeak;
+        if (basePeak_ > 0 && baseK_ > 0 && k != baseK_) {
+            const double L = static_cast<double>(reads_.maxReadLength());
+            const double num = L - static_cast<double>(k) + 1.0, den = L - static_cast<double>(baseK_) + 1.0;
+            if (num > 0 && den > 0) reference = basePeak_ * num / den;
+        }
+        const ecfit::Fit f = ecfit::fit(h, readsPeak);
+        const char* used = "";
+        ecBound = ecfit::chooseBound(f, reference, ecBoundRatio_, cs.errorThreshold, &used);
+        // A fitted bound is a global absolute cut; on a library with GC-biased depth it can sit
+        // above real low-depth sequence. Cap it at a fraction of the depth the library projects
+        // (the relative guards of the connector and tip rules still apply on top).
+        constexpr double kEcBoundCapFrac = 0.25;
+        if (reference > 0 && ecBound > kEcBoundCapFrac * reference) {
+            ecBound = kEcBoundCapFrac * reference;
+            used = "fit_capped";
+        }
+        if (std::string(used) == "fit" && reference > 0) ecBoundRatio_ = ecBound / reference;
+        if (std::string(used) == "fit_capped" && reference > 0) ecBoundRatio_ = ecBound / reference;
+        if (opt_.verbose) {
+            std::fprintf(stderr,
+                         "  k=%-3d [ec_bound] reads_only=%d valley=%zu fit=%d mean=%.2f sd=%.2f "
+                         "prelim=%zu fit_bound=%.1f readsPeak=%.1f reference=%.1f used=%s bound=%.2f "
+                         "(1.7 clamp %.2f)%s%s\n",
+                         k, readsOnlyHist.empty() ? 0 : 1, f.valley, f.ok ? 1 : 0, f.mean, f.sd,
+                         f.preliminary, f.bound, readsPeak, reference, used, ecBound, cs.errorThreshold,
+                         f.ok ? "" : " why=", f.ok ? "" : f.why);
+        }
+    }
+
+    // v1.8 PORT 5.11 (TESSERACT_SPADES_EARLY_GAPCLOSE): the pair-nominated closer also before
+    // simplification, on rungs with k >= 56 and on the final rung. The two-pair nomination is
+    // mandatory (sequence alone on a raw graph bridged 37,685 pairs against a ceiling of 804).
+    size_t earlyClosed = 0;
+    if (v18a.spadesEarlyGapclose && (k >= 56 || k == finalK_)) {
+        const size_t minInt = defaults::gapClose();
+        const uint32_t votes = std::max<uint32_t>(2, static_cast<uint32_t>(env::integer("TESSERACT_GAPCLOSE_VOTES", 2)));
+        if (minInt > 0) {
+            util::Timer egt;
+            size_t voted = 0, tested = 0, stubClosed = 0;
+            GapNominatorStats nomStats;
+            nomStats.fix = fixflags::fixLevel("TESSERACT_FIX_GAP_NOMINATOR");
+            const std::set<std::pair<uint64_t, uint64_t>> nom =
+                nominateGapJoins(graph, reads_, 5000, 31, votes, &voted, &nomStats);
+            const size_t closed = graph.closeGapsByOverlap(
+                minInt, &nom, &tested, env::on("TESSERACT_GAP_SEQUENCE_COMPETITION", false),
+                0 /* exact overlaps only: every error tip of a raw graph is a stub */,
+                static_cast<size_t>(env::integer("TESSERACT_GAPCLOSE_STUB_MIN", 25)),
+                &stubClosed);
+            if (closed) graph.compact();
+            earlyClosed = closed;
+            if (opt_.verbose) {
+                std::fprintf(stderr,
+                             "  k=%-3d [early_gapclose] votes=%u nominated=%zu tested=%zu bridged=%zu "
+                             "stubBridged=%zu %.1fs\n",
+                             k, votes, nom.size(), tested, closed, stubClosed, egt.elapsed());
+            }
+        }
+    }
+
+    // v1.8 SC (TESSERACT_SELFCAL, TESSERACT_STRAND_*; default off): this rung's strand evidence, one
+    // pass over the read store, and the library's own model fitted from it as the rounds go. With all
+    // of them off nothing is built and the graph's pointer stays null.
+    std::unique_ptr<selfcal::Rung> scRung;
+    {
+        const v18::SelfcalFlags scf = v18::selfcalFlags();
+        if (scf.any()) {
+            selfcal::Report& scr = selfcal::report();
+            if (!scr.enabled) {
+                scr.enabled = true;
+                scr.cfg = scf;
+                scr.bases = opt_.correctReads ? "corrected" : "original";
+            }
+            scRung.reset(new selfcal::Rung(scf));
+            if (scRung->build(graph, reads_, opt_.threads, opt_.verbose)) graph.setSelfcal(scRung.get());
+        }
+    }
     t.reset();
     graph.simplify(meanCoverage, static_cast<int>(reads_.maxReadLength()), opt_.verbose,
                    opt_.bubbleCoverageLimit, opt_.simplifyRounds, &it.rounds,
-                   cs.errorThreshold);
+                   ecBound);
     it.simplifySeconds = t.elapsed();
 
     // Gap closing, as its own stage after simplification -- SPAdes' late_gapcloser
@@ -880,7 +1004,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
             closed = graph.closeGapsByOverlap(kGapCloseMinInt, nullptr, &tested, gapSequenceCompetition);
         }
         if (closed) graph.compact();
-        it.gapsClosed = closed;
+        it.gapsClosed = closed + earlyClosed;
         if (opt_.verbose) {
             std::fprintf(stderr,
                          "  k=%-3d gap close: %zu bridged from %zu nominated end-pairs "
@@ -904,6 +1028,20 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
         std::fprintf(stderr, "  k=%-3d [gapclose] off nominatorFix=%d\n", k,
                      fixflags::fixLevel("TESSERACT_FIX_GAP_NOMINATOR"));
     }
+    // v1.8 SPAdes ports that act after gap closing, as SPAdes' "simplification cleanup" does
+    // (PORT_SPEC 5.7 and 5.6; src/graph.h): TESSERACT_SPADES_CLEANUP clips tips and pops bubbles
+    // again on the graph the gap closer left, with simplify()'s rules at their full values;
+    // TESSERACT_SPADES_ISOLATED_FINAL then drops short isolated unitigs by length alone. Both
+    // default off: with neither set the call returns at once, touches nothing and prints nothing.
+    graph.simplifyAfterGapClose(meanCoverage, static_cast<int>(reads_.maxReadLength()), opt_.verbose,
+                                opt_.bubbleCoverageLimit, ecBoundOn ? ecBound : cs.errorThreshold);
+    if (scRung) {
+        // The ladder curve of the report: the final rung only, on a copy of the graph.
+        if (k == finalK_) selfcal::runLadder(graph, *scRung, static_cast<int>(reads_.maxReadLength()), meanCoverage);
+        scRung->finish(graph, opt_.verbose);
+        graph.setSelfcal(nullptr);
+        scRung.reset();
+    }
     // T28 (build_v3): hairpin links kept or dropped by compaction on this rung's graph.
     if (opt_.verbose) {
         std::fprintf(stderr, "  k=%-3d [hairpin_keep] enabled=%d kept=%zu dropped=%zu\n", k,
@@ -922,6 +1060,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
 
 bool Assembler::run(std::string& error) {
     util::Timer total;
+    selfcal::resetReport();   // v1.8 SC: nothing of an earlier run in this process
     report_.version = ts::kVersion;
     report_.mode = runModeName(opt_.mode);
     report_.threads = opt_.threads;
@@ -1001,6 +1140,63 @@ bool Assembler::run(std::string& error) {
         }
         std::fclose(f);
         std::remove(probe.c_str());
+    }
+
+    // v1.8 decision ledger (src/ledger.h; TESSERACT_LEDGER, default OFF: no file is created and
+    // every ledger::graph / ledger::join / ledger::note call in the engine returns at once).
+    // Opened here, as soon as the output directory is known to be writable, so that every rung's
+    // decisions land in <outdir>/decisions.tsv; closed when run() returns, on every path. It is
+    // not opened under the developer fork batch: a stream open across fork() would be flushed
+    // once per child.
+    struct LedgerScope {
+        bool on = false;
+        ~LedgerScope() {
+            // v1.8 SC: the decision-matrix audit writes through the ledger, so it closes first.
+            const std::string dmLine = dmaudit::close();
+            if (!dmLine.empty()) std::fprintf(stderr, "%s\n", dmLine.c_str());
+            const size_t rows = ledger::close();
+            if (on) {
+                const ledger::Closed& c = ledger::lastClosed();
+                std::fprintf(stderr, "[ledger] rows=%zu file=%s", rows, c.path.c_str());
+                if (c.gzipped) std::fprintf(stderr, " gzip bytes=%zu", c.bytes);
+                if (!c.histogram.empty()) std::fprintf(stderr, " rules: %s", c.histogram.c_str());
+                std::fprintf(stderr, "\n");
+            }
+        }
+    } ledgerScope;
+    const v18::Hooks v18hooks = v18::hooks();
+    if (v18hooks.ledger && env::isSet("TESSERACT_DEV_FORK_BATCH")) {
+        std::fprintf(stderr, "[ledger] off: TESSERACT_LEDGER is not honoured under TESSERACT_DEV_FORK_BATCH\n");
+    } else if (ledger::open(opt_.outDir)) {
+        ledgerScope.on = true;
+        ledger::note("version", ts::kVersion);
+        ledger::note("command", opt_.commandLine);
+        for (const auto& flag : v18::effective()) ledger::note(flag.first, flag.second);
+        // WP-R part C join guards: noted only when on, so a ledger without them is unchanged.
+        for (const auto& flag : v18::joinGuardEffective())
+            if (flag.second != "0") ledger::note(flag.first, flag.second);
+        {   // v1.8 SC: the strand switches and tunables, noted only when a switch is on
+            const v18::SelfcalFlags scn = v18::selfcalFlags();
+            if (scn.any()) {
+                ledger::note("TESSERACT_STRAND_BUBBLES", scn.bubbles ? "1" : "0");
+                ledger::note("TESSERACT_STRAND_TIPS", scn.tips ? "1" : "0");
+                ledger::note("TESSERACT_STRAND_EC", scn.ec ? "1" : "0");
+                ledger::note("TESSERACT_STRAND_ABS_VETO", scn.absVeto ? "1" : "0");
+                ledger::note("TESSERACT_STRAND_MODE", scn.additive ? "additive" : "veto");
+                char nb[160];
+                std::snprintf(nb, sizeof(nb), "floor=%g err=%g und=%g tip_cap=%g ec_cap=%g cap=%lld", scn.floorRatio, scn.errRatio,
+                              scn.undRatio, scn.tipCap, scn.ecCap, scn.cap);
+                ledger::note("selfcal_tunables", nb);
+            }
+        }
+        // v1.8 evaluation-completion flags: likewise noted only when on.
+        for (const auto& flag : v18::evalEffective())
+            if (flag.second != "0") ledger::note(flag.first, flag.second);
+    }
+    {   // v1.8 SC: the decision-matrix audit (TESSERACT_DM=audit; needs the ledger)
+        std::string dmNotice;
+        dmaudit::open(opt_.outDir, &dmNotice);
+        if (!dmNotice.empty()) std::fprintf(stderr, "%s\n", dmNotice.c_str());
     }
 
     // Check the model is a model before touching a single read. The full load happens after
@@ -2023,9 +2219,22 @@ bool Assembler::run(std::string& error) {
         for (const char* nm : {"scaffolds.fasta", "scaffolds.agp", "unitigs.fasta",
                                "assembly_graph.gfa", "report.html", "replicons.tsv", "p2_edits.tsv",
                                "ends.tsv", "p2_self_qa.tsv", "p2_self_qa.contigs.tsv",
-                               "p2_self_qa.missing_hi.tsv", "p2_self_qa.absent.bed"}) {
+                               "p2_self_qa.missing_hi.tsv", "p2_self_qa.absent.bed",
+                               // v1.8: the evaluation's files and the graph figure, written (if
+                               // at all) after this point
+                               "evaluation.tsv", "evaluation.contigs.tsv", "evaluation.junctions.tsv",
+                               "evaluation.disputed.tsv", "evaluation.events.tsv", "evaluation.linkage.tsv", "graph.svg"}) {
             const std::string p = opt_.outDir + "/" + nm;
             if (std::remove(p.c_str()) == 0) ++staleRemoved;
+        }
+        // v1.8: decisions.tsv is this run's own when the ledger is on (it has been open since
+        // the start of the run); otherwise an earlier run's must not survive either.
+        if (!ledger::enabled() && std::remove((opt_.outDir + "/decisions.tsv").c_str()) == 0) ++staleRemoved;
+        // v1.8 SC: the compressed ledger and the matrix audit's files, likewise
+        if (!ledger::enabled() && std::remove((opt_.outDir + "/decisions.tsv.gz").c_str()) == 0) ++staleRemoved;
+        if (!dmaudit::on()) {
+            for (const char* nm : {"decisions.dm_cells.tsv", "dm_objects.tsv", "dm_objects.tsv.gz"})
+                if (std::remove((opt_.outDir + "/" + nm).c_str()) == 0) ++staleRemoved;
         }
         std::fprintf(stderr, "[outputs] stale_removed=%zu\n", staleRemoved);
     }
@@ -2309,6 +2518,10 @@ bool Assembler::run(std::string& error) {
         }
         if (opt_.verbose) std::fprintf(stderr, "      %s\n", agpPath.c_str());
     }
+    // v1.8: what the evaluation and the graph figure are handed (both default off). The path
+    // stays empty when no GFA is written; the P lines are copied only when the evaluation is on.
+    std::string gfaWritten;
+    std::vector<GfaPath> gfaPathsWritten;
     if (opt_.emitGfa) {
         const std::string gp = opt_.outDir + "/assembly_graph.gfa";
         // T26: one P-line per written contig whose own gap-free walk spells it exactly, named
@@ -2319,6 +2532,8 @@ bool Assembler::run(std::string& error) {
         if (!writeGfa(gp, graph, agpGfaV2 ? pathsV2 : outPaths, report_.gfaSegments, report_.gfaLinks, error)) {
             return false;
         }
+        gfaWritten = gp;
+        if (v18hooks.evaluate) gfaPathsWritten = agpGfaV2 ? pathsV2 : outPaths;
         if (opt_.verbose) {
             std::fprintf(stderr, "      %s  (%s segments, %s links)\n", gp.c_str(),
                          util::commify(static_cast<long long>(report_.gfaSegments)).c_str(),
@@ -2445,6 +2660,9 @@ bool Assembler::run(std::string& error) {
         p2state.provBytes = p2prov.bytesHashed();
     }
     report_.p2Json = p2::p2BlockJson(p2state, p2aMembers, p2cfg.any());
+    // v1.8 SC: the strand formula of this library (empty unless a strand switch ran).
+    report_.selfcalJson = selfcal::reportJson();
+    report_.selfcalHtml = selfcal::reportHtml();
     {
         AssemblyReport::P2Html& h = report_.p2;
         h.selfQa = p2state.sqa.ran;
@@ -2475,6 +2693,36 @@ bool Assembler::run(std::string& error) {
         h.provenance = p2state.opt.provenance;
     }
     p2::logEmitBCounters(p2state, stderr);
+
+    // v1.8 hooks, both default OFF and report-only: contigs.fasta, scaffolds.* and the GFA are
+    // already written above and neither hook touches them.
+    //   evaluate::run         TESSERACT_EVALUATE=1          -> report_.evaluation (report.json
+    //                                                          "evaluation", report.html section)
+    //   report_graph::render  TESSERACT_GRAPH_FIGURE_CMD    -> report_.graphFigureHtml (report.html
+    //                                                          section, <outdir>/graph.svg)
+    // Off, each returns an empty result at once and both reports are the release's byte for
+    // byte. They run before the timing below is taken, so the reported wall time and peak memory
+    // include them, and before report.json / report.html, which read `report_`.
+    {
+        ledger::flush();   // the evaluation's join layer reads decisions.tsv from disk
+        evaluate::Input ev;
+        ev.outDir = opt_.outDir;
+        ev.contigsPath = contigPath;
+        ev.gfaPath = gfaWritten;
+        ev.names = &splitNames;
+        ev.seqs = p2Replaced ? &p2Written : &splitSeqs;
+        ev.paths = &gfaPathsWritten;
+        ev.graph = &graph;
+        ev.libraries = &opt_.libraries;
+        ev.insert = report_.resolveRun ? &report_.resolve.insert : nullptr;
+        ev.report = &report_;
+        ev.k = finalK;
+        ev.threads = opt_.threads;
+        ev.maxReadLength = report_.maxReadLength;
+        report_.evaluation = evaluate::run(ev);
+        report_.graphFigureHtml = report_graph::render(
+            gfaWritten, opt_.outDir, report_.evaluation.ran ? report_.evaluation.highlightSegments : std::vector<std::string>());
+    }
 
     stats_.contigs = report_.contigs.size();   // == outSeqs.size() unless the 1.5 layout-only view cut scaffolds
     stats_.totalLength = report_.totalLength;

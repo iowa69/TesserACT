@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <set>
 
+#include "ledger.h"
+
 namespace {
 std::vector<std::string> canonicalSequences(ts::UnitigGraph g) {
     g.compact();
@@ -46,6 +48,23 @@ int main() {
         auto h = k31({a, b});
         check(h.closeGapsByOverlap(10, &nomAB, nullptr, false, 3, 25) == 1 && canonicalSequences(h) == expected,
               "stub pass leaves an exact closure unchanged");
+    }
+
+    {   // resolver-11: a gap closer join is a ledger join row (kind gapclose), written only with the ledger on
+        auto g = k31({a, b});
+        check(g.closeGapsByOverlap(10, &nomAB) == 1 && ts::ledger::joinRecords().empty(), "ledger off: no join row");
+        setenv("TESSERACT_LEDGER", "1", 1);
+        const std::string dir = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/gapclose_ledger_test";
+        if (std::system(("mkdir -p '" + dir + "'").c_str()) != 0) return 1;
+        check(ts::ledger::open(dir), "ledger opens");
+        auto h = k31({a, b});
+        check(h.closeGapsByOverlap(10, &nomAB) == 1, "closes with the ledger on");
+        const auto rec = ts::ledger::joinRecords();
+        check(rec.size() == 1 && rec[0].kind == "gapclose" && rec[0].decision == "accept" && rec[0].reason == "overlap_28",
+              "the closure is one gapclose join row");
+        ts::ledger::close();
+        if (std::system(("rm -rf '" + dir + "'").c_str()) != 0) return 1;
+        unsetenv("TESSERACT_LEDGER");
     }
 
     const std::string aStub = a + wrongBase(b[28]);                  // 1-base error stub on a

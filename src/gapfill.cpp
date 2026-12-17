@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <thread>
 #include <unordered_map>
@@ -15,9 +16,12 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "dm_audit.h"
 #include "emit_fixflags.h"
 #include "kmer.h"
+#include "ledger.h"
 #include "util.h"
+#include "v18_flags.h"
 
 namespace ts {
 
@@ -161,6 +165,10 @@ struct LadderResult {
     bool truncated = false;     // deciding search stopped at the budget with work left
     bool capped = false;        // deciding search stopped at kMaxSolutions
     bool refusedTruncated = false;  // would have closed; withheld by the strict flag
+    // M10 (ledger-only; no decision reads these): the deciding search's floor, the weakest
+    // k-mer count on its best path and on the runner-up, and what decided.
+    uint16_t floor = 0, bestWeakest = 0, runnerUpWeakest = 0;
+    const char* why = "no_path";
 };
 
 // A closure after back-off replaces flank bases as well as Ns; two such closures a few
@@ -275,6 +283,32 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // Fix switches, read per call (never cached): see emit_fixflags.h.
     const bool strictBudget = emitfix::enabled(emitfix::kGapfillStrict);
     const int backoff = emitfix::backoffBases();
+    // v1.8 (WP-R), read per call, all default off.
+    // D1 (TESSERACT_GAPFILL_LOCAL_FLOOR): the abundance floor of the local graph is
+    // max(2, 0.12 x local depth) without the release cap at 12. The cap makes the floor an
+    // absolute 12 on every pool deeper than 100x, which is where the pool also holds the most
+    // reads of other repeat copies (E. coli libraries 1/2 run at 100-600x in their GC-rich regions).
+    const bool localFloor = v18::resolverRules().gapfillLocalFloor;
+    // TESSERACT_GAPFILL_PROVE_TRUNCATED (regression review, K. pneumoniae library 2): T09
+    // withholds every closure whose search ran out of budget, because "one path" and
+    // "dominates the rest" are unproven on a prefix of the paths. Most of that budget is spent
+    // on paths the dominance rule would discard anyway. With the flag such a closure gets one
+    // more search at the dominance floor -- floor(best weakest / kDominanceRatio) + 1 -- which
+    // can only omit paths the best path dominates; when THAT search finishes (no budget stop,
+    // no solution cap) and still gives one path or a dominant one, the closure is proven under
+    // the unchanged rule and is taken. Otherwise it stays withheld. Only meaningful with T09 on.
+    const bool proveTruncated = env::on("TESSERACT_GAPFILL_PROVE_TRUNCATED", false);
+    std::atomic<size_t> nProofTried{0}, nProofClosed{0};
+    // M10: the join ledger (report-only). One record per gap, written in gap order after the
+    // parallel section so the rows do not depend on scheduling.
+    const bool ledgerOn = ledger::enabled();
+    struct GapAudit {
+        const char* why = nullptr;
+        uint16_t floor = 0, bestWeakest = 0, runnerUpWeakest = 0;
+        size_t solutions = 0, reads = 0;
+        int expansions = 0;
+    };
+    std::vector<GapAudit> gapAudit;
     // T11 also for gaps nothing spanned although both anchors clear the floor. On thin
     // libraries the seed is usually the last k bases of a contig that runs 1-2 bases into an
     // error stub: the stub k-mer is spelled by the 2-3 reads that carry the error, so it is not
@@ -495,6 +529,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // 2 unspanned, 3 unspanned and out of budget.
     std::vector<uint8_t> backedOff(gaps.size(), 0);
     std::vector<uint8_t> ovlJoined(gaps.size(), 0);   // TESSERACT_GAPFILL_OVERLAP closures
+    if (ledgerOn) gapAudit.resize(gaps.size());
     std::atomic<size_t> cursor{0};
     std::atomic<size_t> nAmbiguous{0}, nNoPath{0}, nThinPool{0}, nBudget{0};
     std::atomic<size_t> nSeedGone{0}, nTargetGone{0};
@@ -701,6 +736,44 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             const std::string core = kmerToString(sd, kc) + f + kmerToString(tg, kc);
             return floor1VoteOk(core, ks, ks + f.size()) && floor1LocusOk(core, f.size());
         };
+        // TESSERACT_GAPFILL_PROVE_TRUNCATED. `bestWeakest` is the weakest k-mer count on the
+        // best path of a search at `floorTried` that the budget stopped. Every path with a
+        // k-mer below proofFloor = floor(bestWeakest / kDominanceRatio) + 1 has a weakest count
+        // <= bestWeakest / kDominanceRatio, so the best path dominates it under the ladder's own
+        // rule and it cannot change the decision; the search at proofFloor omits exactly those.
+        // True, with the fill, only when that search ran to completion (no budget stop, below
+        // the solution cap) and gives one path or a dominant one. Its best path is at least as
+        // strong as the stopped search's, so the omitted paths stay dominated.
+        auto proveAtDominanceFloor = [&](const Kmer& seed, const Kmer& target, uint32_t expect, uint32_t maxLen,
+                                         uint16_t floorTried, uint16_t bestWeakest, std::string& fillOut,
+                                         uint16_t& provenBest, uint16_t& provenRunnerUp, uint16_t& proofFloor) -> bool {
+            const double scaled = std::floor(static_cast<double>(bestWeakest) / kDominanceRatio) + 1.0;
+            proofFloor = static_cast<uint16_t>(std::min(static_cast<double>(kCountCeil), scaled));
+            if (proofFloor <= floorTried) return false;   // nothing to omit: the same search again
+            if (!quiet) ++nProofTried;
+            Walker w{local, kc, target, static_cast<uint32_t>(kc), maxLen, proofFloor, 0, {}};
+            path.clear();
+            w.walk(seed, path, kCountCeil);
+            if (w.truncated || w.solutions.empty() || w.solutions.size() >= kMaxSolutions) return false;
+            size_t bestI = 0;
+            for (size_t i = 1; i < w.solutions.size(); ++i) {
+                const Solution& a = w.solutions[i];
+                const Solution& b = w.solutions[bestI];
+                const long da = std::labs(static_cast<long>(a.seq.size()) - static_cast<long>(expect));
+                const long db = std::labs(static_cast<long>(b.seq.size()) - static_cast<long>(expect));
+                if (a.weakest > b.weakest || (a.weakest == b.weakest && da < db)) bestI = i;
+            }
+            uint16_t runnerUp = 0;
+            for (size_t i = 0; i < w.solutions.size(); ++i)
+                if (i != bestI && w.solutions[i].weakest > runnerUp) runnerUp = w.solutions[i].weakest;
+            if (w.solutions.size() != 1 &&
+                static_cast<double>(w.solutions[bestI].weakest) < kDominanceRatio * static_cast<double>(runnerUp))
+                return false;
+            fillOut = w.solutions[bestI].seq;
+            provenBest = w.solutions[bestI].weakest;
+            provenRunnerUp = runnerUp;
+            return true;
+        };
         // The floor ladder from `seed` to `target`. `expect` is the length the replaced
         // stretch is predicted to have (the tie-break) and `maxLen` the walk ceiling.
         // Writes `fillOut` only when it closes.
@@ -734,6 +807,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 res.totalExpansions += w.expansions;
                 res.truncated = w.truncated;
                 res.capped = w.solutions.size() >= kMaxSolutions;
+                res.floor = floors[f];
+                res.why = w.truncated ? "no_path_out_of_budget" : "no_path";
                 if (res.solutions == 0) continue;   // nothing spanned it; try a lower floor
 
                 // Rank by the weakest link: a path that never drops below 40x
@@ -754,6 +829,9 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     if (i != bestI && w.solutions[i].weakest > runnerUp)
                         runnerUp = w.solutions[i].weakest;
                 }
+                res.bestWeakest = w.solutions[bestI].weakest;
+                res.runnerUpWeakest = runnerUp;
+                res.why = "ambiguous_paths";
                 // One path, or one path that dominates everything else by a
                 // clear margin. Anything closer than that is a repeat the reads
                 // cannot separate, and guessing there is how a gap becomes a
@@ -765,17 +843,35 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     // and "dominates the rest" are unproven. Under the strict flag that is
                     // ambiguity, not a closure (and the ladder does not step down after it).
                     if (w.truncated && strictBudget) {
-                        res.refusedTruncated = true;
-                        if (!quiet) ++nTruncRefused;
+                        std::string proven;
+                        uint16_t provenBest = 0, provenRunnerUp = 0, proofFloor = 0;
+                        if (proveTruncated &&
+                            proveAtDominanceFloor(seed, target, expect, maxLen, floors[f], w.solutions[bestI].weakest,
+                                                  proven, provenBest, provenRunnerUp, proofFloor) &&
+                            !(kc < k && !retryFillOk(seed, target, proven))) {
+                            fillOut = proven;
+                            res.closed = true;
+                            res.floor = proofFloor;
+                            res.bestWeakest = provenBest;
+                            res.runnerUpWeakest = provenRunnerUp;
+                            res.why = "truncated_search_proven_at_dominance_floor";
+                            if (!quiet) ++nProofClosed;
+                        } else {
+                            res.refusedTruncated = true;
+                            res.why = "truncated_search_strict_budget";
+                            if (!quiet) ++nTruncRefused;
+                        }
                     } else if (kc < k && !retryFillOk(seed, target, w.solutions[bestI].seq)) {
                         // TESSERACT_GAPFILL_MULTIK: a shorter word is shared by more copies of a
                         // repeat; a retry closure at any floor must pass the floor-1 vote and locus
                         // check. Unchecked, the k=25/21 retries on ACIBAU-48 (8x) wrote 7 fills with
                         // 2-3 substitutions in 15 bases that every remapped read contradicts.
                         ++nMultiKVetoed;
+                        res.why = "shorter_k_retry_vetoed";
                     } else {
                         fillOut = w.solutions[bestI].seq;
                         res.closed = true;
+                        res.why = w.solutions.size() == 1 ? "single_path" : "dominant_path";
                         if (w.truncated) if (!quiet) ++nTruncAccepted;
                         if (res.capped) if (!quiet) ++nCappedAccepted;
                     }
@@ -804,6 +900,10 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     } else {
                         fillOut = f;
                         res.closed = true;
+                        res.floor = 1;
+                        res.bestWeakest = w.solutions[0].weakest;
+                        res.runnerUpWeakest = 0;
+                        res.why = "floor1_single_path";
                         if (!quiet) ++nFloor1Closed;
                     }
                 }
@@ -821,7 +921,12 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             // Too few reads is no evidence; absurdly many means the flank is
             // itself repetitive and the pool is a mixture of loci, where a
             // "unique" path would be an artefact of the abundance floor.
-            if (bucket[g].size() < 4 || bucket[g].size() > kMaxRecruits) { ++nThinPool; continue; }
+            if (ledgerOn) gapAudit[g].reads = bucket[g].size();
+            if (bucket[g].size() < 4 || bucket[g].size() > kMaxRecruits) {
+                ++nThinPool;
+                if (ledgerOn) gapAudit[g].why = bucket[g].size() < 4 ? "pool_too_thin" : "pool_saturated";
+                continue;
+            }
 
             // One attempt at word length kAt: count the pool, read the anchors, run the ladder and the
             // back-off. False when an anchor could not be read (the release counts that as no path).
@@ -859,8 +964,25 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 // must scale rather than sit at a constant 2.
                 const double span = static_cast<double>(2 * flank + gp.len);
                 const double depth = span > 0 ? static_cast<double>(recruitedBases) / span : 0;
-                const uint16_t minCount = static_cast<uint16_t>(
-                    std::max(2.0, std::min(12.0, depth * 0.12)));
+                // D1 (resolver-6): the floor that follows the local depth all the way up (bounded
+                // only by the counter ceiling) is a SECOND opinion, never the deciding one. The
+                // pool holds reads recruited from other copies of the flanks, so a high floor can
+                // drop the real lower allele and make an ambiguous gap look unique. The release
+                // floor (cap 12) decides as before; with D1 a closure stands only when the search
+                // at the D1 floor spells the very same fill.
+                const uint16_t minCount = static_cast<uint16_t>(std::max(2.0, std::min(12.0, depth * 0.12)));
+                const uint16_t minCountD1 = static_cast<uint16_t>(
+                    std::max(2.0, std::min(static_cast<double>(kCountCeil), depth * 0.12)));
+                // True when the D1-floor search agrees with the closure `filled` found at the release floor.
+                auto d1Agrees = [&](const Kmer& sd, const Kmer& tg, uint32_t expect, uint32_t maxLen, const std::string& filled) {
+                    if (!localFloor || minCountD1 <= minCount) return true;
+                    std::string other;
+                    const bool wasQuiet = quiet;
+                    quiet = true;
+                    const LadderResult r = ladder(sd, tg, expect, maxLen, minCountD1, other);
+                    quiet = wasQuiet;
+                    return r.closed && other == filled;
+                };
 
                 bool ok = false;
                 const Kmer seed = stringToKmer(
@@ -878,7 +1000,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 if (seedLow) if (!quiet) ++nSeedGone;
                 if (targetLow) if (!quiet) ++nTargetGone;
                 if (!quiet) dbgDepth += static_cast<size_t>(depth);
-                if (!quiet) dbgFloor += minCount;
+                if (!quiet) dbgFloor += localFloor ? minCountD1 : minCount;
 
                 if (debug && g < 12) {
                     char buf[256];
@@ -901,6 +1023,13 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 relOut = ladder(
                     seed, target, gp.len,
                     gp.len + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(kc), minCount, fill[g]);
+                if (relOut.closed &&
+                    !d1Agrees(seed, target, gp.len,
+                              gp.len + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(kc), fill[g])) {
+                    relOut.closed = false;
+                    relOut.why = "d1_floor_disagrees";
+                    fill[g].clear();
+                }
                 if (relOut.truncated) if (!quiet) ++nTruncated;
                 if (relOut.capped) if (!quiet) ++nCapped;
                 if (relOut.closed) {
@@ -995,6 +1124,12 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                             expect + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(kc),
                             minCount, fill[g]);
                         spent += r.totalExpansions;
+                        if (r.closed &&
+                            !d1Agrees(at.seed, at.target, expect,
+                                      expect + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(kc), fill[g])) {
+                            fill[g].clear();
+                            continue;
+                        }
                         if (r.closed) {
                             closed[g] = 1;
                             repStart[g] = static_cast<uint32_t>(at.seedPos) + static_cast<uint32_t>(kc);
@@ -1010,7 +1145,22 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 return true;
             };
             LadderResult rel;
-            if (!attempt(k, rel)) { ++nNoPath; continue; }
+            if (!attempt(k, rel)) {
+                ++nNoPath;
+                if (ledgerOn) gapAudit[g].why = "anchor_unreadable";
+                continue;
+            }
+            if (ledgerOn) {
+                // The release attempt's deciding search; a later closure (anchor back-off,
+                // shorter word, overlap join) renames the outcome below.
+                GapAudit& ga = gapAudit[g];
+                ga.floor = rel.floor;
+                ga.bestWeakest = rel.bestWeakest;
+                ga.runnerUpWeakest = rel.runnerUpWeakest;
+                ga.solutions = rel.solutions;
+                ga.expansions = rel.expansions;
+                ga.why = rel.closed ? rel.why : (closed[g] ? "closed_after_anchor_backoff" : rel.why);
+            }
             // TESSERACT_GAPFILL_MULTIK: a gap the k-word ladder and back-off left open is tried again
             // at 25 and 21. On 19 A. baumannii isolates at 8-20x, 183 pair-linked gaps of <= 500 bases
             // that SPAdes spans had an unbroken chain of raw-read 31-mers across them in 91 cases,
@@ -1026,7 +1176,11 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     quiet = true;
                     const bool ran = attempt(kAlt, r2);
                     quiet = false;
-                    if (ran && closed[g]) { ++nMultiKClosed; break; }
+                    if (ran && closed[g]) {
+                        ++nMultiKClosed;
+                        if (ledgerOn) gapAudit[g].why = "closed_at_shorter_word";
+                        break;
+                    }
                 }
                 kc = k;
             }
@@ -1165,6 +1319,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                         backedOff[g] = rel.solutions > 0 ? 1 : 2;   // so a clash with a release closure drops this one
                         ++nOvlJoined;
                         nOvlEdits += static_cast<size_t>(best[aStar]);
+                        if (ledgerOn) gapAudit[g].why = "overlap_join";
                     }
                 }
             }
@@ -1196,6 +1351,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         for (size_t gi = 0; gi < gaps.size(); ++gi) {
             if (!closed[gi] || reps[gi].closed) continue;
             closed[gi] = 0;
+            if (ledgerOn) gapAudit[gi].why = "backoff_closure_clashes_with_neighbour";
             if (ovlJoined[gi]) { ovlJoined[gi] = 0; --nOvlJoined; }
             if (backedOff[gi] == 1) ++nAmbiguous;
             else {
@@ -1233,6 +1389,52 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     if (multiK)   // printed only when the flag is on, so default logs are unchanged
         std::fprintf(stderr, "[gapfill-multik] enabled=1 ks=25,21 tried=%zu closed=%zu vetoed=%zu\n",
                      nMultiKTried.load(), nMultiKClosed.load(), nMultiKVetoed.load());
+    if (localFloor)   // printed only when the flag is on
+        std::fprintf(stderr, "[gapfill-localfloor] enabled=1 fraction=0.12 minFloor=2 cap=none role=second_opinion\n");
+    if (proveTruncated)   // printed only when the flag is on
+        std::fprintf(stderr, "[gapfill-prove] enabled=1 strictBudget=%d tried=%zu closed=%zu dominance=%.1f\n",
+                     strictBudget ? 1 : 0, nProofTried.load(), nProofClosed.load(), kDominanceRatio);
+    if (ledgerOn) {
+        // M10: one row per gap. A gap has no graph node: from_node = to_node = the index of
+        // the scaffold among the sequences given to the closer, from_end/to_end unset.
+        // pairs_from = weakest k-mer count on the chosen path, rival_pairs = the runner-up
+        // path's, thread_reads = reads recruited to the gap's pool; the split column carries
+        // the gap's position and the deciding search's numbers.
+        for (size_t gi = 0; gi < gaps.size(); ++gi) {
+            const GapAudit& ga = gapAudit[gi];
+            char detail[192];
+            std::snprintf(detail, sizeof detail, "gap=%u+%u;fill=%zu;floor=%u;solutions=%zu;expansions=%d",
+                          gaps[gi].start, gaps[gi].len, closed[gi] ? fill[gi].size() : static_cast<size_t>(0),
+                          static_cast<unsigned>(ga.floor), ga.solutions, ga.expansions);
+            // The gap has no unitig: its key is that of the k-mers either side of the Ns.
+            const std::string& cs = contigs[gaps[gi].contig];
+            const size_t kk = static_cast<size_t>(k);
+            const size_t gs = gaps[gi].start, ge = static_cast<size_t>(gaps[gi].start) + gaps[gi].len;
+            const std::string_view lk = gs >= kk && gs <= cs.size() ? std::string_view(cs).substr(gs - kk, kk) : std::string_view();
+            const std::string_view rk = ge <= cs.size() ? std::string_view(cs).substr(ge, kk) : std::string_view();
+            const uint64_t gkey = (!lk.empty() && !rk.empty()) ? ledger::key::flanks(lk, rk, k) : 0;
+            ledger::join(k, "gapfill", gaps[gi].contig, -1, gaps[gi].contig, -1,
+                         ga.bestWeakest > 0 ? static_cast<double>(ga.bestWeakest) : ledger::kNA, ledger::kNA, -1,
+                         ga.solutions > 1 ? static_cast<double>(ga.runnerUpWeakest) : ledger::kNA,
+                         static_cast<long long>(ga.reads), detail, closed[gi] ? "accept" : "refuse",
+                         ga.why ? ga.why : "not_attempted", gkey);
+            if (dmaudit::on()) {   // v1.8 SC: matrix audit, reads only
+                dm::Features gf;
+                gf.gap_kind = 2;   // gap_fill
+                gf.len_bp = static_cast<double>(gaps[gi].len);
+                if (ga.bestWeakest > 0) gf.fill_depth = static_cast<double>(ga.bestWeakest);
+                if (ga.solutions > 1 && ga.bestWeakest > 0) gf.alt_ratio = static_cast<double>(ga.runnerUpWeakest) / ga.bestWeakest;
+                else if (ga.solutions <= 1) gf.alt_ratio = 0.0;
+                dmaudit::gap("gapfill", k, 0, gaps[gi].contig, -1, gaps[gi].contig, -1, gkey,
+                             closed[gi] ? "accept" : "refuse", gf, [&]() {
+                    dmaudit::ObjectSeq o;
+                    o.a = gs > 150 ? cs.substr(gs - 150, 150) : cs.substr(0, gs);
+                    o.b = ge < cs.size() ? cs.substr(ge, 150) : std::string();
+                    return o;
+                });
+            }
+        }
+    }
     stats.kmersSkippedInputN = nKmersSkippedInputN.load();
     stats.searches = nSearches.load();
     const size_t nWorked = gaps.size() - nThinPool.load();

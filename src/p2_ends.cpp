@@ -1,5 +1,7 @@
 #include "p2_ends.h"
 
+#include "envflags.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -567,7 +569,15 @@ std::string endsTsv(const std::vector<EndRow>& rows, const std::vector<std::stri
     std::string o =
         "record\tend\tlength\ttopology\tcn\tanchor\tend_kdepth\tend_cn\tnonunique_tail_bp\toutward_reads\t"
         "mates_unplaced\tmates_other_end\tself_wrap_pairs\tpartner_class\tn_partners\tbest_partner\tpartners\t"
-        "pool_reads\tpool_kdepth\ttip_status\tunsupported_tip_bp\tlowercased_bp\n";
+        "pool_reads\tpool_kdepth\ttip_status\tunsupported_tip_bp\tlowercased_bp";
+    // v1.8 R9 (TESSERACT_REPEAT_END_MARK, default off): three report-only columns that mark a contig
+    // end lying inside a multi-copy repeat: the terminal stretch covered by k-mers that occur more
+    // than once in contigs.fasta (the overhang), the end's depth over the genome's end depth, and
+    // repeat_end = 1 when the overhang is at least one k-mer long and the depth ratio is >= 2.
+    // No sequence is changed.
+    const bool repeatMark = env::on("TESSERACT_REPEAT_END_MARK", false);
+    if (repeatMark) o += "\trepeat_end\trepeat_overhang_bp\trepeat_depth_ratio";
+    o += "\n";
     char b[512];
     for (const EndRow& r : rows) {
         std::snprintf(b, sizeof b, "\t%c\t%zu\t%s\t%.3f\t%d\t%.1f\t%.3f\t%zu\t%zu\t%zu\t%zu\t%zu\t%s\t%zu\t",
@@ -579,9 +589,15 @@ std::string endsTsv(const std::vector<EndRow>& rows, const std::vector<std::stri
         o += r.bestPartner.empty() ? "-" : r.bestPartner;
         o += "\t";
         o += r.partners.empty() ? "-" : r.partners;
-        std::snprintf(b, sizeof b, "\t%zu\t%.1f\t%s\t%zu\t%zu\n", r.pool, r.poolKdepth, r.tipStatus.c_str(), r.tip,
+        std::snprintf(b, sizeof b, "\t%zu\t%.1f\t%s\t%zu\t%zu", r.pool, r.poolKdepth, r.tipStatus.c_str(), r.tip,
                       r.lowercased);
         o += b;
+        if (repeatMark) {
+            std::snprintf(b, sizeof b, "\t%d\t%zu\t%.3f", (r.nonuniqueTail >= 31 && r.endCn >= 2.0) ? 1 : 0,
+                          r.nonuniqueTail, r.endCn);
+            o += b;
+        }
+        o += "\n";
     }
     return o;
 }

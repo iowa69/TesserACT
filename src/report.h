@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "correct.h"
+#include "evaluate.h"
 #include "gapfill.h"
 #include "mappolish.h"
 #include "organism_join.h"
@@ -154,6 +155,23 @@ struct AssemblyReport {
         double detectBestScore = 0;
         bool provenance = false;
     } p2;
+
+    // v1.8 evaluation (src/evaluate.h), filled by evaluate::run before the reports are written.
+    // Default-constructed (ran = false) unless TESSERACT_EVALUATE=1, and then report.json has no
+    // "evaluation" key and report.html no "Evaluation" section: a flags-off report is the
+    // release's byte for byte.
+    evaluate::Result evaluation;
+
+    // v1.8 SC (src/selfcal.h): the "selfcal" object of report.json and the body of report.html's
+    // "Self-calibration" section. Empty unless TESSERACT_SELFCAL / TESSERACT_STRAND_* ran, and then
+    // no key and no section are written: a flags-off report is the release's byte for byte.
+    std::string selfcalJson;
+    std::string selfcalHtml;
+
+    // v1.8 graph figure (src/report_graph.h): the body of report.html's "Assembly graph" section,
+    // as report_graph::render returned it. Empty unless TESSERACT_GRAPH_FIGURE_CMD is set, and
+    // then no section is written.
+    std::string graphFigureHtml;
 
     // Recomputes the derived summary fields from `contigs`.
     void finalize();

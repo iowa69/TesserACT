@@ -69,7 +69,12 @@ done
 for e in "TESSERACT_MIN_FALLBACK_DEST=1e9" "TESSERACT_MIN_FALLBACK_DEST=abc" \
          "TESSERACT_MIN_FALLBACK_DEST=4294967296" "TESSERACT_MIN_FALLBACK_DEST=-1" \
          "TESSERACT_GAPCLOSE_VOTES=-1" "TESSERACT_JOIN_TRACE=true" "TESSERACT_RC_DOVETAIL=true" \
-         "TESSERACT_ROUTE_DISTANCE=2" "TESSERACT_COMMON_PREFIX=inf" "TESSERACT_JOIN_TRACE="; do
+         "TESSERACT_ROUTE_DISTANCE=2" "TESSERACT_COMMON_PREFIX=inf" "TESSERACT_JOIN_TRACE=" \
+         "TESSERACT_SPADES_BULGE_RATIO=2.5" "TESSERACT_PATH_BULGE=-0.1" "TESSERACT_SPADES_TIP_RCTC=abc" \
+         "TESSERACT_SPADES_RR_SUPPORT_RATIO=1.5" "TESSERACT_EC_ALL_LINKS=yes" "TESSERACT_LEDGER=2" \
+         "TESSERACT_EVALUATE=true" "TESSERACT_LINKAGE_VETO=2" "TESSERACT_ARM_CORE=yes" \
+         "TESSERACT_SELFCAL=2" "TESSERACT_STRAND_BUBBLES=yes" "TESSERACT_STRAND_FLOOR=1.5" "TESSERACT_STRAND_CAP=abc" \
+         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes"; do
   d="$TMP/e$(printf '%s' "$e" | tr -c 'A-Za-z0-9' '_')"; mkdir -p "$d"
   env "$e" "$BIN" -1 "$R1" -2 "$R2" -o "$d" -t 4 > "$d.log" 2>&1; rc=$?
   if [ "$rc" -ne 2 ]; then bad "reject env $e" "exit $rc, expected 2"
@@ -126,6 +131,195 @@ mkdir -p "$TMP/t1" "$TMP/t8"
 td=$(differs "$TMP/t1" "$TMP/t8")
 [ -s "$TMP/t1/contigs.fasta" ] && [ -z "$td" ] \
   && ok "thread-invariant" || bad "thread invariance" "outputs differ:$td"
+
+# --- 3b. the v1.8 flags (src/v18_flags.h), all default off ------------------
+# Unset, a run is the 1.7.0 path. (a) Set to their off values it must be the same run, byte for
+# byte, and must write none of the new files. (b) The three report-only switches -- the decision
+# ledger, the evaluation, the graph figure -- must leave every assembly output alone while
+# writing their own. (c) A figure command that fails must not fail the run.
+V18_SWITCHES="TESSERACT_SPADES_EC_ORDER TESSERACT_SPADES_TIP_TOPOLOGY TESSERACT_SPADES_TIP_REQUEUE
+  TESSERACT_SPADES_SCHEDULE TESSERACT_SPADES_ISOLATED_FINAL TESSERACT_SPADES_CLEANUP TESSERACT_SPADES_UNITS
+  TESSERACT_SPADES_EC_BOUND TESSERACT_SPADES_EARLY_GAPCLOSE TESSERACT_SPADES_BULGE_PATHS
+  TESSERACT_SPADES_BULGE_PROJECT TESSERACT_EC_ALL_LINKS TESSERACT_SIMPLIFY_CONVERGE TESSERACT_LOCAL_WEAK_GUARD
+  TESSERACT_BUBBLE_GUARDS
+  TESSERACT_GC_FIT_CONVERGE TESSERACT_COLLAPSED_CORE TESSERACT_LONE_EVIDENCE TESSERACT_THREAD_SUPPORT
+  TESSERACT_SCAF_RUNNERUP TESSERACT_GAPFILL_LOCAL_FLOOR TESSERACT_GAPFILL_PROVE_TRUNCATED TESSERACT_LOCAL_UNIQUE TESSERACT_DROPOUT_LOCAL
+  TESSERACT_PAIR_BAR_LOCAL TESSERACT_SPADES_RR_AMBIGUOUS_ALL TESSERACT_SPADES_RR_REACH_ALL
+  TESSERACT_SPADES_RR_TRIVIAL_SUFFIX TESSERACT_SPADES_RR_WEIGHT TESSERACT_SPADES_SCAF_MUST_OVERLAP
+  TESSERACT_LEDGER TESSERACT_EVALUATE
+  TESSERACT_WEAK_CORE_GUARD TESSERACT_ANCHOR_NONCORE TESSERACT_LOOP_DOMINANCE TESSERACT_CORE_LOOKTHROUGH
+  TESSERACT_ARM_CORE TESSERACT_LINKAGE_VETO TESSERACT_ROUTE_LINKED TESSERACT_THREAD_REACH
+  TESSERACT_DIRECT_REPEAT_GUARD TESSERACT_REPEAT_END_MARK
+  TESSERACT_EVAL_LINK_ALL TESSERACT_EVAL_PARITY_UNKNOWN TESSERACT_EVAL_R10 TESSERACT_EVAL_ARMS
+  TESSERACT_EVAL_COMPOSITE TESSERACT_EVAL_EVENTS TESSERACT_EVAL_GRAPH_NA TESSERACT_EVAL_GC_FIT_LONG TESSERACT_EVAL_COMPLETE"
+V18_RATIOS="TESSERACT_SPADES_BULGE_RATIO TESSERACT_SPADES_TIP_RCTC TESSERACT_PATH_BULGE TESSERACT_SPADES_RR_SUPPORT_RATIO"
+V18_FILES="decisions.tsv decisions.tsv.gz decisions.dm_cells.tsv dm_objects.tsv dm_objects.tsv.gz graph.svg evaluation.tsv evaluation.contigs.tsv evaluation.junctions.tsv evaluation.disputed.tsv evaluation.events.tsv evaluation.linkage.tsv"
+v18off=()
+for f in $V18_SWITCHES $V18_RATIOS; do v18off+=("$f=0"); done
+newfiles() { local f n=""; for f in $V18_FILES; do [ -e "$1/$f" ] && n="$n $f"; done; printf '%s' "$n"; }
+
+mkdir -p "$TMP/v18off"
+env "${v18off[@]}" "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/v18off" -t 4 > "$TMP/v18off.log" 2>&1
+vd=$(differs "$TMP/base" "$TMP/v18off")
+[ -s "$TMP/v18off/contigs.fasta" ] && [ -z "$vd" ] \
+  && ok "v1.8 flags set to off (${#v18off[@]}): outputs identical to unset" || bad "v1.8 flags off" "outputs differ:$vd"
+nf="$(newfiles "$TMP/base")$(newfiles "$TMP/v18off")"
+[ -z "$nf" ] && ! grep -q '"evaluation"' "$TMP/base/report.json" "$TMP/v18off/report.json" \
+  && ! grep -qE 'id="(evaluation|graph)"' "$TMP/base/report.html" "$TMP/v18off/report.html" \
+  && ok "v1.8 off: no ledger, evaluation or figure output" || bad "v1.8 off" "new output present:$nf"
+
+printf '%s\n' '#!/bin/sh' \
+  'printf '"'"'<svg xmlns="http://www.w3.org/2000/svg"><title>%s segments</title></svg>\n'"'"' "$(grep -c "^S" "$1")" > "$2"' \
+  > "$TMP/draw.sh"
+mkdir -p "$TMP/v18rep"
+env TESSERACT_LEDGER=1 TESSERACT_EVALUATE=1 TESSERACT_GRAPH_FIGURE_CMD="sh '$TMP/draw.sh'" \
+    "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/v18rep" -t 4 > "$TMP/v18rep.log" 2>&1; rc=$?
+rd=$(differs "$TMP/base" "$TMP/v18rep")
+[ "$rc" -eq 0 ] && [ -s "$TMP/v18rep/contigs.fasta" ] && [ -z "$rd" ] \
+  && ok "ledger, evaluation and figure on: assembly outputs identical" \
+  || bad "v1.8 report-only switches" "exit $rc, outputs differ:$rd"
+cols=$(awk -F'\t' '{ print NF }' "$TMP/v18rep/decisions.tsv" 2>/dev/null | sort -u | tr '\n' ' ')
+[ "$cols" = "27 " ] && head -1 "$TMP/v18rep/decisions.tsv" | grep -q '^seq	type	k	round	rule	node	' \
+  && grep -q '^[0-9]*	note	.	.	TESSERACT_LEDGER	.*	1	\.$' "$TMP/v18rep/decisions.tsv" \
+  && grep -q '^\[ledger\] rows=[0-9]* file=' "$TMP/v18rep.log" \
+  && ok "TESSERACT_LEDGER=1 writes decisions.tsv (27 columns, header, flag notes)" \
+  || bad "TESSERACT_LEDGER=1" "decisions.tsv missing or malformed (columns: $cols)"
+# TESSERACT_DM=audit (needs the ledger): the matrix verdicts are written next to the 1.7 decisions and
+# change nothing; TESSERACT_LEDGER_GZIP_BYTES compresses a large ledger and the object file. The
+# dataset above is error-free (no graph decision to audit), so these use the same genome read with
+# a 0.4% substitution error rate.
+python3 - "$TMP" <<'PY'
+import random, sys, gzip, os
+random.seed(7)
+d = sys.argv[1]
+g = open(os.path.join(d, "ref.fa")).read().split("\n")[1]
+def rc(s): return s[::-1].translate(str.maketrans("ACGT", "TGCA"))
+def err(s):
+    s = list(s)
+    for j in range(len(s)):
+        if random.random() < 0.004: s[j] = random.choice("ACGT")
+    return "".join(s)
+r1, r2 = [], []
+for i in range(12000):
+    p = random.randint(0, len(g) - 400)
+    frag = g[p:p + random.randint(280, 360)]
+    r1.append(err(frag[:150])); r2.append(err(rc(frag[-150:])))
+for name, rs in (("E1", r1), ("E2", r2)):
+    with gzip.open(os.path.join(d, f"{name}.fq.gz"), "wt") as fh:
+        for i, s in enumerate(rs):
+            fh.write(f"@r{i}\n{s}\n+\n{'I'*len(s)}\n")
+PY
+E1="$TMP/E1.fq.gz"; E2="$TMP/E2.fq.gz"
+mkdir -p "$TMP/ebase" "$TMP/dmaud" "$TMP/dmgz" "$TMP/dmnoled" "$TMP/dmact"
+"$BIN" -1 "$E1" -2 "$E2" -o "$TMP/ebase" -t 4 > "$TMP/ebase.log" 2>&1
+env TESSERACT_LEDGER=1 TESSERACT_DM=audit TESSERACT_DM_LEDGER=full TESSERACT_DM_OBJECTS=1 \
+    "$BIN" -1 "$E1" -2 "$E2" -o "$TMP/dmaud" -t 4 > "$TMP/dmaud.log" 2>&1; rc=$?
+ad=$(differs "$TMP/ebase" "$TMP/dmaud")
+[ "$rc" -eq 0 ] && [ -s "$TMP/dmaud/contigs.fasta" ] && [ -z "$ad" ] \
+  && ok "TESSERACT_DM=audit: assembly outputs identical" || bad "TESSERACT_DM=audit" "exit $rc, outputs differ:$ad"
+dmn=$(awk -F'\t' '$5 ~ /^dm:/ { n++ } END { print n+0 }' "$TMP/dmaud/decisions.tsv" 2>/dev/null)
+dmk=$(awk -F'\t' '$5 ~ /^dm:/ && $27 == "." { n++ } END { print n+0 }' "$TMP/dmaud/decisions.tsv" 2>/dev/null)
+[ "$dmn" -gt 0 ] && [ "$dmk" -eq 0 ] && [ -s "$TMP/dmaud/decisions.dm_cells.tsv" ] && [ -s "$TMP/dmaud/dm_objects.tsv" ] \
+  && grep -q '^\[dm\] audit cells=' "$TMP/dmaud.log" \
+  && ok "TESSERACT_DM=audit: $dmn dm rows, each with an obj_key; cells and object files written" \
+  || bad "TESSERACT_DM=audit rows" "dm rows=$dmn without key=$dmk, or a file is missing"
+env TESSERACT_LEDGER=1 TESSERACT_DM=audit TESSERACT_DM_LEDGER=full TESSERACT_DM_OBJECTS=1 TESSERACT_LEDGER_GZIP_BYTES=10000 \
+    "$BIN" -1 "$E1" -2 "$E2" -o "$TMP/dmgz" -t 4 > "$TMP/dmgz.log" 2>&1; rc=$?
+gd=$(differs "$TMP/ebase" "$TMP/dmgz")
+[ "$rc" -eq 0 ] && [ -z "$gd" ] && [ -s "$TMP/dmgz/decisions.tsv.gz" ] && [ ! -e "$TMP/dmgz/decisions.tsv" ] \
+  && [ -s "$TMP/dmgz/dm_objects.tsv.gz" ] && [ ! -e "$TMP/dmgz/dm_objects.tsv" ] \
+  && [ "$(gzip -dc "$TMP/dmgz/decisions.tsv.gz" | wc -l)" -eq "$(wc -l < "$TMP/dmaud/decisions.tsv")" ] \
+  && grep -q '^\[ledger\] rows=[0-9]* file=.*decisions.tsv.gz gzip bytes=[0-9]* rules: ' "$TMP/dmgz.log" \
+  && ok "TESSERACT_LEDGER_GZIP_BYTES: decisions.tsv.gz and dm_objects.tsv.gz, same rows, outputs identical, histogram in the close line" \
+  || bad "TESSERACT_LEDGER_GZIP_BYTES" "exit $rc, outputs differ:$gd, or the compressed files are wrong"
+env TESSERACT_DM=audit "$BIN" -1 "$E1" -2 "$E2" -o "$TMP/dmnoled" -t 4 > "$TMP/dmnoled.log" 2>&1; rc=$?
+nd=$(differs "$TMP/ebase" "$TMP/dmnoled")
+[ "$rc" -eq 0 ] && [ -z "$nd" ] && [ -z "$(newfiles "$TMP/dmnoled")" ] && [ ! -e "$TMP/dmnoled/decisions.dm_cells.tsv" ] \
+  && grep -q 'TESSERACT_DM=audit needs TESSERACT_LEDGER=1' "$TMP/dmnoled.log" \
+  && ok "TESSERACT_DM=audit without the ledger: says so, writes nothing, outputs identical" \
+  || bad "TESSERACT_DM=audit without the ledger" "exit $rc, outputs differ:$nd, or files written"
+env TESSERACT_LEDGER=1 TESSERACT_DM=act "$BIN" -1 "$E1" -2 "$E2" -o "$TMP/dmact" -t 4 > "$TMP/dmact.log" 2>&1; rc=$?
+cd2=$(differs "$TMP/ebase" "$TMP/dmact")
+[ "$rc" -eq 0 ] && [ -z "$cd2" ] && grep -q 'running as audit' "$TMP/dmact.log" \
+  && ok "TESSERACT_DM=act: reported and run as audit, outputs identical" \
+  || bad "TESSERACT_DM=act" "exit $rc, outputs differ:$cd2"
+grep -q '"evaluation": {' "$TMP/v18rep/report.json" \
+  && grep -q 'id="evaluation"' "$TMP/v18rep/report.html" \
+  && ok "TESSERACT_EVALUATE=1 reaches report.json and report.html" || bad "TESSERACT_EVALUATE=1" "no evaluation in the reports"
+[ -s "$TMP/v18rep/graph.svg" ] && grep -q 'id="graph"' "$TMP/v18rep/report.html" \
+  && grep -q "<title>$(grep -c '^S' "$TMP/v18rep/assembly_graph.gfa") segments</title>" "$TMP/v18rep/report.html" \
+  && ok "TESSERACT_GRAPH_FIGURE_CMD draws this run's GFA into report.html and graph.svg" \
+  || bad "TESSERACT_GRAPH_FIGURE_CMD" "figure missing from report.html or graph.svg"
+
+mkdir -p "$TMP/v18nofig"
+env TESSERACT_GRAPH_FIGURE_CMD="/nonexistent/plastr draw" \
+    "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/v18nofig" -t 4 > "$TMP/v18nofig.log" 2>&1; rc=$?
+fd=$(differs "$TMP/base" "$TMP/v18nofig")
+[ "$rc" -eq 0 ] && [ -z "$fd" ] && [ ! -e "$TMP/v18nofig/graph.svg" ] \
+  && grep -q 'The assembly graph was not drawn' "$TMP/v18nofig/report.html" \
+  && ok "a figure command that cannot run is one line in the report, not a failed run" \
+  || bad "failing figure command" "exit $rc, outputs differ:$fd"
+
+# The runner's options for them: --ledger, --evaluate auto|on|off, --graph-figure auto|on|off.
+RUNNER="$(cd "$(dirname "$0")/.." && pwd)/tesseract"
+ABSBIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+if [ -f "$RUNNER" ]; then
+  for spec in "--evaluate maybe" "--graph-figure sometimes"; do
+    TESSERACT_ASM="$ABSBIN" bash "$RUNNER" -1 "$R1" -2 "$R2" -o "$TMP/rbad" -t 4 $spec > "$TMP/rbad.log" 2>&1; rc=$?
+    [ "$rc" -eq 2 ] && grep -q "needs auto, on or off" "$TMP/rbad.log" && [ ! -e "$TMP/rbad/contigs.fasta" ] \
+      && ok "tesseract rejects $spec" || bad "tesseract $spec" "exit $rc, expected 2 with a message"
+  done
+  TESSERACT_ASM="$ABSBIN" bash "$RUNNER" -1 "$R1" -2 "$R2" -o "$TMP/roff" -t 4 --gc-robust off \
+      --evaluate off --graph-figure off > "$TMP/roff.log" 2>&1; rc1=$?
+  TESSERACT_ASM="$ABSBIN" TESSERACT_GRAPH_FIGURE_CMD="sh '$TMP/draw.sh'" bash "$RUNNER" -1 "$R1" -2 "$R2" \
+      -o "$TMP/ron" -t 4 --gc-robust off --ledger --evaluate on > "$TMP/ron.log" 2>&1; rc2=$?
+  xd=$(differs "$TMP/roff" "$TMP/ron")
+  [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && [ -s "$TMP/ron/contigs.fasta" ] && [ -z "$xd" ] \
+    && ok "tesseract --ledger --evaluate on (+ figure): assembly outputs identical to all three off" \
+    || bad "tesseract report options" "exit $rc1/$rc2, outputs differ:$xd"
+  [ -z "$(newfiles "$TMP/roff")" ] && ! grep -qE '^ +(OK|WARN|FAIL) +(evaluation|graph figure|ledger) ' "$TMP/roff/SUMMARY.txt" \
+    && ok "tesseract with the three off: no new file, no new summary line" \
+    || bad "tesseract --evaluate off --graph-figure off" "new output:$(newfiles "$TMP/roff")"
+  [ -s "$TMP/ron/decisions.tsv" ] && [ -s "$TMP/ron/graph.svg" ] \
+    && grep -qE '^ +OK +ledger ' "$TMP/ron/SUMMARY.txt" && grep -qE '^ +OK +graph figure ' "$TMP/ron/SUMMARY.txt" \
+    && grep -qE '^ +(OK|WARN) +evaluation ' "$TMP/ron/SUMMARY.txt" \
+    && ok "tesseract --ledger --evaluate on: decisions.tsv, graph.svg and their summary lines" \
+    || bad "tesseract --ledger --evaluate on" "missing output or summary line"
+  # auto (the default of both): with plastr, node and a mapper on the PATH the runner asks for
+  # the figure and the evaluation by itself. Stand-ins, so the check does not depend on what is
+  # installed: this plastr accepts exactly `draw --help` and `draw GRAPH.gfa -o OUT.svg`.
+  mkdir -p "$TMP/fakebin"
+  printf '%s\n' '#!/bin/sh' '[ "$1" = draw ] || exit 2' '[ "$2" = --help ] && exit 0' \
+    '[ $# -ge 4 ] && [ "$3" = -o ] || { echo "usage: plastr draw GRAPH.gfa -o OUT.svg" >&2; exit 2; }' \
+    'for a in "$@"; do case "$a" in --highlight=*) [ -s "${a#--highlight=}" ] || exit 5;; esac; done' \
+    'printf '"'"'<svg xmlns="http://www.w3.org/2000/svg"><title>plastr %s segments</title></svg>\n'"'"' "$(grep -c "^S" "$2")" > "$4"' \
+    > "$TMP/fakebin/plastr"
+  printf '%s\n' '#!/bin/sh' 'echo v20.0.0' > "$TMP/fakebin/node"   # figure_possible asks for node --version (>= 18)
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$TMP/fakebin/minimap2"
+  chmod +x "$TMP/fakebin/plastr" "$TMP/fakebin/node" "$TMP/fakebin/minimap2"
+  PATH="$TMP/fakebin:$PATH" TESSERACT_ASM="$ABSBIN" bash "$RUNNER" -1 "$R1" -2 "$R2" -o "$TMP/rauto" -t 4 \
+      --gc-robust off > "$TMP/rauto.log" 2>&1; rc=$?
+  ad=$(differs "$TMP/roff" "$TMP/rauto")
+  [ "$rc" -eq 0 ] && [ -z "$ad" ] && [ ! -e "$TMP/rauto/decisions.tsv" ] \
+    && grep -q "<title>plastr $(grep -c '^S' "$TMP/rauto/assembly_graph.gfa") segments</title>" "$TMP/rauto/graph.svg" \
+    && grep -qE '^ +OK +graph figure ' "$TMP/rauto/SUMMARY.txt" \
+    && ok "tesseract, auto with plastr and node on the PATH: figure drawn by 'plastr draw GFA -o SVG', outputs identical" \
+    || bad "tesseract --graph-figure auto" "exit $rc, outputs differ:$ad, or no figure"
+  grep -q "^\[config\] TESSERACT_EVAL_MAPPER=$TMP/fakebin/minimap2\$" "$TMP/rauto/assembly.log" \
+    && grep -q '"evaluation": {' "$TMP/rauto/report.json" \
+    && grep -qE '^ +(OK|WARN) +evaluation ' "$TMP/rauto/SUMMARY.txt" \
+    && ok "tesseract, auto with a mapper on the PATH: evaluation asked for, mapper path passed" \
+    || bad "tesseract --evaluate auto" "no evaluation, or the mapper path was not passed"
+  # the runner's GC retry reads only the resolver's [gc-repeat] line, never the evaluation's
+  printf '%s\n' '[evaluate] enabled=1 eval_gc_bias=2.17 x=1' 'gc_bias=9.9 stray' > "$TMP/gclog.txt"
+  gcfn=$(grep '^gcbias_of()' "$RUNNER")
+  [ -n "$gcfn" ] && [ -z "$(bash -c "$gcfn"'; gcbias_of "$1"' _ "$TMP/gclog.txt")" ] \
+    && [ "$(printf '%s\n' '[gc-repeat] enabled=1 gc_bias=1.23 gc_p50=1' >> "$TMP/gclog.txt"; bash -c "$gcfn"'; gcbias_of "$1"' _ "$TMP/gclog.txt")" = 1.23 ] \
+    && ok "runner GC retry reads gc_bias only from [gc-repeat]" || bad "runner gcbias_of" "reads a non-resolver gc_bias"
+  bash "$RUNNER" --help | grep -q -- '--evaluate MODE' && bash "$RUNNER" --help | grep -q -- '--graph-figure MODE' \
+    && bash "$RUNNER" --help | grep -q -- '--ledger ' \
+    && ok "tesseract --help lists the three options" || bad "tesseract --help" "an option is missing"
+fi
 
 # --- 4. the model path ------------------------------------------------------
 if [ -x "$MODELBIN" ]; then

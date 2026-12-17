@@ -12,6 +12,7 @@
 #include "assembler.h"
 #include "defaults.h"
 #include "envflags.h"
+#include "evaluate.h"
 #include "resolve.h"
 #include "version.h"
 #include "kmer.h"
@@ -125,6 +126,23 @@ void usage() {
         "      --no-gfa            skip assembly_graph.gfa\n"
         "      --no-html           skip report.html (report.json is always written)\n"
         "      --unitigs           also write unitigs.fasta (pre-resolution graph)\n"
+        "  Report-only switches, set in the environment and off by default (the tesseract\n"
+        "  command sets them: --ledger, --evaluate, --graph-figure). None changes a contig:\n"
+        "      TESSERACT_LEDGER=1           write decisions.tsv, one row per decision taken on\n"
+        "                                   a graph node or a join, with the numbers behind it\n"
+        "      TESSERACT_EVALUATE=1         evaluate the finished assembly without a reference;\n"
+        "                                   TESSERACT_EVAL_MAPPER=/path/to/minimap2 (or bwa)\n"
+        "                                   names the mapper for its read audit, and\n"
+        "                                   TESSERACT_EVAL_DEPTH=X the read depth it samples\n"
+        "                                   to (default 125; 0 = every read). Writes\n"
+        "                                   evaluation.tsv, evaluation.contigs.tsv,\n"
+        "                                   evaluation.junctions.tsv, evaluation.disputed.tsv,\n"
+        "                                   evaluation.events.tsv, evaluation.linkage.tsv\n"
+        "  The same evaluation on contigs that already exist, from any assembler:\n"
+        "      tesseract-asm evaluate --contigs F [--gfa G] -1 R1 -2 R2 -o DIR [-t N]\n"
+        "      (tesseract-asm evaluate --help)\n"
+        "      TESSERACT_GRAPH_FIGURE_CMD=CMD   draw the graph into report.html and graph.svg:\n"
+        "                                   CMD <gfa> <svg-out> is run after the GFA is written\n"
         "\n"
         "ASSEMBLY\n"
         "  -k, --kmers LIST        comma-separated k values, e.g. 21,33,55,77\n"
@@ -263,6 +281,9 @@ int main(int argc, char** argv) {
     bool organismForce = false;   // om2 C3: run an explicit --organism the detection gate refused
 
     if (argc < 2) { usage(); return 1; }
+    // v1.8: `tesseract-asm evaluate ...` scores existing contigs against their reads (the
+    // evaluation module on its own; src/evaluate.h). Nothing below runs for it.
+    if (std::strcmp(argv[1], "evaluate") == 0) return evaluate::cliMain(argc - 1, argv + 1);
 
     auto needValue = [&](int& i, const char* flag) -> const char* {
         if (i + 1 >= argc) {

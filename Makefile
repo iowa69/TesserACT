@@ -27,7 +27,7 @@ LDFLAGS   += -pthread
 LDLIBS    += -lz
 
 .PHONY: componenttest all native debug asan clean install uninstall test unittest check model flagcheck \
-        envguard pytest recipecheck
+        envguard pytest recipecheck runnercheck
 
 # The model builder is deliberately NOT part of `all` or `install`. A model's value
 # is in how its panel was assembled and what was withheld from it; a file of the
@@ -158,6 +158,10 @@ pytest: $(BIN) $(FORKBIN)
 recipecheck: $(BIN)
 	@bash tests/check_conda_recipe.sh
 
+# The bash runner against a stand-in engine (retries, option parsing, figure quoting, summary lines).
+runnercheck:
+	@bash tests/check_runner.sh
+
 # Header dependencies of the test binaries (tests/test_env.h and the library headers).
 -include $(patsubst %,%.d,$(COMPBINS) $(FORKBIN))
 
@@ -165,7 +169,7 @@ $(UNITBIN): $(UNITSRC) $(UNITOBJS) | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -I$(SRCDIR) $(UNITSRC) $(UNITOBJS) $(LDFLAGS) $(LDLIBS) -o $@
 
 # Everything: unit tests then the end-to-end suite.
-check: unittest componenttest envguard test flagcheck pytest recipecheck
+check: unittest componenttest envguard test flagcheck pytest recipecheck runnercheck
 
 # `tesseract` is the only command on the PATH. The engine and the model fetcher are helpers it
 # calls from libexec/tesseract; the organism-detection sketch goes to share/tesseract.
@@ -176,6 +180,7 @@ install: $(BIN)
 	@install -m 755 tesseract $(DESTDIR)$(PREFIX)/bin/tesseract
 	@install -m 755 $(BIN) $(LIBEXEC)/$(BIN)
 	@install -m 755 scripts/tesseract-get-models $(LIBEXEC)/tesseract-get-models
+	@install -m 755 scripts/tesseract-draw-graph $(LIBEXEC)/tesseract-draw-graph
 	@install -m 644 scripts/models.sha256 $(LIBEXEC)/models.sha256
 	@install -m 644 models/om2detect.sketch $(SHARE)/om2detect.sketch
 	@echo "installed $(DESTDIR)$(PREFIX)/bin/tesseract"

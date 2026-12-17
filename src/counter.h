@@ -75,6 +75,7 @@ struct CountingStats {
     double peakCoverage = 0;        // coverage mode of solid k-mers
     double estimatedGenomeSize = 0;
     std::vector<uint64_t> histogram;   // count -> distinct k-mers with it
+    std::vector<uint64_t> readsOnlyHistogram;   // the same before the carry-over was added (setReadsOnlyHistogram)
     // Coverage below which an edge is error-level, fitted from this rung's own histogram
     // rather than assumed as a fixed multiple of the mean. SPAdes fits one per rung and
     // its values move a long way across a ladder (7, 10, 4, 12, 2 on one library), which a
@@ -90,6 +91,10 @@ public:
     // Counting is where memory peaks, so this is the only place worth guarding.
     void setMemoryLimit(long long bytes) { memoryLimit_ = bytes; }
     bool exceededMemory() const { return exceeded_; }
+    // graph-8: when set, count() with a carry-over keeps the histogram of the reads alone in
+    // stats().readsOnlyHistogram (counting reads first, then the contigs); costs one pass over the
+    // shards and no recount.
+    void setReadsOnlyHistogram(bool on) { wantReadsHistogram_ = on; }
     // Declared here and defaulted in the .cpp so `Shard` may stay incomplete in
     // every other translation unit.
     ~KmerCounter();
@@ -136,6 +141,8 @@ private:
     CountingStats stats_;
     long long memoryLimit_ = 0;
     bool exceeded_ = false;
+    bool wantReadsHistogram_ = false;
+    std::vector<uint64_t> histogramOfShards() const;
 };
 
 }  // namespace ts

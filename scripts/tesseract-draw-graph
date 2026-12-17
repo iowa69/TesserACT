@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# tesseract-draw-graph <graph.gfa> <out.svg> [<highlight-ids>]
+#
+# The drawer the runner points TESSERACT_GRAPH_FIGURE_CMD at (--graph-figure auto|on). It draws
+# the assembly graph with Plastr's headless `plastr draw` (needs Node.js >= 18, no browser):
+# segments >= 1 kb, at most 5000, coloured by depth. The optional third argument is a file of
+# GFA segment names, one per line, that the picture marks (the evaluation's findings).
+#
+# Environment (all optional):
+#   PLASTR_BIN        the plastr executable (default: plastr on PATH, then the `plastr` conda
+#                     environment under $CONDA_PREFIX/../plastr, ~/miniconda3, ~/miniforge3)
+#   PLASTR_NODE       Node.js executable, as Plastr itself accepts it
+#   DRAW_MIN_LENGTH   hide segments shorter than this (default 1000)
+#   DRAW_MAX_NODES    draw at most this many segments (default 5000)
+#   DRAW_COLOUR       depth (default) | gc | ...  as `plastr draw --colour`
+#   DRAW_TITLE        figure title (default: "Assembly graph (<output directory name>)")
+#   DRAW_SEED         layout seed (default 1)
+#
+# Exit status is that of `plastr draw` (3 = Node.js missing, 4 = drawing failed); 2 for a bad
+# call, 127 when no plastr is found. The engine treats any non-zero status as "not drawn".
+set -euo pipefail
+[ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: $0 <graph.gfa> <out.svg> [<highlight-ids>]" >&2; exit 2; }
+
+find_plastr() {
+    [ -n "${PLASTR_BIN:-}" ] && { printf '%s\n' "$PLASTR_BIN"; return 0; }
+    command -v plastr 2>/dev/null && return 0
+    local d
+    for d in "${CONDA_PREFIX:+$CONDA_PREFIX/envs/plastr}" "${CONDA_PREFIX:+$(dirname "$CONDA_PREFIX")/plastr}" "$HOME/miniconda3/envs/plastr" \
+             "$HOME/miniforge3/envs/plastr" "$HOME/mambaforge/envs/plastr" "$HOME/anaconda3/envs/plastr"; do
+        [ -n "$d" ] && [ -x "$d/bin/plastr" ] && { printf '%s\n' "$d/bin/plastr"; return 0; }
+    done
+    return 1
+}
+PLASTR="$(find_plastr)" || { echo "plastr was not found (install it, or set PLASTR_BIN)" >&2; exit 127; }
+# Node may live beside plastr (a conda environment) without being on the PATH.
+PATH="$(dirname "$PLASTR"):$PATH"
+
+args=(draw "$1" -o "$2"
+  "--min-length=${DRAW_MIN_LENGTH:-1000}" "--max-nodes=${DRAW_MAX_NODES:-5000}"
+  "--colour=${DRAW_COLOUR:-depth}" "--seed=${DRAW_SEED:-1}"
+  "--title=${DRAW_TITLE:-Assembly graph ($(basename "$(dirname "$(readlink -f "$1")")"))}")
+if [ $# -eq 3 ] && [ -s "$3" ]; then args+=("--highlight=$3"); fi
+exec "$PLASTR" "${args[@]}"

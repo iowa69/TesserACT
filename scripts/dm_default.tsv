@@ -1,0 +1,69 @@
+#dm_version=1
+#tau_remove=0.05  #tau_join=0.01  #min_n=50
+class	cell	prio	verdict	status	predicate	n	bad	upper	source
+TIP	TIP.0	10	KEEP	act	n_sib<=0	0	0	.	4.2: no alternative continuation, a contig end
+TIP	TIP.1	20	REMOVE	fixed	len_k<=L_tip_s;r<1.0	0	0	.	4.2: present value graph.cpp:578 without the single-link restriction
+TIP	TIP.3	30	REMOVE	act	len_k>L_tip_s;len_k<=L_tip_l;r<0.2;d_rel<0.25	0	0	.	4.2: long-tip cut against s(u); not measured
+TIP	TIP.L	40	REMOVE	fixed	len_k<=L_tip_l;d_rel<0.12	0	0	.	4.2: present absolute branch graph.cpp:581 against s(u)
+TIP	TIP.Lf	45	REMOVE	fixed	len_k<=L_tip_l;depth_ro<3	0	0	.	4.2: the 3-read floor of TIP.L
+TIP	TIP.2	50	DEFER	act	len_k<=L_tip_s;r>=1.0;r<2.0;d_rel<0.5	0	0	.	4.2: SPAdes rctc 2.0; not measured
+TIP	TIP.9	90	KEEP	act		0	0	.	4.2: default
+BULGE	BUL.0	10	KEEP	act	ctx>=1.3;r_b>=0.3	0	0	.	4.3: difference between repeat copies (R7)
+BULGE	BUL.1	20	REMOVE	act	len_k<=L_bulge;r_b<0.2;dead_end_delta<=0	471	7	0.0277333	4.3: superbubble rule 287/3 (64) + 177/4 (66)
+BULGE	BUL.2a	30	REMOVE	act	len_k<=L_bulge;r_b>=0.2;r_b<0.3;d_rel<0.5;edits<=2;s_model<=sm_nb;dead_end_delta<=0	53	3	0.139849	4.3: 0.2-0.3 band, 50/3
+BULGE	BUL.2b	31	REMOVE	act	len_k<=L_bulge;r_b>=0.2;r_b<0.3;d_rel<0.5;homopolymer=1;s_model<=sm_nb;dead_end_delta<=0	53	3	0.139849	4.3: 0.2-0.3 band, homopolymer indel (shares the 50/3)
+BULGE	BUL.L	40	REMOVE	fixed	d_rel<0.35;identity>=identity_min;dead_end_delta<=0;len_k<=L_bulge	0	0	.	4.3: present absolute cap graph.cpp:675 against s(u); I3 and the length cap added
+BULGE	BUL.3	50	DEFER	act	r_b>=0.2;r_b<0.3	0	0	.	4.3: second look (6.2)
+BULGE	BUL.9	90	KEEP	act		0	0	.	4.3: r_b >= 0.3 and everything else; both arms recorded
+CON	CON.0a	10	KEEP	act	len_k>L_ec	0	0	.	4.4: no long connector is worth cutting
+CON	CON.0b	11	KEEP	act	dead_end_delta>0	0	0	.	4.4: I3 guard over all links
+CON	CON.0c	12	KEEP	act	d_rel>=0.75	0	0	.	4.4: r_lo>=0.5 and d_rel>=0.75 is 38/553
+CON	CON.1	20	REMOVE	fixed	r_hi<0.1	3	0	0.631597	4.4: present rule TESSERACT_EC_RELATIVE, residue 3/0
+CON	CON.L	21	REMOVE	fixed	d_rel<0.12	0	0	.	4.4: present absolute cut graph.cpp:1398 against s(u)
+CON	CON.Lf	22	REMOVE	fixed	depth_ro<3	0	0	.	4.4: the 3-read floor of CON.L
+CON	CON.2	30	REMOVE	act	len_k<=L_ec;dead_end_delta<=0;r_lo<0.1;d_rel<0.25	196	3	0.039082	work3/pooled_cells.md
+CON	CON.3	40	REMOVE	act	len_k<=L_ec;dead_end_delta<=0;r_lo>=0.1;r_lo<0.2;d_rel<0.25	139	8	0.101448	work3/pooled_cells.md; candidate until the ledger label puts its bound under tau
+CON	BR.1	50	REMOVE	act	topo=t_branch;r<0.2;d_rel<0.25;subtree_ok=1;dead_end_delta<=0	109	1	0.0427814	4.4: 108/1 without the subtree condition
+CON	BR.2	55	DEFER	act	topo=t_branch;r<0.2;d_rel>=0.25;d_rel<0.5	48	4	0.180637	4.4: 44/4
+CON	CON.4	60	DEFER	act	len_k<=L_ec;dead_end_delta<=0;r_lo<0.2;d_rel>=0.25;d_rel<0.5	142	14	0.14983	work3/pooled_cells.md
+CON	CON.5	70	DEFER	act	r_lo<0.2;d_rel>=0.5;d_rel<0.75	45	14	0.4429	4.4: 31/14
+CON	CON.6	80	DEFER	act	r_lo>=0.2;d_rel<0.25	144	31	0.279284	4.4: 113/31
+CON	CON.9	90	KEEP	act		0	0	.	4.4: default
+ISO	ISO.0a	10	KEEP	act	circular=1	0	0	.	4.5: small plasmids are isolated
+ISO	ISO.0b	11	KEEP	act	d_rel>=0.75	0	0	.	4.5
+ISO	ISO.1	20	REMOVE	fixed	topo=t_isolated;len_k<=L_tip_s;d_rel<0.25	0	0	.	4.5: present rule graph.cpp:1419 with s(u) for the mean
+ISO	ISO.2	30	REMOVE	act	topo=t_isolated;len_k<=L_iso;final_rung=1	17	0	0.161566	4.5: SPAdes isolated-edge remover, residue 9/0 and 8/0
+ISO	WEAK.1	40	REMOVE	fixed	topo=t_weak;nb_ratio<0.10;d_rel<0.25;len_k<=L_ec;dead_end_delta<=0	0	0	.	4.5: present rule graph.cpp:1430 with a length cap and I3
+ISO	WEAK.2	50	DEFER	act	topo=t_weak;nb_ratio<0.10;d_rel<0.25	0	0	.	4.5: longer, or creating a dead end
+ISO	ISO.9	90	KEEP	act		0	0	.	4.5: default
+REP	REP.1	5	CORE	act	n_entries>=2;n_exits>=2;entry_min_frac>=0.25;arm_sum_ratio>=0.6;arm_sum_ratio<=1.4	0	0	.	4.6: arm-sum form of R1; theta independent, so it precedes REP.0 (an unconverged fit must not turn a core into an anchor)
+REP	REP.0a	10	UNIQUE	act	s_model=sm_peak;peak_ratio>=0.6;peak_ratio<=1.4;len_bp>=two_k	0	0	.	4.6: unconverged fit may not decide (R1); length >= 2k added
+REP	REP.0b	11	UNSURE	act	s_model=sm_peak	0	0	.	4.6: otherwise UNSURE
+REP	REP.2	30	CORE	act	len_le_reach=1;both_branch=1;d_rel>1.3	0	0	.	4.6: present rule resolve.cpp:1358
+REP	REP.3	40	REPEAT	act	d_rel>1.6	0	0	.	4.6: present value resolve.cpp:48, do not lower it
+REP	REP.4	50	UNIQUE	fixed	len_bp>=two_k;d_rel<=1.6	0	0	.	4.6: present anchor rule resolve.cpp:959
+REP	REP.9	90	UNSURE	act		0	0	.	4.6: default
+JOIN	JOIN.0	10	REFUSE	act	PP<=pp_veto_bound;pa_ap_min>=3	0	0	.	4.7: veto, rival entry and rival exit linked; NODE_140/151/181/160
+JOIN	JOIN.0b	11	REFUSE	act	core=1;L>i50;L<=i95_62;PP<=1;pa_ap_sum>=3	0	0	.	misassembly_patterns.md 11 R2 row 3: upper insert band, rival linkage and at most one own pair
+JOIN	JOIN.1	20	REFUSE	act	direct_repeat=1	0	0	.	4.7: direct-repeat guard (SPAdes NODE_12)
+JOIN	JOIN.6	30	REFUSE	act	pair_exp<=0.10;pair_expect>=11	0	0	.	4.7: real short-core misjoins give 0-0.05
+JOIN	JOIN.8	35	DEFER	act	trunc=1;pair_exp<0.35	0	0	.	4.7: lone candidate after truncation (the rival set is incomplete); before every ACCEPT row
+JOIN	JOIN.2	40	ACCEPT	act	core=1;L<=i50;PP>=3;PP>=pp_rival3	0	0	.	4.7: single reads or pairs span
+JOIN	JOIN.3	50	ACCEPT	act	core=1;L>i50;L<=i95_62;PP>=2;pa_ap_sum<=0	0	0	.	4.7: upper insert tail only
+JOIN	JOIN.7	55	DEFER	act	pair_exp>0.10;pair_exp<0.35	0	0	.	4.7: band not calibrated on core-spanning true adjacencies; ACCEPT only through JOIN.2 or JOIN.3, so before JOIN.4a/9a/10a
+JOIN	JOIN.4a	60	ACCEPT	act	L>i95_62;chain_ok=1	0	0	.	4.7: chain of copy-distinguishing sites
+JOIN	JOIN.4b	61	DEFER	act	L>i95_62	0	0	.	4.7: end the contig at the core
+JOIN	JOIN.9a	70	ACCEPT	act	same_dest=1;PP>=3;PP>=pp_rival3	0	0	.	4.7: route by entry-to-arm linkage
+JOIN	JOIN.9b	71	DEFER	act	same_dest=1	0	0	.	4.7: interior left UNPHASED
+JOIN	JOIN.10a	80	ACCEPT	act	src=src_thread;route_unique=1;support>=link_bar;from_core=0;reach_ratio<=2	0	0	.	4.7: read-thread nomination
+JOIN	JOIN.10b	81	DEFER	act	src=src_thread	0	0	.	4.7
+JOIN	JOIN.11a	90	ACCEPT	fixed	src=src_scaffold;support>=scaf_bar;mutual=1;pair_exp>=0.35;best_over_second>=tie	0	0	.	4.7: scaffold join, present bar resolve.cpp:2309
+JOIN	JOIN.11b	91	DEFER	act	src=src_scaffold	0	0	.	4.7
+JOIN	JOIN.5	100	ACCEPT	fixed	core=0;pair_exp>=0.35;best_over_second>=tie;support>=link_bar	0	0	.	4.7: point junctions, true adjacencies >= 0.5 of control (455 tests)
+JOIN	JOIN.99	990	DEFER	act		0	0	.	default
+GAP	GAP.0	10	DEFER	act	end_repeat=1	0	0	.	4.8: never close onto a repeat end
+GAP	GAP.1	20	ACCEPT	act	gap_kind=gap_overlap;votes>=2;comp_ratio<0.3	0	0	.	4.8: competitor ratio is a start value
+GAP	GAP.2	30	DEFER	act	gap_kind=gap_overlap;votes>=2	0	0	.	4.8
+GAP	GAP.3	40	ACCEPT	act	gap_kind=gap_fill;fill_depth>=2;fill_depth_rel>=0.12;alt_ratio<0.3;len_ok=1	0	0	.	4.8: floor of gapfill.cpp:862 against the local depth
+GAP	GAP.4	50	ACCEPT	act	gap_kind=gap_bridge;flank_d_min>=0.4;flank_d_max<=1.6;len_bp>=two_K;accept_ok=1	0	0	.	4.8: eligibility of dropout_bridge.cpp:185 against s(u)
+GAP	GAP.9	90	DEFER	act		0	0	.	default

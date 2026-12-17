@@ -83,6 +83,8 @@ const Spec kTable[] = {
     R("TESSERACT_CHIMERA_FLOOR", -kAny, kAny),
     R("TESSERACT_EC_LEN_MULT", -1e15, 1e15),                 // times k, then cast to size_t
     R("TESSERACT_LOCAL_WEAK", -kAny, kAny),
+    R("TESSERACT_EC_RELATIVE", 0.0, 1.0),                    // gc-aware-repeat: relative erroneous-connection cut; 0 = off
+    R("TESSERACT_BUBBLE_RELATIVE", 0.0, 1.0),                // gc-aware-repeat: relative bubble-loser cap; 0 = off
     // phase 2, workstream plasmid (deep_norm.cpp): DEEP_NORM read thinning, off unless set
     R("TESSERACT_DEEP_NORM", 0.0, 1e9),                      // thin pairs whose median k-mer count >= F x peak; 0 = off
     R("TESSERACT_DEEP_NORM_TARGET", 0.0, 1e9),               // ... keeping about F x peak (2)
@@ -93,6 +95,8 @@ const Spec kTable[] = {
     // paired resolver (resolve.cpp)
     K("TESSERACT_WEIGHTED_RESOLVER_COVERAGE", Kind::Binary), // default on
     K("TESSERACT_WEIGHTED_ELIGIBLE_COVERAGE", Kind::Binary),
+    K("TESSERACT_GC_AWARE_REPEAT", Kind::Binary),            // gc-aware-repeat: repeat test against GC-expected single-copy depth
+    K("TESSERACT_CROSS_SOURCE_EXCLUSION", Kind::Binary),     // gc-aware-repeat: both-ends-branching sources count as shared repeat evidence
     K("TESSERACT_ROUTE_DISTANCE", Kind::Binary),
     K("TESSERACT_EXACT_READ_THREADS", Kind::Binary),         // default on
     R("TESSERACT_MATCH_DOMINANCE", -kAny, kAny),
@@ -243,6 +247,117 @@ const Spec kTable[] = {
     K("TESSERACT_P2_PROVENANCE", Kind::Binary),              // provenance manifest (report-only)
     K("TESSERACT_P2_DETECT_REPORT", Kind::Binary),           // organism detection as a report (report-only)
     K("TESSERACT_P2_DETECT_SKETCH", Kind::Text),             // its sketch (else OM2_DETECT_SKETCH / MODEL_DIR)
+    // v1.8 (review/v18: PLAN.md rule ids, PORT_SPEC.md section 5). Every flag below is default
+    // OFF and is read through src/v18_flags.h (v18::graphRules, v18::resolverRules, v18::hooks);
+    // unset, or set to its off value (0), the run is the 1.7.0 path byte for byte.
+    // v1.8 graph rules (graph.cpp; package WP-G)
+    K("TESSERACT_SPADES_EC_ORDER", Kind::Binary),            // PORT 5.1: connections removed in ascending coverage, re-tested, compressed
+    R("TESSERACT_SPADES_BULGE_RATIO", 0.0, 2.0),             // PORT 5.2: bulge removed at cov <= ratio x best alternative; 0 = off
+    K("TESSERACT_SPADES_TIP_TOPOLOGY", Kind::Binary),        // PORT 5.3: a tip may hang off a junction with several trunks
+    K("TESSERACT_SPADES_TIP_REQUEUE", Kind::Binary),         // PORT 5.4: shortest first, compress and re-queue inside one pass
+    K("TESSERACT_SPADES_SCHEDULE", Kind::Binary),            // PORT 5.5: ten ramped iterations, then until quiet
+    K("TESSERACT_SPADES_ISOLATED_FINAL", Kind::Binary),      // PORT 5.6: isolated unitigs removed once, at the end, by length
+    K("TESSERACT_SPADES_CLEANUP", Kind::Binary),             // PORT 5.7: tips and bulges again after gap closing
+    K("TESSERACT_SPADES_UNITS", Kind::Binary),               // PORT 5.8: length bounds in k-mers, SPAdes rounding
+    K("TESSERACT_SPADES_EC_BOUND", Kind::Binary),            // PORT 5.9: fitted connection bound (needs EC_ORDER and SCHEDULE)
+    K("TESSERACT_SPADES_EARLY_GAPCLOSE", Kind::Binary),      // PORT 5.11: pair-nominated gap closer also before simplification
+    K("TESSERACT_SPADES_BULGE_PATHS", Kind::Binary),         // PORT 5.12: the alternative may be a path of unitigs (needs BULGE_RATIO)
+    K("TESSERACT_SPADES_BULGE_PROJECT", Kind::Binary),       // PORT 5.13: a removed bulge's coverage is added to the kept path
+    R("TESSERACT_SPADES_TIP_RCTC", 0.0, 10.0),               // PORT 5.10: constant tip ratio, cov <= r x (sibling + 1); 0 = off
+    R("TESSERACT_PATH_BULGE", 0.0, 1.0),                     // G1: path-aware bulge removal at this depth ratio; 0 = off
+    K("TESSERACT_EC_ALL_LINKS", Kind::Binary),               // G3: the relative connector cut tests every link and guards dead ends
+    K("TESSERACT_SIMPLIFY_CONVERGE", Kind::Binary),          // S1: simplify until a round changes nothing (hard cap)
+    K("TESSERACT_LOCAL_WEAK_GUARD", Kind::Binary),           // M9: locally-weak removal gets a length cap and a dead-end guard
+    // v1.8 resolver and join rules (resolve.cpp, dropout_bridge.cpp, gapfill.cpp; package WP-R)
+    K("TESSERACT_GC_FIT_CONVERGE", Kind::Binary),            // R1: the GC-depth fit iterates to a fixed point
+    K("TESSERACT_COLLAPSED_CORE", Kind::Binary),             // M2: a both-ends-branching over-covered core counts as a repeat
+    K("TESSERACT_LONE_EVIDENCE", Kind::Binary),              // M3: a lone candidate still needs pairs or an exact thread
+    K("TESSERACT_THREAD_SUPPORT", Kind::Binary),             // M4: thread joins need depth-scaled support on both sides
+    K("TESSERACT_SCAF_RUNNERUP", Kind::Binary),              // M5: scaffold joins pass a runner-up ratio on both ports
+    K("TESSERACT_GAPFILL_LOCAL_FLOOR", Kind::Binary),        // D1: gap-fill floor = max(2, 0.12 x local depth), no cap
+    K("TESSERACT_LOCAL_UNIQUE", Kind::Binary),               // R4: local uniqueness makes a unitig anchorable
+    K("TESSERACT_DROPOUT_LOCAL", Kind::Binary),              // R5: dropout-bridge eligibility from local expected depth
+    K("TESSERACT_PAIR_BAR_LOCAL", Kind::Binary),             // R6: pair bar relative to the local expectation
+    K("TESSERACT_SPADES_RR_AMBIGUOUS_ALL", Kind::Binary),    // PORT 5.14: a voter that supports every candidate is dropped
+    K("TESSERACT_SPADES_RR_REACH_ALL", Kind::Binary),        // PORT 5.14: a voter must be able to reach every candidate
+    K("TESSERACT_SPADES_RR_TRIVIAL_SUFFIX", Kind::Binary),   // PORT 5.14: members after the last merge junction do not vote
+    K("TESSERACT_SPADES_RR_WEIGHT", Kind::Binary),           // PORT 5.14: expected-weighted share of supporting voters
+    K("TESSERACT_SPADES_SCAF_MUST_OVERLAP", Kind::Binary),   // PORT 5.14: refuse a scaffold join whose ends must overlap and do not
+    R("TESSERACT_SPADES_RR_SUPPORT_RATIO", 0.0, 1.0),        // PORT 5.14: support iff observed >= ratio x expected pairs; 0 = off
+    // v1.8 decision ledger, evaluation and graph figure (ledger.cpp, evaluate.cpp, report_graph.cpp)
+    K("TESSERACT_LEDGER", Kind::Binary),                     // write <outdir>/decisions.tsv (report-only)
+    C("TESSERACT_LEDGER_MODE", "sample|full"),               // graph-3: sample (default, bounded) or every graph row
+    I("TESSERACT_LEDGER_MAX_ROWS", 1, 2000000000LL),         // graph-3: cap on graph rows written in sample mode (default 250000)
+    I("TESSERACT_LEDGER_MAX_DM_ROWS", 1, 2000000000LL),      // cap on decision-matrix rows written in sample mode, counted apart from the graph rows (default 250000)
+    K("TESSERACT_EVALUATE", Kind::Binary),                   // run the evaluation module (report-only)
+    K("TESSERACT_EVAL_MAPPER", Kind::Text),                  // path of minimap2 or bwa for its read audit
+    R("TESSERACT_EVAL_DEPTH", 0.0, 1e6),                     // read depth its audit samples to (default 125; 0 = every read)
+    K("TESSERACT_GRAPH_FIGURE_CMD", Kind::Text),             // a command run as: CMD <gfa> <svg-out> (report-only)
+    // ---- v1.8 WP-G flags ----
+    K("TESSERACT_BUBBLE_GUARDS", Kind::Binary),              // F7 + R7: guards on every bubble rule (relative branch only for single-edit bubbles, weaker-flank test, no pop of a copy difference in a raised-depth region)
+    // ---- end v1.8 WP-G flags ----
+    // ---- v1.8 WP-R part C flags ----
+    // Join guards of the resolver (review/v18 REGRESSION.md section 5 F1-F5, misassembly_patterns.md
+    // section 11 R1-R9). All default OFF; read through v18::joinGuardRules() (src/v18_flags.h).
+    K("TESSERACT_WEAK_CORE_GUARD", Kind::Binary),            // F1: a weak (near-tied) join is refused when either port is a topological core
+    K("TESSERACT_ANCHOR_NONCORE", Kind::Binary),             // F2: a read hitting a core and a non-core unitig anchors on the non-core one
+    K("TESSERACT_LOOP_DOMINANCE", Kind::Binary),             // F4: thread routes by dominance + diagonal; a pruned loop-back is a rival
+    K("TESSERACT_CORE_LOOKTHROUGH", Kind::Binary),           // F5: a short, relatively deep or looping core is looked through, not anchored on
+    K("TESSERACT_ARM_CORE", Kind::Binary),                   // R1: collapsed core defined by its own arms
+    K("TESSERACT_LINKAGE_VETO", Kind::Binary),               // R2: entry-to-exit linkage PP/PA/AP required to cross a core
+    K("TESSERACT_ROUTE_LINKED", Kind::Binary),               // R3: same-destination routes chosen by linked arm, then depth agreement
+    K("TESSERACT_THREAD_REACH", Kind::Binary),               // R5: a lone observed thread route counts only if every rival exit is as reachable
+    K("TESSERACT_DIRECT_REPEAT_GUARD", Kind::Binary),        // R8: a direct join may not skip a segment attached to the repeat at both ends
+    K("TESSERACT_REPEAT_END_MARK", Kind::Binary),            // R9: ends.tsv overhang and depth ratio for contig ends inside multi-copy repeats
+    // ---- end v1.8 WP-R part C flags ----
+    // ---- v1.8 WP-R review-fix flags ----
+    K("TESSERACT_GAPFILL_PROVE_TRUNCATED", Kind::Binary),    // WP-R: a budget-stopped fill is re-searched at the dominance floor
+    // ---- end v1.8 WP-R review-fix flags ----
+    // ---- v1.8 evaluation-completion flags ----
+    // The evaluator's open items (Opus review evaluation-4 ... evaluation-9). All default OFF and report-only;
+    // read through v18::evalRules() (src/v18_flags.h). TESSERACT_EVAL_COMPLETE=1 switches all eight on.
+    K("TESSERACT_EVAL_LINK_ALL", Kind::Binary),              // evaluation-4: the linkage pass maps every read, with the unscaled break floors
+    K("TESSERACT_EVAL_PARITY_UNKNOWN", Kind::Binary),        // evaluation-4: a stretch with an unmeasured step has "parity unknown", not a parity
+    K("TESSERACT_EVAL_R10", Kind::Binary),                   // evaluation-4: census R10 conditions decide REFUTED (break) against FLAGGED for a linkage hit
+    K("TESSERACT_EVAL_ARMS", Kind::Binary),                  // evaluation-5: bubble-arm composite junction rows; linkage and core/link rows reconciled
+    K("TESSERACT_EVAL_COMPOSITE", Kind::Binary),             // evaluation-6: composite core rows over several unitigs; a pair span must dominate PA and AP
+    K("TESSERACT_EVAL_EVENTS", Kind::Binary),                // evaluation-7: rows merged into events in evaluation.tsv, evaluation.events.tsv and the report
+    K("TESSERACT_EVAL_GRAPH_NA", Kind::Binary),              // evaluation-8: no refuted number without a graph (n/a); a foreign assembly's graph and paths accepted
+    K("TESSERACT_EVAL_GC_FIT_LONG", Kind::Binary),           // evaluation-9: the GC-against-depth fit uses windows of contigs of at least 20 kb
+    K("TESSERACT_EVAL_COMPLETE", Kind::Binary),              // all eight evaluation-completion flags on
+    // ---- end v1.8 evaluation-completion flags ----
+    // ---- v1.8 WP-DM flags ----
+    // The decision-matrix engine (decision_matrix.{h,cpp}). Default off: with TESSERACT_DM unset or 0
+    // nothing is evaluated and no row is written (invariant I1).
+    C("TESSERACT_DM", "0|audit|act"),                        // matrix engine: off, audit (ledger only) or act
+    K("TESSERACT_DM_CLASSES", Kind::Text),                   // classes that act (tip,bulge,con,iso,rep,join,gap); the rest only audit
+    K("TESSERACT_DM_TABLE", Kind::Text),                     // path of a decision_matrix.tsv replacing the compiled-in table
+    C("TESSERACT_DM_LEDGER", "0|sample|full"),               // ledger rows of the matrix (needs TESSERACT_LEDGER=1)
+    // ---- end v1.8 WP-DM flags ----
+    // ---- v1.8 SC flags ----
+    // Self-calibration stage v1 (selfcal.{h,cpp}, strand_evidence.{h,cpp}). Every switch is default
+    // OFF: with all of them unset no table is built, no read is scanned and the run is the 1.8
+    // integration tree byte for byte. The ratios and the cap are tunables of the strand rules and
+    // are read only when one of the switches is on.
+    K("TESSERACT_SELFCAL", Kind::Binary),                    // 1 = TESSERACT_STRAND_BUBBLES + _TIPS + _EC together
+    C("TESSERACT_STRAND_MODE", "additive|veto"),             // additive (default under SELFCAL): the release/base decision stands, the strand rule only adds ERROR-class removals; veto: veto semantics (a REAL call also keeps what the base removes) on the round-4 gate (measured false-error rate, arm-scale prior), not byte-for-byte round 3
+    K("TESSERACT_SELFCAL_DUMP", Kind::Text),                 // DEBUG ONLY: a directory; per rung the gate sample, error-band branches and every strand decision (no effect on the output)
+    K("TESSERACT_STRAND_BUBBLES", Kind::Binary),             // bubble arms (popBubbles, bulges, path bulges): strand verdict decides the relative pops
+    K("TESSERACT_STRAND_TIPS", Kind::Binary),                // tips: a one-strand tip may go above the tip ratio, a balanced one never by the coverage rule
+    K("TESSERACT_STRAND_EC", Kind::Binary),                  // connectors: a one-strand one may go above the bound, a balanced one never by the coverage rule
+    K("TESSERACT_STRAND_ABS_VETO", Kind::Binary),            // a balanced arm is also kept against the absolute-cap bubble pop (default: absolute-cap pops are left alone)
+    I("TESSERACT_STRAND_CAP", 1, 2000000000LL),              // query-set cap, k-mers per rung (default 4000000)
+    R("TESSERACT_STRAND_FLOOR", 0.0, 1.0),                   // ratio at or under which any arm goes whatever its class (default 0.05)
+    R("TESSERACT_STRAND_ERR_RATIO", 0.0, 1.0),               // error-class arm popped at ratio <= this (default 0.5)
+    R("TESSERACT_STRAND_UND_RATIO", 0.0, 1.0),               // undecided arm popped at ratio <= this (default 0.2)
+    R("TESSERACT_STRAND_TIP_CAP", 0.0, 10.0),                // one-strand tip clipped up to this ratio to its sibling (default 0.5)
+    R("TESSERACT_STRAND_EC_CAP", 0.0, 1.0),                  // one-strand connector cut up to this ratio to its weaker junction's best sibling (default 0.3)
+    // ---- end v1.8 SC flags ----
+    // ---- v1.8 SC ledger flags ----
+    // Ledger keys and the decision-matrix audit hooks (ledger.{h,cpp}, dm_audit.{h,cpp}). Default off.
+    I("TESSERACT_LEDGER_GZIP_BYTES", 1, 2000000000LL), // gzip decisions.tsv at close when it is larger than this many bytes (default: never)
+    K("TESSERACT_DM_OBJECTS", Kind::Binary),                 // with TESSERACT_DM=audit and the ledger on: write dm_objects.tsv(.gz), the sequence of each decided object, for dm_fit.py --ref
+    // ---- end v1.8 SC ledger flags ----
     // read by tesseract-eskape, tesseract-klebsiella and tesseract-get-models
     K("TESSERACT_ASM", Kind::External),
     K("TESSERACT_KP_MODEL", Kind::External),

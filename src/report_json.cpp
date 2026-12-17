@@ -291,6 +291,21 @@ bool writeJsonReport(const std::string& path, const AssemblyReport& rep, std::st
         w.s += ",\n";
     }
 
+    // v1.8 evaluation (src/evaluate.h): present only when TESSERACT_EVALUATE=1 ran the module
+    // (see AssemblyReport::evaluation); with it off no key is written.
+    if (rep.evaluation.ran && !rep.evaluation.json.empty()) {
+        w.key("evaluation");
+        w.s += rep.evaluation.json;
+        w.s += ",\n";
+    }
+
+    // v1.8 SC (src/selfcal.h): the strand formula of this library; absent unless a strand switch ran.
+    if (!rep.selfcalJson.empty()) {
+        w.key("selfcal");
+        w.s += rep.selfcalJson;
+        w.s += ",\n";
+    }
+
     w.openObj("assembly");
     w.uint("contigs", rep.contigs.size());
     w.uint("total_length", rep.totalLength);

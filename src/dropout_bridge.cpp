@@ -10,10 +10,19 @@
 #include <utility>
 #include <vector>
 
+#include "dm_audit.h"
 #include "kmer.h"
+#include "ledger.h"
+#include "resolve_evidence.h"
 #include "util.h"
+#include "v18_flags.h"
 
 namespace ts {
+
+// src/resolve.h declares this too; it is repeated here because resolve.h also declares a ts::Hit
+// that this file's own anonymous Hit would make ambiguous.
+std::vector<double> expectedSingleCopyDepths(const UnitigGraph& graph, const SequenceStore& reads,
+                                             bool* gcModelApplied);
 
 namespace {
 
@@ -174,6 +183,17 @@ DropoutBridgeStats bridgeDropouts(UnitigGraph& g, const SequenceStore& reads, in
     const int gMax = static_cast<int>(reads.maxReadLength()) - 2 * kW;
 
     // ---- 1. eligible dead ends ------------------------------------------------------
+    // R5 (TESSERACT_DROPOUT_LOCAL, default off): the depth band is taken around the single-copy
+    // depth expected for THIS unitig (theta, or theta x the GC model's expectation) instead of
+    // the genome-wide median, which on a library with GC coverage bias leaves no dead end
+    // eligible (E. coli library 1: 36 dead ends, 0 eligible).
+    const bool dropoutLocal = v18::resolverRules().dropoutLocal;
+    std::vector<double> localSingle;
+    size_t localOnlyEligible = 0, globalOnlyEligible = 0;
+    if (dropoutLocal) {
+        localSingle = expectedSingleCopyDepths(g, reads, nullptr);
+        if (localSingle.empty()) std::fprintf(stderr, "[dropout-local] enabled=1 no_expected_depth=1 (global band kept)\n");
+    }
     std::vector<End> ends;
     const size_t tailWant = static_cast<size_t>(std::max(kW, K - 1));
     for (uint32_t u = 0; u < g.nodes.size(); ++u) {
@@ -183,7 +203,19 @@ DropoutBridgeStats bridgeDropouts(UnitigGraph& g, const SequenceStore& reads, in
             if (!U.ends[e].empty()) continue;
             ++st.deadEnds;
             if (U.seq.size() < static_cast<size_t>(2 * K)) continue;
-            if (!(U.coverage >= 0.4 * med && U.coverage <= 1.6 * med)) continue;
+            const bool globalBand = U.coverage >= 0.4 * med && U.coverage <= 1.6 * med;
+            if (dropoutLocal && u < localSingle.size() && localSingle[u] > 0) {
+                const bool localBand = detail::dropoutDepthEligible(U.coverage, localSingle[u]);
+                if (localBand && !globalBand) ++localOnlyEligible;
+                if (!localBand && globalBand) ++globalOnlyEligible;
+                if (ledger::enabled() && localBand != globalBand)
+                    ledger::graph(K, 0, "dropout_local", u, static_cast<long long>(U.seq.size()), U.coverage,
+                                  med, med > 0 ? U.coverage / med : ledger::kNA, localSingle[u],
+                                  static_cast<int>(U.ends[0].size()), static_cast<int>(U.ends[1].size()),
+                                  localBand ? "keep" : "refuse",
+                                  localBand ? "eligible_on_local_depth_not_global" : "eligible_on_global_depth_not_local");
+                if (!localBand) continue;
+            } else if (!globalBand) continue;
             End en;
             en.u = u;
             en.e = static_cast<uint8_t>(e);
@@ -197,6 +229,9 @@ DropoutBridgeStats bridgeDropouts(UnitigGraph& g, const SequenceStore& reads, in
             ends.push_back(std::move(en));
         }
     }
+    if (dropoutLocal)
+        std::fprintf(stderr, "[dropout-local] enabled=1 dead_ends=%zu eligible=%zu local_only=%zu global_only=%zu\n",
+                     st.deadEnds, ends.size(), localOnlyEligible, globalOnlyEligible);
 
     // ---- 2. anchor index --------------------------------------------------------------
     // Every canonical A-mer of every window, then two uniqueness filters: exactly one
@@ -457,8 +492,39 @@ DropoutBridgeStats bridgeDropouts(UnitigGraph& g, const SequenceStore& reads, in
         for (const auto& kv : gCount) {
             if (kv.second > modal) { modal = kv.second; mode = kv.first; }
         }
+        // M10 (TESSERACT_LEDGER, report-only): one row per bridge decision between two dead
+        // ends that at least two read pairs nominate. pairs_from = distinct pairs, thread_reads
+        // = distinct fragments spanning the dropout; the split column carries the rest.
+        auto ledgerRow = [&](const char* decision, const char* why) {
+            if (!ledger::enabled() || nPairs < 2) return;
+            char detail[224];
+            std::snprintf(detail, sizeof detail,
+                          "gap=%d;reads=%zu;modal=%zu;cov_a=%.2f;cov_b=%.2f;len_a=%zu;len_b=%zu;partners_a=%u;partners_b=%u",
+                          static_cast<int>(mode), nReads, modal, EA.cov, EB.cov, EA.len, EB.len,
+                          strong[n0.a], strong[n0.b]);
+            const uint64_t jkey = ledger::key::join(g.nodes[EA.u].seq, EA.e, g.nodes[EB.u].seq, EB.e, K);
+            ledger::join(K, "dropout", EA.u, EA.e, EB.u, EB.e, static_cast<double>(nPairs), ledger::kNA, -1,
+                         ledger::kNA, static_cast<long long>(frags.size()), detail, decision, why, jkey);
+            if (dmaudit::on()) {   // v1.8 SC: matrix audit, reads only
+                dm::Features gf;
+                gf.gap_kind = 3;   // gap_bridge
+                gf.votes = static_cast<double>(nPairs);
+                gf.len_bp = static_cast<double>(mode);
+                dmaudit::gap("dropout", K, 0, EA.u, EA.e, EB.u, EB.e, jkey, decision, gf, [&]() {
+                    dmaudit::ObjectSeq o;
+                    const std::string& sa = g.nodes[EA.u].seq;
+                    const std::string& sb = g.nodes[EB.u].seq;
+                    const std::string a = EA.e == 1 ? sa : reverseComplement(sa);
+                    const std::string b = EB.e == 0 ? sb : reverseComplement(sb);
+                    o.a = a.size() > 150 ? a.substr(a.size() - 150) : a;
+                    o.b = b.size() > 150 ? b.substr(0, 150) : b;
+                    return o;
+                });
+            }
+        };
         auto refuse = [&](size_t& counter, const char* why) {
             ++counter;
+            ledgerRow("refuse", why);
             if (trace && nPairs >= minReads) {
                 std::fprintf(stderr,
                              "[dropoutbridge-refused] reason=%s a=%u:%d b=%u:%d gap=%d reads=%zu "
@@ -518,18 +584,48 @@ DropoutBridgeStats bridgeDropouts(UnitigGraph& g, const SequenceStore& reads, in
     for (const Accepted& ac : accepted) {
         const End& EA = ends[ac.a];
         const End& EB = ends[ac.b];
-        if (g.nodes[EA.u].deleted || g.nodes[EB.u].deleted) continue;
-        if (!g.nodes[EA.u].ends[EA.e].empty() || !g.nodes[EB.u].ends[EB.e].empty()) continue;
+        // M10: the outcome of an accepted bridge at insertion (report-only).
+        auto ledgerRow = [&](const char* decision, const char* why) {
+            if (!ledger::enabled()) return;
+            char detail[192];
+            std::snprintf(detail, sizeof detail, "gap=%d;reads=%zu;modal=%zu;cov_a=%.2f;cov_b=%.2f;len_a=%zu;len_b=%zu",
+                          static_cast<int>(ac.g), ac.reads, ac.modal, EA.cov, EB.cov, EA.len, EB.len);
+            const uint64_t jkey = ledger::key::join(g.nodes[EA.u].seq, EA.e, g.nodes[EB.u].seq, EB.e, K);
+            ledger::join(K, "dropout", EA.u, EA.e, EB.u, EB.e, static_cast<double>(ac.pairs), ledger::kNA, -1,
+                         ledger::kNA, static_cast<long long>(ac.frags), detail, decision, why, jkey);
+            if (dmaudit::on()) {   // v1.8 SC: matrix audit, reads only
+                dm::Features gf;
+                gf.gap_kind = 3;   // gap_bridge
+                gf.votes = static_cast<double>(ac.pairs);
+                gf.len_bp = static_cast<double>(ac.g);
+                dmaudit::gap("dropout", K, 0, EA.u, EA.e, EB.u, EB.e, jkey, decision, gf, [&]() {
+                    dmaudit::ObjectSeq o;
+                    const std::string& sa = g.nodes[EA.u].seq;
+                    const std::string& sb = g.nodes[EB.u].seq;
+                    const std::string a = EA.e == 1 ? sa : reverseComplement(sa);
+                    const std::string b = EB.e == 0 ? sb : reverseComplement(sb);
+                    o.a = a.size() > 150 ? a.substr(a.size() - 150) : a;
+                    o.b = b.size() > 150 ? b.substr(0, 150) : b;
+                    return o;
+                });
+            }
+        };
+        if (g.nodes[EA.u].deleted || g.nodes[EB.u].deleted) { ledgerRow("refuse", "end_deleted"); continue; }
+        if (!g.nodes[EA.u].ends[EA.e].empty() || !g.nodes[EB.u].ends[EB.e].empty()) {
+            ledgerRow("refuse", "end_already_bridged");
+            continue;
+        }
         std::string bseq = EA.tail.substr(EA.tail.size() - K1);
         if (ac.g >= 0) {
             bseq += ac.consensus;
             bseq += EB.head.substr(0, K1);
         } else {
             const size_t o = static_cast<size_t>(-ac.g);
-            if (o > K1) continue;
+            if (o > K1) { ledgerRow("refuse", "overlap_longer_than_k_minus_1"); continue; }
             bseq += EB.head.substr(o, K1 - o);
         }
-        if (bseq.size() < static_cast<size_t>(K)) continue;   // must be a legal unitig
+        if (bseq.size() < static_cast<size_t>(K)) { ledgerRow("refuse", "bridge_shorter_than_k"); continue; }   // must be a legal unitig
+        ledgerRow("accept", ac.g < 0 ? "bridged_overlap" : "bridged_gap");
         if (trace) {
             const size_t fl = 30;
             std::string junction = EA.tail.substr(EA.tail.size() - fl);

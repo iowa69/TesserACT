@@ -3,8 +3,13 @@
 #include "emit_fixflags.h"
 #include "envflags.h"
 #include "graph_coverage.h"
+#include "dm_audit.h"
+#include "ledger.h"
 #include "resolve_evidence.h"
 #include "read_thread_evidence.h"
+#include "linkage.h"
+#include "resolve_core.h"
+#include "v18_flags.h"
 
 #include "organism.h"   // forEachMarkerKmer, for the plasmid vouch below
 
@@ -14,7 +19,10 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <set>
 #include <mutex>
+#include <numeric>
 #include <cstdlib>
 #include <thread>
 
@@ -168,6 +176,10 @@ constexpr uint32_t kMinPlasmidVouch = 2;
 constexpr size_t kMaxMatchedRepeat = 3000;
 constexpr double kMatchDominance = 3.0;
 
+// v1.8 F2/F5: the longest unitig that counts as a core by topology alone (both ends branch) before
+// the insert model is known. A longer one is its own anchor.
+constexpr size_t kAnchorCoreMaxLen = 1000;
+
 constexpr int kMaxProbes = 12;        // k-mer lookups per read before deciding
 constexpr int kMinVotes = 2;
 constexpr int kAnchorK = 31;
@@ -206,9 +218,10 @@ int checkFixCoupling(std::FILE* log) {
 
 PairedResolver::PairedResolver(const UnitigGraph& graph, const SequenceStore& reads, int threads,
                                int minLinkSupport, double tieRatio, double linkSupportPerX,
-                               int minScaffoldSupport)
+                               int minScaffoldSupport, bool quiet)
     : g_(graph), reads_(reads), threads_(threads > 0 ? threads : 1), k_(graph.k()),
       kMap_(std::min(kAnchorK, graph.k())),
+      quiet_(quiet),
       minLinkSupport_(minLinkSupport), tieRatio_(tieRatio),
       linkSupportPerX_(linkSupportPerX >= 0 ? linkSupportPerX : 0.10),
       minScaffoldSupport_(minScaffoldSupport) {
@@ -253,9 +266,298 @@ PairedResolver::PairedResolver(const UnitigGraph& graph, const SequenceStore& re
     stats_.legacyMedian = legacyMedian;
     stats_.thetaEstimator = estimator;
     stats_.thetaPopulation = population;
-    std::fprintf(stderr,
+    if (!quiet_) std::fprintf(stderr,
         "[resolver] run=1 theta=%.4f repeatThreshold=%.4f estimator=%s legacyMedian=%.4f population=%zu\n",
         stats_.theta, stats_.repeatThreshold, estimator, legacyMedian, population);
+    fitGcAwareRepeatThresholds();
+}
+
+double PairedResolver::repeatThresholdOf(uint32_t u) const {
+    return u < repeatThr_.size() ? repeatThr_[u] : medianCoverage_ * kRepeatMultiplier;
+}
+
+std::vector<double> PairedResolver::expectedSingleCopyDepths() const {
+    std::vector<double> single;
+    if (!(medianCoverage_ > 0)) return single;
+    single.resize(g_.nodes.size());
+    for (uint32_t u = 0; u < single.size(); ++u) single[u] = repeatThresholdOf(u) / kRepeatMultiplier;
+    return single;
+}
+
+std::vector<double> expectedSingleCopyDepths(const UnitigGraph& graph, const SequenceStore& reads,
+                                             bool* gcModelApplied) {
+    const PairedResolver quiet(graph, reads, 1, 2, 2.0, 0.10, 0, /*quiet=*/true);
+    if (gcModelApplied) *gcModelApplied = quiet.gcModelApplied();
+    return quiet.expectedSingleCopyDepths();
+}
+
+// GC-aware repeat test (gc-aware-repeat; TESSERACT_GC_AWARE_REPEAT, default off).
+//
+// The repeat test compares a unitig's depth with ONE single-copy depth, theta. That assumes
+// depth does not depend on sequence composition. On a library with GC coverage bias it does:
+// on the NextSeq 2x300 STEC isolates E. coli libraries 1/2 read depth rises ~10x from 34% to 62% GC,
+// so 91-98% of the sequence above 54% GC sits over 1.6 x theta, is called a collapsed
+// repeat, cannot seed, end or be traversed, and walls off both neighbours.
+//
+// Model. Depth is theta x f(GC of the sequenced fragment) x copy number. A unitig's depth is
+// the MEAN over its length, and f is strongly convex (x10 over 28 GC points), so it must not be
+// compared with f(mean GC): a 60 kb unique unitig at 50% GC whose windows include 21% at
+// >= 56% GC has a mean depth of 1.8 x theta, and f(50%) would call it a repeat (Jensen). The
+// expected single-copy depth of unitig u is therefore theta x E(u), E(u) the mean of f over
+// u's kGcWindow-base windows (about one fragment). A unitig shorter than one window is one
+// window, widened by up to kGcContext bases of each neighbour.
+//
+// Fit. f starts flat at 1 and is refined kFitRounds times: every unitig's residual
+// r = (depth / theta) / E(u) is credited to the GC bins of its windows, weighted by window
+// length, and each bin's f is multiplied by the weighted median residual of its bin (pooled
+// with up to +-kMaxPool neighbours until it holds kMinBinMass bases; bins with no estimate
+// take the nearest). Medians keep the minority of true repeats from pulling f up.
+//
+// Measured on the k=127 graph of E. coli library 1 against chromosome copy number in the closed
+// relative CP013029 (>= 99% identity, >= 300 bp unitigs): single-copy unitigs called repeat
+// 101 / 648 kb (release) -> 49 / 296 kb; multi-copy unitigs called unique 74 / 38 kb -> 61 /
+// 31 kb. (Fitting f on whole-unitig GC instead gave 60 / 569 kb and 72 / 37 kb.)
+//
+// Nothing changes on an unbiased library: when the fitted f varies by less than kMinSpread
+// across the bins that hold real mass, every threshold stays kRepeatMultiplier x theta.
+void PairedResolver::fitGcAwareRepeatThresholds() {
+    const size_t n = g_.nodes.size();
+    const double flat = medianCoverage_ * kRepeatMultiplier;
+    repeatThr_.assign(n, flat);
+    // The fit runs on every run (milliseconds) so that its gc_bias score is in every log: the
+    // tesseract runner's postflight reads it to decide whether the library needs the GC-robust
+    // profile. The thresholds are applied only when the flag is on.
+    const bool enabled = env::on("TESSERACT_GC_AWARE_REPEAT", false);
+    if (!(medianCoverage_ > 0)) {
+        if (!quiet_) std::fprintf(stderr, "[gc-repeat] enabled=%d applied=0 reason=no_theta\n", enabled ? 1 : 0);
+        return;
+    }
+    constexpr size_t kGcWindow = 400;      // about one sequenced fragment
+    constexpr size_t kGcContext = 200;     // bases taken from each neighbour of a short unitig
+    constexpr int kBins = 101;             // 0..100 % GC, 1 % wide
+    constexpr double kMinBinMass = 20000;  // bases a bin needs for its own estimate
+    constexpr int kMaxPool = 4;            // pool up to +-4 bins to reach that mass
+    constexpr int kFitRounds = 8;
+    constexpr double kMinFactor = 0.3, kMaxFactor = 12.0;
+    constexpr double kMinSpread = 1.3;     // max/min fitted factor below this: no bias, no change
+
+    auto countGc = [](const std::string& s, size_t from, size_t len, size_t& gc, size_t& acgt) {
+        const size_t end = std::min(s.size(), from + len);
+        for (size_t i = from; i < end; ++i) {
+            const char c = s[i];
+            if (c == 'G' || c == 'C' || c == 'g' || c == 'c') { ++gc; ++acgt; }
+            else if (c == 'A' || c == 'T' || c == 'a' || c == 't') ++acgt;
+        }
+    };
+    auto binOf = [](size_t gc, size_t acgt) {
+        return static_cast<int>(std::lround(100.0 * static_cast<double>(gc) / static_cast<double>(acgt)));
+    };
+
+    // Windows of every live unitig: (GC bin, bases), flattened with per-unitig offsets.
+    struct Win { int bin; double bases; };
+    std::vector<Win> wins;
+    std::vector<size_t> wBegin(n + 1, 0);
+    for (uint32_t u = 0; u < n; ++u) {
+        wBegin[u] = wins.size();
+        const Unitig& U = g_.nodes[u];
+        if (U.deleted || U.seq.empty() || !std::isfinite(U.coverage) || U.coverage <= 0) continue;
+        const size_t len = U.seq.size();
+        if (len < kGcWindow) {
+            size_t gc = 0, acgt = 0;
+            countGc(U.seq, 0, len, gc, acgt);
+            for (int e = 0; e < 2; ++e) {
+                for (const Link& l : U.ends[e]) {
+                    if (l.to >= n || g_.nodes[l.to].deleted) continue;
+                    const std::string& V = g_.nodes[l.to].seq;
+                    const size_t take = std::min(kGcContext, V.size());
+                    // toEnd 0: we enter V at its 5' start; toEnd 1: at its 3' end.
+                    countGc(V, l.toEnd == 0 ? 0 : V.size() - take, take, gc, acgt);
+                }
+            }
+            if (acgt) wins.push_back({binOf(gc, acgt), static_cast<double>(len)});
+        } else {
+            const size_t nw = len / kGcWindow;
+            for (size_t i = 0; i < nw; ++i) {
+                const size_t a = i * len / nw, b = (i + 1) * len / nw;
+                size_t gc = 0, acgt = 0;
+                countGc(U.seq, a, b - a, gc, acgt);
+                if (acgt) wins.push_back({binOf(gc, acgt), static_cast<double>(b - a)});
+            }
+        }
+    }
+    wBegin[n] = wins.size();
+
+    auto wmedian = [](std::vector<std::pair<double, double>>& v) {
+        std::sort(v.begin(), v.end());
+        double tot = 0;
+        for (const auto& x : v) tot += x.second;
+        double acc = 0;
+        for (const auto& x : v) {
+            acc += x.second;
+            if (acc >= tot / 2) return x.first;
+        }
+        return 0.0;
+    };
+    std::vector<double> f(kBins, 1.0);
+    auto expected = [&](uint32_t u) {
+        double num = 0, den = 0;
+        for (size_t i = wBegin[u]; i < wBegin[u + 1]; ++i) { num += f[wins[i].bin] * wins[i].bases; den += wins[i].bases; }
+        return den > 0 ? num / den : 0.0;
+    };
+    std::vector<double> mass(kBins, 0.0);
+    for (const Win& w : wins) mass[w.bin] += w.bases;
+    std::vector<char> ownMass(kBins, 0);
+    for (int b = 0; b < kBins; ++b) ownMass[b] = mass[b] >= kMinBinMass;
+
+    // R1 (TESSERACT_GC_FIT_CONVERGE, v1.8, default off). The release fit below is eight
+    // undamped multiplicative rounds, and it is not a fixed point: on an unbiased library the
+    // per-bin medians feed back on each other and the curve keeps spreading (K. pneumoniae
+    // K. pneumoniae library 1, gc_bias 0.78: spread 1.14 -> 2.53 over the eight rounds, 7.9 after sixty), so
+    // the spread gate below calls the library biased and moves its repeat calls. With the flag:
+    //   - each round moves log f by kFitDamping x log(median residual), then smooths log f over
+    //     the neighbouring GC bins (detail::smoothGcCurve); without the smoothing the iteration
+    //     has no fixed point on the unbiased panel libraries (measured, review/v18 R1);
+    //   - it stops when no bin holding real mass moved by more than kFitTolerance (in log f),
+    //     or after kFitMaxRounds;
+    //   - "biased" is decided from gc_bias (single-copy depth at the genome's p95 GC over that
+    //     at its median GC) >= kGcBiasBar, the same bar the runner's --gc-robust auto uses,
+    //     not from the spread; below the bar every threshold stays kRepeatMultiplier x theta.
+    const bool fitConverge = v18::resolverRules().gcFitConverge;
+    constexpr double kFitDamping = 0.5;
+    constexpr double kFitTolerance = 0.002;
+    constexpr int kFitMaxRounds = 200;
+    constexpr double kGcBiasBar = 1.8;
+    std::vector<double> spreadByRound;
+    bool fitConverged = false;
+    auto ownSpread = [&]() {
+        double a = 1e300, z = 0;
+        for (int b = 0; b < kBins; ++b) {
+            if (!ownMass[b]) continue;
+            a = std::min(a, f[b]);
+            z = std::max(z, f[b]);
+        }
+        return z > 0 ? z / a : 1.0;
+    };
+
+    const int fitRounds = fitConverge ? kFitMaxRounds : kFitRounds;
+    for (int round = 0; round < fitRounds; ++round) {
+        std::vector<std::vector<std::pair<double, double>>> resid(kBins);
+        for (uint32_t u = 0; u < n; ++u) {
+            if (wBegin[u] == wBegin[u + 1]) continue;
+            const double e = expected(u);
+            if (!(e > 0)) continue;
+            const double r = (g_.nodes[u].coverage / medianCoverage_) / e;
+            for (size_t i = wBegin[u]; i < wBegin[u + 1]; ++i) resid[wins[i].bin].push_back({r, wins[i].bases});
+        }
+        std::vector<double> upd(kBins, 0.0);
+        for (int b = 0; b < kBins; ++b) {
+            double m = mass[b];
+            int w = 0;
+            while (m < kMinBinMass && w < kMaxPool) {
+                ++w;
+                if (b - w >= 0) m += mass[b - w];
+                if (b + w < kBins) m += mass[b + w];
+            }
+            if (m < kMinBinMass) continue;
+            std::vector<std::pair<double, double>> pool;
+            for (int j = std::max(0, b - w); j <= std::min(kBins - 1, b + w); ++j)
+                pool.insert(pool.end(), resid[j].begin(), resid[j].end());
+            if (!pool.empty()) upd[b] = wmedian(pool);
+        }
+        // Bins without an estimate take the nearest bin that has one (flat extrapolation).
+        for (int b = 0; b < kBins; ++b) {
+            if (upd[b] > 0) continue;
+            for (int d = 1; d < kBins; ++d) {
+                if (b - d >= 0 && upd[b - d] > 0) { upd[b] = upd[b - d]; break; }
+                if (b + d < kBins && upd[b + d] > 0) { upd[b] = upd[b + d]; break; }
+            }
+            if (!(upd[b] > 0)) upd[b] = 1.0;
+        }
+        if (!fitConverge) {
+            for (int b = 0; b < kBins; ++b) f[b] = std::min(kMaxFactor, std::max(kMinFactor, f[b] * upd[b]));
+            continue;
+        }
+        std::vector<double> logF(kBins);
+        for (int b = 0; b < kBins; ++b) logF[b] = std::log(f[b]) + kFitDamping * std::log(upd[b]);
+        detail::smoothGcCurve(logF, mass, kMinBinMass);
+        double moved = 0;
+        for (int b = 0; b < kBins; ++b) {
+            const double next = std::min(kMaxFactor, std::max(kMinFactor, std::exp(logF[b])));
+            if (ownMass[b]) moved = std::max(moved, std::fabs(std::log(next / f[b])));
+            f[b] = next;
+        }
+        spreadByRound.push_back(ownSpread());
+        if (moved < kFitTolerance) { fitConverged = true; break; }
+    }
+
+    double lo = 1e300, hi = 0;
+    for (int b = 0; b < kBins; ++b) {
+        if (!ownMass[b]) continue;
+        lo = std::min(lo, f[b]);
+        hi = std::max(hi, f[b]);
+    }
+    const double spread = hi > 0 ? hi / lo : 1.0;
+    // gc_bias: single-copy depth at the genome's 95th-percentile window GC over that at its
+    // median window GC. Anchored to the genome's own composition, so a 33% GC genome is judged
+    // on its own GC-rich tail. Measured on default runs: 5.22 and 4.87 on the GC-biased
+    // E. coli libraries 1 / 2 (NextSeq 2x300); 1.05 and 1.37 on two unbiased Salmonella libraries.
+    // On the forced-on graph, four more unbiased libraries scored 0.78-1.22.
+    double gcBias = 1.0;
+    int p50 = -1, p95 = -1;
+    {
+        double tot = 0, acc = 0;
+        for (int b = 0; b < kBins; ++b) tot += mass[b];
+        for (int b = 0; b < kBins && tot > 0; ++b) {
+            acc += mass[b];
+            if (p50 < 0 && acc >= 0.50 * tot) p50 = b;
+            if (p95 < 0 && acc >= 0.95 * tot) p95 = b;
+        }
+        if (p50 >= 0 && p95 >= 0 && f[p50] > 0) gcBias = f[p95] / f[p50];
+    }
+    const bool biased = fitConverge ? (hi > 0 && gcBias >= kGcBiasBar) : (hi > 0 && spread >= kMinSpread);
+    const bool apply = enabled && biased;
+    size_t freed = 0, freedBp = 0, added = 0, addedBp = 0;
+    if (biased) {
+        for (uint32_t u = 0; u < n; ++u) {
+            if (wBegin[u] == wBegin[u + 1]) continue;
+            const double e = expected(u);
+            if (!(e > 0)) continue;
+            const double thr = flat * e;
+            const double cov = g_.nodes[u].coverage;
+            const bool wasRepeat = cov > flat, isRep = cov > thr;
+            if (wasRepeat && !isRep) { ++freed; freedBp += g_.nodes[u].seq.size(); }
+            if (!wasRepeat && isRep) { ++added; addedBp += g_.nodes[u].seq.size(); }
+            if (apply) repeatThr_[u] = thr;   // flag off: counted ("would"), not applied
+        }
+    }
+    gcModelApplied_ = apply;
+    if (quiet_) return;
+    std::string curve;
+    for (int b = 30; b <= 70; b += 2) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%s%d:%.2f", curve.empty() ? "" : ",", b, f[b]);
+        curve += buf;
+    }
+    std::fprintf(stderr,
+        "[gc-repeat] enabled=%d model=windowed applied=%d gc_bias=%.2f gc_p50=%d gc_p95=%d spread=%.2f "
+        "windows=%zu freed=%zu freed_bp=%zu added=%zu added_bp=%zu curve=%s\n", enabled ? 1 : 0,
+        apply ? 1 : 0, gcBias, p50, p95, spread, wins.size(), freed, freedBp, added, addedBp,
+        curve.c_str());
+    if (fitConverge) {
+        // One line per construction, only with the flag: the spread after every round, so a
+        // fit that does not settle is visible. (No "gc_bias" key here: the runner's postflight
+        // reads the first one in the log, which is the [gc-repeat] line above.)
+        std::string trace;
+        for (size_t i = 0; i < spreadByRound.size(); ++i) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%s%zu:%.2f", i ? "," : "", i + 1, spreadByRound[i]);
+            trace += buf;
+        }
+        std::fprintf(stderr,
+            "[gc-fit] converge=1 rounds=%zu converged=%d tolerance=%.4f damping=%.2f bias_bar=%.2f "
+            "biased=%d spread_by_round=%s\n", spreadByRound.size(), fitConverged ? 1 : 0, kFitTolerance,
+            kFitDamping, kGcBiasBar, biased ? 1 : 0, trace.c_str());
+    }
 }
 
 void PairedResolver::buildIndex() {
@@ -348,6 +650,17 @@ Anchor PairedResolver::anchorRead(size_t read) const {
         if (votes[q].count > bestVotes) { bestVotes = votes[q].count; bestIdx = q; }
     }
     if (bestIdx < 0 || bestVotes < kMinVotes) return best;
+    // F2 (TESSERACT_ANCHOR_NONCORE): a read whose probes hit a core and a non-core unitig is
+    // anchored on the non-core one (the more specific anchor), when that placement has the
+    // votes of an anchor of its own.
+    if (!anchorCoreHint_.empty() && anchorCoreHint_[votes[bestIdx].unitig]) {
+        int alt = -1, altVotes = 0;
+        for (int q = 0; q < distinct; ++q) {
+            if (anchorCoreHint_[votes[q].unitig]) continue;
+            if (votes[q].count > altVotes) { altVotes = votes[q].count; alt = q; }
+        }
+        if (alt >= 0 && altVotes >= kMinVotes) bestIdx = alt;
+    }
 
     best.unitig = votes[bestIdx].unitig;
     best.pos = votes[bestIdx].pos;
@@ -357,6 +670,17 @@ Anchor PairedResolver::anchorRead(size_t read) const {
 
 void PairedResolver::buildSupport() {
     buildIndex();
+    if (v18::joinGuardRules().anchorNonCore) {
+        anchorCoreHint_.assign(g_.nodes.size(), 0);
+        size_t cores = 0;
+        for (uint32_t u = 0; u < g_.nodes.size(); ++u) {
+            if (g_.nodes[u].deleted || g_.nodes[u].seq.size() > kAnchorCoreMaxLen) continue;
+            if (detail::liveLinks(g_, u, 0) < 2 || detail::liveLinks(g_, u, 1) < 2) continue;
+            anchorCoreHint_[u] = 1;
+            ++cores;
+        }
+        if (!quiet_) std::fprintf(stderr, "[anchor-noncore] enabled=1 cores=%zu maxLen=%zu\n", cores, kAnchorCoreMaxLen);
+    }
     if (!reads_.paired()) return;
 
     routeDistance_ = env::on("TESSERACT_ROUTE_DISTANCE", false);
@@ -371,7 +695,7 @@ void PairedResolver::buildSupport() {
             const auto& node = g_.nodes[u];
             if (!node.deleted && node.seq.size() >= size_t(2 * k_) &&
                 std::isfinite(node.coverage) && node.coverage > 0 &&
-                node.coverage <= kRepeatMultiplier * medianCoverage_)
+                node.coverage <= repeatThresholdOf(static_cast<uint32_t>(u)))
                 uniqueStarts[u].resize(node.seq.size() - size_t(kMap_) + 1, 0);
         }
         // Reuse the actual ambiguity-aware anchoring index. Nominal low depth
@@ -653,7 +977,6 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     // So this stays depth-only. The plasmid cost is real but is the cheaper
     // error, and the contiguity it was meant to buy came from the scaffolding
     // and tie-break changes instead.
-    const double repeatThreshold = medianCoverage_ * kRepeatMultiplier;
     // Vouching is done over a CONNECTED GROUP of high-depth unitigs, not one unitig at a
     // time, because the marker sampling will not support the per-unitig question. The
     // model samples one canonical k-mer in `markerDenom_` -- 512 for the shipped S. aureus
@@ -672,7 +995,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     if (exclusiveMarkers_ && !exclusiveMarkers_->empty() && medianCoverage_ > 0) {
         std::vector<char> deep(n, 0);
         for (uint32_t u = 0; u < n; ++u) {
-            if (!g_.nodes[u].deleted && g_.nodes[u].coverage > repeatThreshold) deep[u] = 1;
+            if (!g_.nodes[u].deleted && g_.nodes[u].coverage > repeatThresholdOf(u)) deep[u] = 1;
         }
         // Connected groups among the deep unitigs only. Union-find would do; the graph is
         // small enough here that a flood fill is clearer.
@@ -722,7 +1045,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         size_t hi = 0, hiLen = 0, hiMax = 0;
         for (uint32_t u = 0; u < n; ++u) {
             if (g_.nodes[u].deleted || medianCoverage_ <= 0) continue;
-            if (g_.nodes[u].coverage <= repeatThreshold) continue;
+            if (g_.nodes[u].coverage <= repeatThresholdOf(u)) continue;
             ++hi; hiLen += g_.nodes[u].seq.size();
             hiMax = std::max(hiMax, g_.nodes[u].seq.size());
         }
@@ -734,9 +1057,209 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     }
 
     const bool noPlasmidVouch = env::present("TESSERACT_NO_PLASMID_VOUCH");
+
+    // v1.8 resolver rules (src/v18_flags.h): read once per resolve(), all default off.
+    const v18::ResolverRules rules = v18::resolverRules();
+    // WP-R part C join guards (src/v18_flags.h), all default off.
+    const v18::JoinGuardRules jg = v18::joinGuardRules();
+    // M10: the join ledger. Report-only: nothing below reads a value that exists only when it
+    // is on, so the contigs are the same with TESSERACT_LEDGER=1 and without.
+    const bool ledgerOn = ledger::enabled();
+
+    // WP-R part B (PORT_SPEC 5.14, PLAN R4/R6): the expectation model the SPAdes resolver ports
+    // read. Everything below is inert unless a flag asks for it.
+    const bool rrVoterRules = rules.spadesRrAmbiguousAll || rules.spadesRrReachAll ||
+                              rules.spadesRrTrivialSuffix || rules.spadesRrWeight ||
+                              rules.spadesRrSupportRatio > 0;
+    const bool needPairModel = rrVoterRules || rules.pairBarLocal;
+    detail::InsertWindow insertWindow;
+    double pairModelReadLen = 0;
+    if (needPairModel) {
+        insertWindow = detail::centralInsertWindow(insertHistogram_);
+        pairModelReadLen = reads_.size() > 0
+            ? static_cast<double>(reads_.totalBases()) / static_cast<double>(reads_.size()) : 0.0;
+        std::fprintf(stderr, "[pair-model] usable=%d window=%d-%d mass=%.3f readLen=%.1f histogramPairs=%llu\n",
+                     insertWindow.usable() ? 1 : 0, insertWindow.lo, insertWindow.hi, insertWindow.mass,
+                     pairModelReadLen,
+                     static_cast<unsigned long long>(std::accumulate(insertHistogram_.begin(), insertHistogram_.end(), uint64_t{0})));
+        if (rules.spadesRrAmbiguousAll != (rules.spadesRrSupportRatio > 0))
+            std::fprintf(stderr, "[rr-rules] warning: TESSERACT_SPADES_RR_AMBIGUOUS_ALL and TESSERACT_SPADES_RR_SUPPORT_RATIO "
+                                 "are meant to ship together (one stray pair would silence a good voter otherwise)\n");
+    }
+    const bool pairModelOn = needPairModel && insertWindow.usable() && pairModelReadLen > 0;
+    // Pairs expected from `from` to `to` at the distance `interLen`, at k-mer depth `coverage`.
+    auto expectedBetween = [&](uint32_t from, uint32_t to, int interLen, double coverage) {
+        return detail::expectedPairs(insertWindow, static_cast<double>(g_.nodes[from].seq.size()),
+                                     static_cast<double>(g_.nodes[to].seq.size()), static_cast<double>(interLen),
+                                     k_, pairModelReadLen, coverage);
+    };
+
+    // M2 (TESSERACT_COLLAPSED_CORE, default off). The depth test misses a short repeat that is
+    // collapsed at well under two copies' depth: E. coli library 2 NODE_140's 607 bp core sits at ~1.5x
+    // its expected single-copy depth, so it passes as unique sequence, becomes a chain member,
+    // and its pairs -- half from each copy -- then vote for both copies' exits. M1
+    // (TESSERACT_CROSS_SOURCE_EXCLUSION) only withdraws those votes; the unitig still seeds and
+    // ends chains and is traversed as if it had one copy. Here the same predicate makes it a
+    // repeat for every purpose: both ends branch (two ways in and two ways out is the topology
+    // of a collapsed repeat), the depth is above kCollapsedCoreOverSingle x the single-copy
+    // depth expected for this unitig (theta, or theta x the GC model's expectation), and it is
+    // short enough for a fragment to span (longer two-copy repeats sit near 2x, where the depth
+    // test already catches them, and long unique unitigs with variant bubbles at both ends must
+    // keep their status). See detail::isCollapsedCore (src/resolve_evidence.h).
+    std::vector<char> collapsedCore(n, 0);
+    size_t collapsedCores = 0, collapsedCoreBp = 0;
+    if (rules.collapsedCore && medianCoverage_ > 0) {
+        const double coreReach = insert_.usable ? insert_.maxPlausible : 1000.0;
+        for (uint32_t u = 0; u < n; ++u) {
+            const Unitig& U = g_.nodes[u];
+            if (U.deleted) continue;
+            size_t live[2] = {0, 0};
+            for (int o = 0; o < 2; ++o)
+                for (const Link& l : g_.exits(u, o)) if (!g_.nodes[l.to].deleted) ++live[o];
+            if (!detail::isCollapsedCore(U.seq.size(), U.coverage, repeatThresholdOf(u), kRepeatMultiplier,
+                                         live[0], live[1], coreReach)) continue;
+            collapsedCore[u] = 1;
+            ++collapsedCores;
+            collapsedCoreBp += U.seq.size();
+        }
+        std::fprintf(stderr, "[collapsed-core] enabled=1 cores=%zu bp=%zu over_single=%.2f reach=%.0f\n",
+                     collapsedCores, collapsedCoreBp, detail::kCollapsedCoreOverSingle, coreReach);
+    }
+    // R1 (TESSERACT_ARM_CORE, default off): a collapsed core defined by its own arms, so a change
+    // of the single-copy estimator cannot reclassify it. Marks the same flag M2 does, so the
+    // unitig is a repeat for every purpose (seeds no chain, casts no vote).
+    size_t armCores = 0, armCoresNew = 0;
+    if (jg.armCore && medianCoverage_ > 0) {
+        const double armReach = insert_.usable ? insert_.maxPlausible : 1000.0;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (g_.nodes[u].deleted || !detail::isArmCore(g_, u, armReach)) continue;
+            ++armCores;
+            if (!collapsedCore[u]) {
+                collapsedCore[u] = 1;
+                ++armCoresNew;
+                if (ledgerOn)
+                    ledger::graph(k_, 0, "arm_core", u, static_cast<long long>(g_.nodes[u].seq.size()), g_.nodes[u].coverage,
+                                  ledger::kNA, ledger::kNA, repeatThresholdOf(u) / kRepeatMultiplier,
+                                  static_cast<int>(g_.exits(u, 0).size()), static_cast<int>(g_.exits(u, 1).size()),
+                                  "repeat", "arms_sum_to_core_depth");
+            }
+        }
+        std::fprintf(stderr, "[arm-core] enabled=1 cores=%zu newlyMarked=%zu reach=%.0f\n", armCores, armCoresNew, armReach);
+    }
+    // F5 (TESSERACT_CORE_LOOKTHROUGH, default off): a topological core that is shorter than the
+    // anchoring word, at least 1.3 x as deep as its strongest neighbour, or has a loop-back is
+    // not anchorable: the resolver looks through it and compares the pairs that span it.
+    std::vector<char> lookthrough(n, 0);
+    size_t lookthroughCounts[3] = {0, 0, 0};
+    if (jg.coreLookthrough) {
+        const double ltReach = insert_.usable ? insert_.maxPlausible : 1000.0;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (g_.nodes[u].deleted) continue;
+            const char* why = detail::lookthroughReason(g_, u, k_, ltReach);
+            if (!*why) continue;
+            lookthrough[u] = 1;
+            ++lookthroughCounts[why[0] == 's' ? 0 : why[0] == 'd' ? 1 : 2];
+            if (ledgerOn)
+                ledger::graph(k_, 0, "core_lookthrough", u, static_cast<long long>(g_.nodes[u].seq.size()), g_.nodes[u].coverage,
+                              ledger::kNA, ledger::kNA, ledger::kNA, static_cast<int>(g_.exits(u, 0).size()),
+                              static_cast<int>(g_.exits(u, 1).size()), "not_anchorable", why);
+        }
+        std::fprintf(stderr, "[core-lookthrough] enabled=1 short=%zu deep=%zu loop=%zu reach=%.0f\n",
+                     lookthroughCounts[0], lookthroughCounts[1], lookthroughCounts[2], ltReach);
+    }
+    // R4 (TESSERACT_LOCAL_UNIQUE, default off): a unitig the depth test calls a repeat whose
+    // neighbourhood says otherwise -- see detail::localUniqueness. Counted per verdict; one
+    // ledger row per unitig the rule changes.
+    std::vector<char> localUnique(n, 0);
+    if (rules.localUnique && medianCoverage_ > 0) {
+        const double coreReachLU = insert_.usable ? insert_.maxPlausible : 1000.0;
+        // Non-weak neighbours of unitig `u` leaving through orientation `o`; with `ratioOut`
+        // set, the depth of the first non-weak neighbour over `depth`.
+        auto nonWeak = [&](uint32_t u, int o, double depth, double* ratioOut, uint32_t* who) {
+            size_t count = 0;
+            for (const Link& l : g_.exits(u, o)) {
+                const Unitig& V = g_.nodes[l.to];
+                if (V.deleted || !(V.coverage > detail::kLocalWeak * depth)) continue;
+                if (count == 0) {
+                    if (ratioOut) *ratioOut = depth > 0 ? V.coverage / depth : 0.0;
+                    if (who) *who = l.to;
+                }
+                ++count;
+            }
+            return count;
+        };
+        // Resolver-2: depth continuity between neighbours proves nothing when the unary chain u
+        // sits on is the interior of a two-copy repeat (X-U-Y at 2x): walk the chain outward from
+        // side `o` of `u` and report true when a node on it has, on either side, two or more
+        // non-weak arms whose depths add up to its own (the R1 arm test). Such a chain is
+        // one copy-pair's interior; its ends pick partners independently, so it must not anchor.
+        auto chainIsRepeat = [&](uint32_t u, int o) {
+            uint32_t cur = u;
+            for (int step = 0; step < 16; ++step) {
+                const double d = g_.nodes[cur].coverage;
+                size_t farCount = 0;
+                uint32_t nextTo = UINT32_MAX;
+                int nextOrient = 0;
+                for (int side = 0; side < 2; ++side) {
+                    std::vector<double> arms;
+                    const int so = side == 0 ? o : 1 - o;
+                    for (const Link& l : g_.exits(cur, so)) {
+                        const Unitig& V = g_.nodes[l.to];
+                        if (V.deleted || !(V.coverage > detail::kLocalWeak * d)) continue;
+                        arms.push_back(V.coverage);
+                        if (side == 0 && farCount++ == 0) { nextTo = l.to; nextOrient = UnitigGraph::enterOrient(l); }
+                    }
+                    if (cur != u && arms.size() >= 2 && linkage::armSideIsCore(arms, d)) return true;
+                }
+                if (farCount != 1 || nextTo == u) return false;
+                cur = nextTo;
+                o = nextOrient;
+            }
+            return false;
+        };
+        size_t verdicts[6] = {0, 0, 0, 0, 0, 0}, unlockedBp = 0;
+        for (uint32_t u = 0; u < n; ++u) {
+            const Unitig& U = g_.nodes[u];
+            if (U.deleted || U.coverage <= repeatThresholdOf(u)) continue;   // not a depth repeat
+            size_t nw[2] = {0, 0};
+            double ratio[2] = {0, 0};
+            bool core[2] = {false, false};
+            uint32_t nb[2] = {UINT32_MAX, UINT32_MAX};
+            for (int s2 = 0; s2 < 2; ++s2) {
+                nw[s2] = nonWeak(u, s2, U.coverage, &ratio[s2], &nb[s2]);
+                if (nw[s2] != 1) continue;
+                const uint32_t v = nb[s2];
+                // The neighbour's own two ends, in the frame it is entered from.
+                int enter = 0;
+                for (const Link& l : g_.exits(u, s2)) if (l.to == v) { enter = UnitigGraph::enterOrient(l); break; }
+                const Unitig& V = g_.nodes[v];
+                const size_t farNw = nonWeak(v, enter, V.coverage, nullptr, nullptr);
+                const size_t nearNw = nonWeak(v, 1 - enter, V.coverage, nullptr, nullptr);
+                core[s2] = detail::isCollapsedCore(V.seq.size(), V.coverage, repeatThresholdOf(v), kRepeatMultiplier,
+                                                   nearNw, farNw, coreReachLU);
+            }
+            detail::LocalUnique verdict = detail::localUniqueness(U.seq.size(), k_, nw, ratio, core);
+            if (verdict == detail::LocalUnique::Unique && (chainIsRepeat(u, 0) || chainIsRepeat(u, 1)))
+                verdict = detail::LocalUnique::Chain;
+            ++verdicts[static_cast<int>(verdict)];
+            if (verdict != detail::LocalUnique::Unique) continue;
+            localUnique[u] = 1;
+            unlockedBp += U.seq.size();
+            if (ledgerOn)
+                ledger::graph(k_, 0, "local_unique", u, static_cast<long long>(U.seq.size()), U.coverage,
+                              repeatThresholdOf(u) / kRepeatMultiplier, ratio[0] < ratio[1] ? ratio[0] : ratio[1],
+                              repeatThresholdOf(u) / kRepeatMultiplier,
+                              static_cast<int>(g_.exits(u, 0).size()), static_cast<int>(g_.exits(u, 1).size()),
+                              "keep", detail::localUniqueReason(verdict));
+        }
+        std::fprintf(stderr,
+            "[local-unique] enabled=1 anchorable=%zu bp=%zu tooShort=%zu neighbours=%zu depth=%zu collapsedCore=%zu chain=%zu\n",
+            verdicts[0], unlockedBp, verdicts[1], verdicts[2], verdicts[3], verdicts[4], verdicts[5]);
+    }
     auto isRepeat = [&](uint32_t u) {
         if (medianCoverage_ <= 0) return false;
-        if (g_.nodes[u].coverage <= repeatThreshold) return false;
+        if (g_.nodes[u].coverage <= repeatThresholdOf(u) && !collapsedCore[u]) return false;
+        if (localUnique[u] && !collapsedCore[u]) return false;
         if (plasmidVouched[u] && !noPlasmidVouch) return false;
         return true;
     };
@@ -747,8 +1270,13 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     // to the next unitig that does.
     const size_t anchorableLen = static_cast<size_t>(2 * k_);
     auto anchorable = [&](uint32_t u) {
-        return !g_.nodes[u].deleted && g_.nodes[u].seq.size() >= anchorableLen && !isRepeat(u);
+        return !g_.nodes[u].deleted && g_.nodes[u].seq.size() >= anchorableLen && !isRepeat(u) && !lookthrough[u];
     };
+
+    // v1.8 SC: the REPEAT class of the decision matrix, audit only (TESSERACT_DM=audit).
+    if (dmaudit::on() && ledgerOn)
+        for (uint32_t u = 0; u < n; ++u)
+            if (!g_.nodes[u].deleted) auditRepeat(u, isRepeat(u));
 
     const double reach = insert_.usable ? insert_.maxPlausible : 1000.0;
     constexpr size_t kMaxNodes = 10;
@@ -784,6 +1312,8 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     const double linkBar = std::max(static_cast<double>(minLinkSupport_),
                                     std::min(6.0, medianCoverage_ * linkSupportPerX_));
 
+    const double linkBarGlobal = linkBar;   // R6 shadows linkBar inside bestContinuation
+
     // ON by default since 1.3.0. Paired against the 1.3.0 resolver on 146 isolates: NGA50
     // 27 better / 1 worse, contigs 65 / 4, genome fraction 39 / 10, size accuracy 37 / 15;
     // misassemblies 1 better / 4 worse (+5 events net). TESSERACT_EXACT_READ_THREADS=0 disables.
@@ -795,6 +1325,9 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     std::unordered_map<uint64_t, std::vector<std::pair<size_t, bool>>> threadPorts;
     size_t threadPairedExcluded = 0, threadFreshFragments = 0;
     size_t threadNominations = 0, threadConflictingPorts = 0, threadJoins = 0;
+    // F4b: single-read counts of each step (oriented node -> oriented successor) over every exact
+    // thread route; F4b's evidence for a loop-back against the exit that leaves it.
+    std::map<std::pair<uint64_t, uint64_t>, size_t> stepReads;
     if (exactReadThreads) {
         std::vector<uint8_t> eligible(n, 0);
         for (uint32_t u = 0; u < n; ++u) eligible[u] = anchorable(u);
@@ -819,6 +1352,12 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             }
             threadPorts[route.oriented.front()].push_back({i, false});
             threadPorts[route.oriented.back() ^ 1].push_back({i, true});
+            if (jg.loopDominance)   // F4b: single-read counts of every step, both directions
+                for (size_t q = 0; q + 1 < route.oriented.size(); ++q) {
+                    const uint64_t a = route.oriented[q], b = route.oriented[q + 1];
+                    stepReads[{a, b}] += route.fragments.size();
+                    stepReads[{b ^ 1, a ^ 1}] += route.fragments.size();
+                }
         }
         const auto& stats = threadEvidence.stats;
         std::fprintf(stderr,
@@ -919,6 +1458,9 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     // more than once.
     struct EnumLoops {
         std::vector<std::vector<uint64_t>> prefix;
+        // WP-R part C (F4b): per pruned revisit, the first node of the loop body, i.e. the
+        // successor of prefix.back() that leads around the loop.
+        std::vector<uint64_t> bodyFirst;
     };
 
     // Every way out of `from` that terminates on an anchorable unitig within
@@ -957,8 +1499,10 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 size_t seenAt = SIZE_MAX;
                 for (size_t q = 0; q < f.nodes.size(); ++q) if (f.nodes[q] == nxt) { seenAt = q; break; }
                 if (seenAt != SIZE_MAX) {
-                    if (loops)
+                    if (loops) {
                         loops->prefix.emplace_back(f.nodes.begin(), f.nodes.begin() + static_cast<std::ptrdiff_t>(seenAt) + 1);
+                        loops->bodyFirst.push_back(seenAt + 1 < f.nodes.size() ? f.nodes[seenAt + 1] : nxt);
+                    }
                     continue;
                 }
                 Frame g2 = f;
@@ -1073,9 +1617,33 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         }
     };
 
+    // M10 (TESSERACT_LEDGER): what one evaluation of a chain end saw. Filled only when the
+    // ledger is on, and read only by the ledger rows; no decision reads it.
+    struct SideAudit {
+        bool has = false;                 // the pair evaluation had at least one candidate
+        const char* kind = "pair";        // pair | lone | fallback (what would nominate)
+        const char* reason = "";          // why the pair evaluation refused ("" when it nominated)
+        uint64_t to = 0;                  // the picked terminal (oriented)
+        double pairs = ledger::kNA;       // pairs for the pick, as scored
+        bool hasRival = false;
+        uint64_t rival = 0;               // strongest competing destination (oriented)
+        double rivalPairs = ledger::kNA;
+        std::string split;                // per-source votes, "source:join/rival[:shared];..."
+        // the exact-read-thread fallback at the same end
+        const char* threadReason = "";    // why it did not nominate ("" = it did, or was not asked)
+        bool hasThreadTo = false;
+        uint64_t threadTo = 0;
+        long long threadReads = -1;       // molecules threading the port's route
+        double threadPairs = ledger::kNA; // this end's pairs for the thread's target
+        bool threadHasRival = false;
+        uint64_t threadRival = 0;
+        double threadRivalPairs = ledger::kNA;
+        std::string threadSplit;
+    };
     struct Cont {
         uint32_t chainB = UINT32_MAX;
         int endB = 0;
+        SideAudit audit;
         std::vector<uint64_t> connector;
         std::vector<uint64_t> legacyConnector;
         bool distanceChanged = false;
@@ -1087,6 +1655,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         // candidate with best >= linkBar, or several candidates and no rival support).
         bool weak = false;
         bool decisive = false;
+        bool r3Decided = false;   // R3 chose the interior (linkage or depth), mirror arbitration keeps it
     };
 
     // Best continuation off one end of a chain, scored with every member of
@@ -1119,6 +1688,185 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
 
     const bool excludeSharedRepeatSupport = defaults::excludeSharedRepeatSupport();   // 1.4.0 default on
     const bool auditSharedRepeatSupport = env::on("TESSERACT_SHARED_SUPPORT_AUDIT", false);
+    // gc-aware-repeat (TESSERACT_CROSS_SOURCE_EXCLUSION, default off): the shared-support rule
+    // above only sees sources the depth test calls repeats. A collapsed two-copy unitig at
+    // 1.2-1.6 theta escapes it, and its pairs -- half from each copy -- then vote for both copies'
+    // exits; the nearer exit fits more fragment lengths and wins (E. coli library 2 NODE_140: 14 pairs to
+    // the wrong, adjacent exit against 5 to the right one 185 bp further, while the chain's
+    // unique member voted 0 / 2). A unitig whose BOTH ends branch is a collapsed repeat by
+    // topology, whatever its depth; treat it as a repeat source here, and judge "supports every
+    // destination" over the destinations any source supports. Scoring only: anchoring, chains
+    // and the repeat test are untouched.
+    const bool crossSourceExclusion = env::on("TESSERACT_CROSS_SOURCE_EXCLUSION", false);
+    auto liveExits = [&](uint32_t u, int o) {
+        size_t n = 0;
+        for (const Link& l : g_.exits(u, o)) if (!g_.nodes[l.to].deleted) ++n;
+        return n;
+    };
+    // Both ends branch AND the depth is above 1.3x the single-copy depth expected for this unitig
+    // (repeatThresholdOf / kRepeatMultiplier: theta, or theta x the GC model's expectation when
+    // TESSERACT_GC_AWARE_REPEAT applies). Topology alone also flags long unique unitigs whose ends
+    // carry variant bubbles (h123w_66: 29 anchorable cross nodes at unique depth, four of them
+    // 35-65 kb); a two-copy core sits near 2x, NODE_140's at ~1.5x.
+    constexpr double kCollapseOverSingle = 1.3;
+    // Only cores a fragment can span: the bias needs the source's pairs to reach both copies'
+    // exits, and a longer two-copy repeat sits near 2x, where isRepeat already catches it.
+    // (Without this bound, GC-rich unique unitigs the GC model under-fits -- 30-34 kb at 1.4x
+    // expectation in h123w_66 -- would lose their own votes at their ends.)
+    auto crossNode = [&](uint32_t u) {
+        if (static_cast<double>(g_.nodes[u].seq.size()) > reach) return false;
+        if (liveExits(u, 0) < 2 || liveExits(u, 1) < 2) return false;
+        return g_.nodes[u].coverage > kCollapseOverSingle / kRepeatMultiplier * repeatThresholdOf(u);
+    };
+    long long dbgCrossSources = 0, dbgCrossThreadRefused = 0;
+
+    // ---- WP-R part C: topology, linkage and reach helpers (all inert with their flags off) ----
+    // F1: a core by topology alone (crossNode without its depth term).
+    auto topoCore = [&](uint32_t u) { return detail::isTopoCore(g_, u, reach); };
+    // R2: the cores a join is not allowed to cross without linkage.
+    auto linkCore = [&](uint32_t u) { return crossNode(u) || collapsedCore[u] || detail::isArmCore(g_, u, reach); };
+    long long linkLoopSkipped = 0;
+    long long linkEvals = 0, linkVetoed = 0, linkUnconfirmed = 0, linkTooLong = 0, linkLinked = 0, linkNoData = 0;
+    long long routeLinkedEvals = 0, routeLinkedByLinkage = 0, routeLinkedByDepth = 0, routeUnphased = 0;
+    long long weakCoreRefused = 0, loopRefused = 0, loopDominated = 0, threadReachRefused = 0, directRepeatRefused = 0;
+    long long dominanceAccepted = 0, dominanceRefused = 0;
+    // Entry-to-exit linkage (R2, R3): one k-mer window per unitig end that faces a branching
+    // node, counted in one pass over the reads. `linkKey(u, end)` is the label of the window of
+    // unitig u at its end `end` (0 = start, 1 = end); UINT32_MAX when there is none.
+    LinkageCounter linkCounter;
+    std::unordered_map<uint64_t, uint32_t> linkLabel;
+    bool linkReady = false;
+    constexpr size_t kLinkWindow = 250;
+    auto linkKey = [&](uint32_t u, int end) -> uint32_t {
+        const auto it = linkLabel.find((static_cast<uint64_t>(u) << 1) | static_cast<uint64_t>(end & 1));
+        if (it == linkLabel.end()) return UINT32_MAX;
+        // Resolver-9: a window that lost its k-mers (memory bound, or all shared with another
+        // label) reads 0 pairs for every partner; that is no evidence, so it is no window.
+        if (linkCounter.counted() && !linkCounter.usable(it->second)) return UINT32_MAX;
+        return it->second;
+    };
+    auto buildLinkage = [&]() {
+        if (!jg.needsLinkage()) return;
+        if (!insert_.usable || !reads_.paired()) {
+            std::fprintf(stderr, "[linkage] WARNING: unpaired reads or no usable insert model; the linkage rules R2/R3 are inactive\n");
+            return;
+        }
+        const size_t km1 = static_cast<size_t>(k_ - 1);
+        auto addEnd = [&](uint32_t v, int end) {
+            const uint64_t key = (static_cast<uint64_t>(v) << 1) | static_cast<uint64_t>(end & 1);
+            if (linkLabel.count(key)) return;
+            const std::string& seq = g_.nodes[v].seq;
+            if (seq.size() < 2 * km1 + LinkageCounter::kWord) return;
+            const size_t lo = km1, hi = seq.size() - km1;   // own bases: not in either overlap
+            // At most half of the own bases per end, so the windows of one unitig's two ends
+            // never share a k-mer (a shared k-mer would be dropped as ambiguous).
+            const size_t win = std::min(kLinkWindow, (hi - lo) / 2);
+            size_t from = lo, to = hi;
+            if (end == 1) from = hi - win;
+            else to = lo + win;
+            if (to < from + static_cast<size_t>(LinkageCounter::kWord)) return;
+            const uint32_t id = static_cast<uint32_t>(linkLabel.size());
+            linkLabel.emplace(key, id);
+            linkCounter.addWindow(seq.substr(from, to - from), id);
+        };
+        // Cores first (R2), every other branching node afterwards (R3), so that the memory
+        // bound drops the least important windows.
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1 && !jg.routeLinked) break;
+            for (uint32_t w = 0; w < n; ++w) {
+                if (g_.nodes[w].deleted) continue;
+                const bool coreLike = linkCore(w);
+                if (pass == 0 && !coreLike) continue;
+                if (pass == 1 && coreLike) continue;
+                for (int o = 0; o < 2; ++o) {
+                    if (detail::liveLinks(g_, w, o) < 2) continue;
+                    addEnd(w, o == 0 ? 1 : 0);   // the branching unitig itself (a chain port that is the fork)
+                    for (const Link& l : g_.exits(w, o))
+                        if (!g_.nodes[l.to].deleted) addEnd(l.to, l.toEnd);
+                }
+            }
+        }
+        linkCounter.count(reads_, threads_);
+        linkReady = linkCounter.kmers() > 0;
+        if (!linkReady)
+            std::fprintf(stderr, "[linkage] WARNING: no usable windows (truncated=%d); the linkage rules R2/R3 are inactive\n",
+                         linkCounter.truncated() ? 1 : 0);
+        std::fprintf(stderr, "[linkage] enabled=1 windows=%zu kmers=%zu truncated=%d templates=%zu\n",
+                     linkLabel.size(), linkCounter.kmers(), linkCounter.truncated() ? 1 : 0, linkCounter.templatesSeen());
+    };
+    linkage::Library linkLib;
+    if (insert_.usable) {
+        linkLib.readLen = reads_.size() > 0 ? static_cast<double>(reads_.totalBases()) / static_cast<double>(reads_.size()) : 0.0;
+        linkLib.i50 = insert_.mean;
+        linkLib.i95 = insert_.mean + 1.645 * insert_.stddev;
+    }
+    // R5: sorted lengths of a sample of the reads (every read when there are few).
+    std::vector<uint32_t> readLenSample;
+    if (jg.threadReach) {
+        const size_t stride = std::max<size_t>(1, reads_.size() / 200000);
+        for (size_t i = 0; i < reads_.size(); i += stride) readLenSample.push_back(reads_.length(i));
+        std::sort(readLenSample.begin(), readLenSample.end());
+    }
+
+    // R3 (TESSERACT_ROUTE_LINKED, default off): among `subset` (indices into `cands`, routes that
+    // end on the same unitig) the route whose distinguishing arm is linked to the chain's entry
+    // arm (>= 3 templates and >= 3 x the rival), else the one whose depth agrees with the entry's
+    // (the rival 3 x further off). -1 when neither decides: the interior is then unphased and the
+    // caller keeps the legacy pick but says so.
+    auto linkedRoutePick = [&](const std::vector<uint64_t>& tailFirst, const std::vector<std::vector<uint64_t>>& cands,
+                               const std::vector<size_t>& subset, bool* byLinkage) -> int {
+        if (byLinkage) *byLinkage = false;
+        if (!linkReady || subset.size() < 2 || tailFirst.empty()) return -1;
+        const uint64_t entryO = tailFirst.back();
+        const uint32_t entryKey = linkKey(unitigOf(entryO), orientOf(entryO) == 0 ? 1 : 0);
+        // Resolver-4: a missing window (a short arm, a bubble arm of 2k-1 bp) takes away the linkage
+        // step only; depth agreement needs no window. With a window missing anywhere the linkage
+        // counts are not comparable between arms, so they are all set to 0 and depth decides.
+        bool haveWindows = entryKey != UINT32_MAX;
+        std::vector<uint64_t> common;
+        for (size_t j = 0; j + 1 < cands[subset[0]].size(); ++j) common.push_back(cands[subset[0]][j]);
+        for (size_t q = 1; q < subset.size(); ++q) {
+            std::vector<uint64_t> keep;
+            for (const uint64_t x : common)
+                for (size_t j = 0; j + 1 < cands[subset[q]].size(); ++j)
+                    if (cands[subset[q]][j] == x) { keep.push_back(x); break; }
+            common.swap(keep);
+        }
+        std::vector<uint32_t> linked;
+        std::vector<double> armDepth;
+        for (const size_t i : subset) {
+            uint64_t arm = 0;
+            bool have = false;
+            for (size_t j = 0; j + 1 < cands[i].size() && !have; ++j)
+                if (std::find(common.begin(), common.end(), cands[i][j]) == common.end()) { arm = cands[i][j]; have = true; }
+            if (!have) return -1;
+            const uint32_t armKey = linkKey(unitigOf(arm), orientOf(arm) == 0 ? 0 : 1);
+            if (armKey == UINT32_MAX) haveWindows = false;
+            linked.push_back(haveWindows ? linkCounter.together(entryKey, armKey) : 0);
+            armDepth.push_back(g_.nodes[unitigOf(arm)].coverage);
+        }
+        if (!haveWindows) std::fill(linked.begin(), linked.end(), 0u);
+        const int chosen = linkage::chooseLinkedRoute(linked, armDepth, g_.nodes[unitigOf(entryO)].coverage, byLinkage);
+        return chosen < 0 ? -1 : static_cast<int>(subset[static_cast<size_t>(chosen)]);
+    };
+
+    // R3(c): an interior no linkage or depth could phase keeps the endpoint join (the unitig the
+    // routes all end on is not in doubt), unless an interior node of a rival route is a collapsed
+    // core, where the arm taken decides which copy is joined. True means: refuse.
+    auto unphasedAtCore = [&](const std::vector<std::vector<uint64_t>>& cands, const std::vector<size_t>& subset) {
+        for (const size_t i : subset)
+            for (size_t j = 0; j + 1 < cands[i].size(); ++j)
+                if (linkCore(unitigOf(cands[i][j]))) return true;
+        return false;
+    };
+
+    // v1.8 rule counters (printed only with the rule on; evaluations, like the counters above).
+    long long loneEvidenceRefused = 0;                                    // M3
+    // WP-R part B counters (evaluations; printed only with a rule on).
+    long long rrEvals = 0, rrSilenced = 0, rrOutOfReach = 0, rrShared = 0;           // voter rules
+    long long rrWeightEvals = 0, rrWeightRefused = 0, rrWeightAccepted = 0;          // RR_WEIGHT
+    long long pbEvals = 0, pbRaised = 0, pbLowered = 0;                              // R6
+    long long threadBelowExpected = 0, threadContradicted = 0, threadPartnerBelowBar = 0;   // M4
 
     // Default-off experiment (combo2/joinrule, L4): a near-tied pick is nominated
     // "weak" instead of refused, and joins only when the reverse nomination had no
@@ -1201,28 +1949,142 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             else if (sc > second) second = sc;
         }
 
-        if (excludeSharedRepeatSupport || auditSharedRepeatSupport) {
-            // Compare a source's support across distinct destinations before
-            // summing it into a branch score. This follows SPAdes' exclusion
-            // of common history evidence, restricted here to collapsed repeats
-            // so distinctive low-depth anchor support remains unchanged.
-            std::vector<uint64_t> destinations;
+        // The per-source rows are needed by the shared-repeat rule and, report-only, by the
+        // join ledger (M10); the ledger alone never changes a score or a counter.
+        const bool scoreBySource = excludeSharedRepeatSupport || auditSharedRepeatSupport || rrVoterRules;
+        std::vector<uint64_t> destinations;
+        std::vector<detail::BranchEvidence> evidence;
+        std::vector<bool> sharedSource;
+        detail::VoterOutcome voter;
+        bool haveVoter = false;
+        std::vector<detail::Voter> voterState;   // WP-R part B: per evidence row, why it does not vote
+        if (scoreBySource || ledgerOn) {
             for (const auto& candidate : cands) destinations.push_back(candidate.back());
-            std::vector<detail::BranchEvidence> evidence;
+            // WP-R part B. Minimum depth over the chain members from m to the chain end, and over
+            // each route's interior and destination: the "path-minimum local coverage" the
+            // expectation is taken at (SPAdes' uneven-depth variant).
+            std::vector<double> chainMinCov;
+            std::vector<double> routeMinCov;
+            std::vector<char> silentMember;
+            if (rrVoterRules && pairModelOn) {
+                chainMinCov.assign(tailFirst.size(), std::numeric_limits<double>::max());
+                double run = std::numeric_limits<double>::max();
+                for (size_t m = tailFirst.size(); m-- > 0;) {
+                    run = std::min(run, g_.nodes[unitigOf(tailFirst[m])].coverage);
+                    chainMinCov[m] = run;
+                }
+                routeMinCov.assign(cands.size(), std::numeric_limits<double>::max());
+                for (size_t i = 0; i < cands.size(); ++i)
+                    for (const uint64_t o : cands[i]) routeMinCov[i] = std::min(routeMinCov[i], g_.nodes[unitigOf(o)].coverage);
+            }
+            if (rules.spadesRrTrivialSuffix) {
+                // Junction ahead of each member: how many unitigs enter it, and whether they are
+                // the parallel arms of one bubble. Only the in-reach members are looked at.
+                auto exitSet = [&](uint64_t o) {
+                    std::vector<uint64_t> out;
+                    for (const Link& l : g_.exits(unitigOf(o), orientOf(o)))
+                        if (!g_.nodes[l.to].deleted) out.push_back(orientedId(l.to, UnitigGraph::enterOrient(l)));
+                    std::sort(out.begin(), out.end());
+                    return out;
+                };
+                auto predSet = [&](uint64_t o) {   // the unitigs that enter oriented node o
+                    std::vector<uint64_t> out;
+                    for (const Link& l : g_.exits(unitigOf(o), 1 - orientOf(o)))
+                        if (!g_.nodes[l.to].deleted) out.push_back(flip(orientedId(l.to, UnitigGraph::enterOrient(l))));
+                    std::sort(out.begin(), out.end());
+                    return out;
+                };
+                std::vector<int> entering(tailFirst.size(), 2);
+                std::vector<char> simple(tailFirst.size(), 0);
+                for (size_t m = tailFirst.size(); m-- > 0;) {
+                    if (static_cast<double>(distToEnd[m]) > reach) break;
+                    const std::vector<uint64_t> ahead = exitSet(tailFirst[m]);
+                    std::vector<uint64_t> enter;
+                    for (const uint64_t x : ahead) {
+                        const std::vector<uint64_t> p = predSet(x);
+                        enter.insert(enter.end(), p.begin(), p.end());
+                    }
+                    std::sort(enter.begin(), enter.end());
+                    enter.erase(std::unique(enter.begin(), enter.end()), enter.end());
+                    entering[m] = static_cast<int>(enter.size());
+                    if (enter.size() > 1) {
+                        const std::vector<uint64_t> mine = predSet(tailFirst[m]);
+                        bool parallel = true;
+                        for (const uint64_t q : enter)
+                            if (predSet(q) != mine || exitSet(q) != ahead) { parallel = false; break; }
+                        simple[m] = parallel ? 1 : 0;
+                    }
+                }
+                silentMember = detail::trivialSuffix(entering, simple);
+                // Every in-reach member silenced would leave the end with no voter at all: the
+                // release evidence then stays as it is rather than falling to the fallbacks.
+                bool anyVoice = false;
+                for (size_t m = tailFirst.size(); m-- > 0;) {
+                    if (static_cast<double>(distToEnd[m]) > reach) break;
+                    if (!(m < silentMember.size() && silentMember[m])) { anyVoice = true; break; }
+                }
+                if (!anyVoice) std::fill(silentMember.begin(), silentMember.end(), static_cast<char>(0));
+            }
             for (size_t m = tailFirst.size(); m-- > 0;) {
                 if (static_cast<double>(distToEnd[m]) > reach) break;
                 detail::BranchEvidence row;
                 row.source = tailFirst[m];
+                if (m < silentMember.size() && silentMember[m]) row.silent = true;
                 row.repeat = isRepeat(unitigOf(tailFirst[m]));
+                if (crossSourceExclusion && !row.repeat && crossNode(unitigOf(tailFirst[m]))) {
+                    row.repeat = true;
+                    if (scoreBySource) ++dbgCrossSources;
+                }
                 for (size_t i = 0; i < cands.size(); ++i) {
                     row.scores.push_back(scoreCandidate(tailFirst[m], destinations[i],
                         interLenOf(cands[i]) + static_cast<int>(distToEnd[m])));
+                    if (rrVoterRules && pairModelOn) {
+                        const double cov = std::min(chainMinCov[m], routeMinCov[i]);
+                        row.expected.push_back(expectedBetween(unitigOf(tailFirst[m]), unitigOf(destinations[i]),
+                            interLenOf(cands[i]) + static_cast<int>(distToEnd[m]), cov));
+                    }
                 }
                 evidence.push_back(std::move(row));
             }
-            const auto adjusted = detail::distinctiveBranchScores(destinations, evidence);
+            if (rrVoterRules) {
+                // PORT_SPEC 5.14 rules 22-25: which sources vote, and what "supports" means.
+                detail::VoterRules vr;
+                vr.excludeShared = excludeSharedRepeatSupport;
+                vr.liveOnly = crossSourceExclusion;
+                vr.ambiguousAll = rules.spadesRrAmbiguousAll;
+                vr.reachAll = rules.spadesRrReachAll;
+                vr.supportRatio = rules.spadesRrSupportRatio;
+                voter = detail::applyVoterRules(destinations, evidence, vr);
+                haveVoter = true;
+                voterState = voter.state;
+                if (voter.distinctDestinations >= 2) {
+                    ++rrEvals;
+                    for (const detail::Voter st : voter.state) {
+                        if (st == detail::Voter::TrivialSuffix) ++rrSilenced;
+                        else if (st == detail::Voter::OutOfReach) ++rrOutOfReach;
+                        else if (st == detail::Voter::Shared) ++rrShared;
+                    }
+                }
+            }
+            if (ledgerOn && (excludeSharedRepeatSupport || haveVoter)) {
+                if (haveVoter) {
+                    sharedSource.assign(evidence.size(), false);
+                    for (size_t m = 0; m < evidence.size(); ++m) sharedSource[m] = voter.state[m] == detail::Voter::Shared;
+                } else {
+                    sharedSource = detail::sharedRepeatSources(destinations, evidence, crossSourceExclusion);
+                }
+            }
+        }
+        if (scoreBySource) {
+            // Compare a source's support across distinct destinations before
+            // summing it into a branch score. This follows SPAdes' exclusion
+            // of common history evidence, restricted here to collapsed repeats
+            // so distinctive low-depth anchor support remains unchanged.
+            const std::vector<double> adjusted = haveVoter
+                ? voter.scores
+                : detail::distinctiveBranchScores(destinations, evidence, crossSourceExclusion);
             if (auditSharedRepeatSupport || joinTrace_) {
-                const auto shared = detail::sharedRepeatSources(destinations, evidence);
+                const auto shared = detail::sharedRepeatSources(destinations, evidence, crossSourceExclusion);
                 for (size_t m = 0; m < evidence.size(); ++m) {
                     if (!shared[m]) continue;
                     std::fprintf(stderr,
@@ -1236,7 +2098,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     std::fprintf(stderr, "\n");
                 }
             }
-            if (excludeSharedRepeatSupport) {
+            if (excludeSharedRepeatSupport || haveVoter) {
                 const double rawBest = best;
                 const size_t rawPick = pick;
                 scores = adjusted;
@@ -1252,6 +2114,24 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 if (pick != rawPick || ((rawBest >= linkBar) != (best >= linkBar))) ++dbgEsrsChanged;
             }
         }
+
+        // R6 (TESSERACT_PAIR_BAR_LOCAL, default off). The bar of this chain end is the configured
+        // floor, or a fraction of the pairs the picked continuation is expected to collect at the
+        // local depth of its thinner flank and at its distance, whichever is larger; the
+        // genome-wide term of the release bar is gone, so the bar only rises where the expectation
+        // is high. Shadows the genome-wide linkBar for the rest of this evaluation.
+        const double linkBar = [&]() {
+            if (!rules.pairBarLocal || !pairModelOn) return linkBarGlobal;
+            const uint32_t fromU = unitigOf(tailFirst.back());
+            const uint32_t toU = unitigOf(cands[pick].back());
+            const double cov = std::min(g_.nodes[fromU].coverage, g_.nodes[toU].coverage);
+            const double expectedHere = expectedBetween(fromU, toU, interLenOf(cands[pick]), cov);
+            const double local = detail::localPairBar(linkBarGlobal, expectedHere);
+            ++pbEvals;
+            if (local > linkBarGlobal) ++pbRaised;
+            else if (local < linkBarGlobal) ++pbLowered;
+            return local;
+        }();
 
         // Gating this bar on whether the route passes through a repeat was
         // tried and does not work. The reasoning was sound -- every misassembly
@@ -1283,9 +2163,52 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         // rival scores 0 (a budget-dropped route is longer than any fragment), so the
         // side needs the paired bar a contested side needs, and the fallbacks cannot
         // weigh a rival they never saw.
+        // M10: record what this evaluation saw. `reason` is why it refused ("" when it
+        // nominates). Reads the pick as it stands when called; ledger-only.
+        auto audit = [&](const char* kind, const char* reason) {
+            if (!ledgerOn) return;
+            SideAudit& a = result.audit;
+            a.has = true;
+            a.kind = kind;
+            a.reason = reason;
+            a.to = cands[pick].back();
+            a.pairs = scores[pick];
+            a.hasRival = false;
+            a.rivalPairs = ledger::kNA;
+            size_t rivalIdx = cands.size();
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (cands[i].back() == a.to) continue;
+                if (rivalIdx == cands.size() || scores[i] > scores[rivalIdx] ||
+                    (scores[i] == scores[rivalIdx] && cands[i].back() < cands[rivalIdx].back())) rivalIdx = i;
+            }
+            if (rivalIdx != cands.size()) {
+                a.hasRival = true;
+                a.rival = cands[rivalIdx].back();
+                a.rivalPairs = scores[rivalIdx];
+            }
+            a.split.clear();
+            for (size_t m = 0; m < evidence.size(); ++m) {
+                // Routes sharing a destination are one alternative: take the best-scored route.
+                double forJoin = 0, forRival = 0;
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    if (destinations[i] == a.to) forJoin = std::max(forJoin, evidence[m].scores[i]);
+                    else if (a.hasRival && destinations[i] == a.rival) forRival = std::max(forRival, evidence[m].scores[i]);
+                }
+                if (!(forJoin > 0) && !(forRival > 0)) continue;
+                char buf[112];
+                const detail::Voter vs = m < voterState.size() ? voterState[m] : detail::Voter::Votes;
+                std::snprintf(buf, sizeof buf, "%s%u%s:%.0f/%.0f%s%s", a.split.empty() ? "" : ";",
+                              unitigOf(evidence[m].source), evidence[m].repeat ? "r" : "", forJoin, forRival,
+                              m < sharedSource.size() && sharedSource[m] ? ":shared" : "",
+                              vs == detail::Voter::TrivialSuffix ? ":silent" : vs == detail::Voter::OutOfReach ? ":unreach" : "");
+                a.split += buf;
+            }
+        };
+        const char* const sideKind = cands.size() == 1 ? "lone" : "pair";
+
         if (cands.size() == 1 && trunc.any() && best < linkBar) {
             ++trLoneBelowBar;
-            if (fixTruncGuard) { ++trRefused; return result; }
+            if (fixTruncGuard) { ++trRefused; audit("lone", "lone_enumeration_truncated_below_link_bar"); return result; }
         }
         if (requireSupportSingle_ && cands.size() == 1 && best <= 0.0) {
             bool throughRepeat = false;
@@ -1301,8 +2224,19 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     std::fprintf(stderr, "[refused] from=%u dest=%u interLen=%d\n",
                                  unitigOf(tailFirst.back()), unitigOf(cands[0].back()),
                                  interLenOf(cands[0]));
+                audit("lone", "lone_through_repeat_no_pairs");
                 return result;
             }
+        }
+        // M3 (TESSERACT_LONE_EVIDENCE, default off). The release takes a lone candidate on any
+        // support, zero pairs included: "the only way through" is a fact about the graph, and
+        // after tip and bubble removal a missing rival is as often a removed one. With the rule
+        // a lone candidate needs linkBar pairs, like a contested one; the side is then left to
+        // the exact-read-thread fallback, so a join needs pairs or a thread on BOTH sides.
+        if (rules.loneEvidence && cands.size() == 1 && !detail::loneCandidateSupported(best, linkBar)) {
+            ++loneEvidenceRefused;
+            audit("lone", "lone_below_link_bar");
+            return result;
         }
 
         // Output-neutral JOIN_TRACE extension (combo2 PKG-MERGE): the chain and end a candidate
@@ -1348,9 +2282,82 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 chainB, endB, outcome);
         };
 
+        // TESSERACT_SPADES_RR_WEIGHT (PORT_SPEC rule 26, default off). On a contested end the
+        // expectation-weighted share of the voting sources that support each destination
+        // decides: the heaviest destination is taken iff its weight reaches kRrWeightThreshold
+        // and no other reaches best / kRrPriorityCoeff. It replaces the pair bar, the fallbacks
+        // and the tie ratio on this end; a refusal leaves the end open. With no expectation
+        // (no insert window, or no voter that can reach) the release rules apply unchanged.
+        bool rrDecided = false;
+        if (rules.spadesRrWeight && haveVoter && pairModelOn && voter.distinctDestinations >= 2) {
+            const detail::RrWeights w = detail::rrWeights(destinations, evidence, voter.state, rules.spadesRrSupportRatio);
+            double ideal = 0;
+            for (const double x : w.ideal) ideal += x;
+            if (ideal > 0) {
+                ++rrWeightEvals;
+                if (!w.accepted) {
+                    ++rrWeightRefused;
+                    audit("pair", w.refusal);
+                    return result;
+                }
+                const uint64_t winner = w.destination[static_cast<size_t>(w.best)];
+                size_t chosen = cands.size();
+                double chosenInterior = -1;
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    if (destinations[i] != winner) continue;
+                    double interior = std::numeric_limits<double>::max();   // no interior: the direct route
+                    for (size_t j = 0; j + 1 < cands[i].size(); ++j)
+                        interior = std::min(interior, g_.nodes[unitigOf(cands[i][j])].coverage);
+                    if (chosen == cands.size() || scores[i] > scores[chosen] ||
+                        (scores[i] == scores[chosen] && interior > chosenInterior)) {
+                        chosen = i;
+                        chosenInterior = interior;
+                    }
+                }
+                // Resolver-10: among same-destination routes with equal pair scores the interior must
+                // not be picked by coverage when R3 is on; linkage/depth decides, else it is unphased.
+                if (chosen < cands.size() && jg.routeLinked && linkReady) {
+                    std::vector<size_t> subset;
+                    for (size_t i = 0; i < cands.size(); ++i)
+                        if (destinations[i] == winner && scores[i] == scores[chosen]) subset.push_back(i);
+                    if (subset.size() > 1) {
+                        ++routeLinkedEvals;
+                        bool byLinkage = false;
+                        const int pickedByR3 = linkedRoutePick(tailFirst, cands, subset, &byLinkage);
+                        if (pickedByR3 >= 0) {
+                            chosen = static_cast<size_t>(pickedByR3);
+                            result.r3Decided = true;
+                            ++(byLinkage ? routeLinkedByLinkage : routeLinkedByDepth);
+                        } else {
+                            ++routeUnphased;
+                            if (unphasedAtCore(cands, subset)) {
+                                audit("pair", "route_unphased");
+                                return result;
+                            }
+                        }
+                    }
+                }
+                if (chosen < cands.size() && scores[chosen] < linkBar) {
+                    // a single stray pair must not nominate: the release pair bar still applies
+                    ++rrWeightRefused;
+                    audit("pair", "rr_weight_below_link_bar");
+                    return result;
+                }
+                if (chosen < cands.size()) {
+                    pick = chosen;
+                    best = scores[pick];
+                    second = -1;
+                    for (size_t i = 0; i < cands.size(); ++i)
+                        if (destinations[i] != winner && scores[i] > second) second = scores[i];
+                    rrDecided = true;
+                    ++rrWeightAccepted;
+                }
+            }
+        }
+
         // Whether the paired reads decided this, or coverage had to.
         bool byCoverage = false;
-        if (cands.size() > 1 && best < linkBar) {
+        if (cands.size() > 1 && best < linkBar && !rrDecided) {
             // No paired evidence to choose with -- which on a library whose
             // mates overlap is the normal case, not the exception. With a
             // ~230 bp fragment against ~190 bp reads only about 0.3% of pairs
@@ -1388,14 +2395,29 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                             sd ? pickByInterior(cands) : pickByCoverage(tailFirst, cands),
                             "refused_matchingonly");
                 }
+                audit("pair", "below_link_bar_fallback_matching_only");
                 return result;
             } else if (allSameDestination(cands)) {
                 chosen = pickByInterior(cands);
                 fbType = "samedest";
+                if (jg.routeLinked && linkReady && cands.size() > 1) {
+                    std::vector<size_t> all(cands.size());
+                    std::iota(all.begin(), all.end(), size_t{0});
+                    ++routeLinkedEvals;
+                    bool byLinkage = false;
+                    const int linked = linkedRoutePick(tailFirst, cands, all, &byLinkage);
+                    if (linked >= 0) { chosen = linked; ++(byLinkage ? routeLinkedByLinkage : routeLinkedByDepth); }
+                    else ++routeUnphased;
+                }
             } else {
                 chosen = pickByCoverage(tailFirst, cands);
             }
-            if (chosen < 0) { fbTrace(fbType, chosen, "refused_nopick"); ++dbgLowSupport; return result; }
+            if (chosen < 0) {
+                fbTrace(fbType, chosen, "refused_nopick");
+                ++dbgLowSupport;
+                audit("pair", "below_link_bar_no_fallback_pick");
+                return result;
+            }
             // A short destination reached on fallback evidence is where our
             // misassemblies actually come from. Measured over 177 *S. aureus*
             // isolates, splitting every extensive misassembly by the length of
@@ -1424,6 +2446,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 if (g_.nodes[destU].seq.size() < minFallbackDest_) {
                     fbTrace(fbType, chosen, "refused_shortdest");
                     ++dbgShortDest;
+                    audit("pair", "below_link_bar_fallback_withdrawn");
                     return result;
                 }
             }
@@ -1458,6 +2481,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 if (interLenChosen > insert_.maxPlausible) {
                     fbTrace(fbType, chosen, "refused_unspanned");
                     ++dbgUnspanned;
+                    audit("pair", "below_link_bar_fallback_unspanned");
                     return result;
                 }
             }
@@ -1506,7 +2530,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 c, end, pick, candScores.c_str());
         }
 
-        if (cands.size() > 1 && !byCoverage) {
+        if (cands.size() > 1 && !byCoverage && !rrDecided) {
             bool tieExempt = false;   // L4 weak or XO1 nomination: skip the same-destination re-pick
             // A near tie means the repeat is genuinely unresolved; guessing
             // would manufacture a misassembly.
@@ -1528,7 +2552,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     ++dbgTie;
                     dbgTieBest += static_cast<long long>(best);
                     dbgTieSecond += static_cast<long long>(second);
-                    if (!oneSidedTie && !tieSingleExit) return result;
+                    if (!oneSidedTie && !tieSingleExit) { audit("pair", "rival_within_tie_ratio"); return result; }
                     const uint64_t tailOid = tailFirst.back();
                     size_t liveExits = 0;
                     for (const Link& l : g_.exits(unitigOf(tailOid), orientOf(tailOid)))
@@ -1546,12 +2570,13 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                         ++dbgSingleExit;
                     } else {
                     if (tieSingleExit && liveExits == 1) ++dbgSingleExitLong;
-                    if (!oneSidedTie) return result;
+                    if (!oneSidedTie) { audit("pair", "rival_within_tie_ratio"); return result; }
                     // Weak nomination.  Refused when the shorter chain is >= the gate, except
                     // (L4 alone, XO1 off) at a single-exit end, which L4 never gated.
                     const bool gateExempt = liveExits < 2 && !tieSingleExit;
                     if (shorter >= oneSidedLongBp && !gateExempt) {
                         ++dbgWeakLongBranch;
+                        audit("pair", "rival_within_tie_ratio_long_branching");
                         return result;
                     }
                     result.weak = true;
@@ -1560,6 +2585,52 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     }
                 }
                 if (!tieExempt) {
+                // R3 (TESSERACT_ROUTE_LINKED, default off): the routes here all end on one unitig;
+                // choose the arm by linkage to the entry, then depth agreement, never by the
+                // coverage of the interior. Undecided: the endpoint join is kept and the interior reported as
+                // unphased; only an interior that crosses a collapsed core refuses the end (R3(c)).
+                bool routeLinkedChosen = false;
+                if (jg.routeLinked && linkReady) {
+                    std::vector<size_t> subset;
+                    for (size_t i = 0; i < cands.size(); ++i)
+                        if (scores[i] * tieRatio_ >= best) subset.push_back(i);
+                    if (subset.size() > 1) {
+                        ++routeLinkedEvals;
+                        bool byLinkage = false;
+                        const int chosen = linkedRoutePick(tailFirst, cands, subset, &byLinkage);
+                        if (chosen >= 0) {
+                            pick = static_cast<size_t>(chosen);
+                            routeLinkedChosen = true;
+                            result.r3Decided = true;
+                            ++(byLinkage ? routeLinkedByLinkage : routeLinkedByDepth);
+                            if (ledgerOn)
+                                ledgerJoin("route", unitigOf(tailFirst.back()), orientOf(tailFirst.back()) == 0 ? 1 : 0,
+                                             unitigOf(cands[pick].back()), orientOf(cands[pick].back()) == 0 ? 0 : 1,
+                                             ledger::kNA, ledger::kNA, -1, ledger::kNA, -1, "", "accept",
+                                             byLinkage ? "route_by_linked_arm" : "route_by_depth_agreement");
+                        } else {
+                            ++routeUnphased;
+                            if (joinTrace_)
+                                std::fprintf(stderr, "[unphased] chain=%u end=%d from=%u routes=%zu\n", c, end,
+                                             unitigOf(tailFirst.back()), subset.size());
+                            // R3(c): the endpoint join stays and the interior is unphased (the legacy pick
+                            // below fills it); only at a collapsed core, where the arm decides which copy
+                            // is joined, is the end refused. The ledger row says what is done.
+                            const bool refuseAtCore = unphasedAtCore(cands, subset);
+                            if (ledgerOn)
+                                ledgerJoin("route", unitigOf(tailFirst.back()), orientOf(tailFirst.back()) == 0 ? 1 : 0,
+                                             unitigOf(cands[pick].back()), orientOf(cands[pick].back()) == 0 ? 0 : 1,
+                                             ledger::kNA, ledger::kNA, -1, ledger::kNA, -1, "",
+                                             refuseAtCore ? "refuse" : "keep",
+                                             refuseAtCore ? "interior_unphased_at_core" : "interior_unphased");
+                            if (refuseAtCore) {
+                                audit("pair", "route_unphased");
+                                return result;
+                            }
+                        }
+                    }
+                }
+                if (!routeLinkedChosen) {
                 double bestInterior = -1.0;
                 for (size_t i = 0; i < cands.size(); ++i) {
                     if (scores[i] * tieRatio_ < best) continue;
@@ -1571,7 +2642,8 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     if (cands[i].size() < 2) minCov = std::numeric_limits<double>::max();
                     if (minCov > bestInterior) { bestInterior = minCov; pick = i; }
                 }
-                if (routeDistance_ && routeDensity_.usable) {
+                }
+                if (routeDistance_ && routeDensity_.usable && !routeLinkedChosen) {
                     // Endpoint nomination and its count score are settled above.
                     // Only distinguish near-tied routes to that SAME endpoint.
                     // Same-length routes remain one hypothesis, so duplicating
@@ -1670,14 +2742,77 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         if (!loops.prefix.empty()) {
             const std::vector<uint64_t>& route = cands[pick];
             bool onRoute = false;   // a loop entered with the pick's own history
-            for (const auto& pre : loops.prefix)
+            std::vector<size_t> loopIdxs;   // every pruned loop the pick passes (F4b judges each)
+            for (size_t li = 0; li < loops.prefix.size(); ++li) {
+                const auto& pre = loops.prefix[li];
                 if (pre.size() < route.size() && std::equal(pre.begin(), pre.end(), route.begin())) {
                     onRoute = true;
-                    break;
+                    loopIdxs.push_back(li);
+                    if (!jg.loopDominance) break;
                 }
+            }
             if (onRoute) {
                 ++rvPicked;
-                if (fixRevisitGuard) { ++rvRefused; return result; }
+                bool loopCleared = false;
+                // F4b (TESSERACT_LOOP_DOMINANCE, default off): the pruned loop-back is a rival.
+                // The chosen exit must dominate the loop's own exit in single-read counts; the
+                // copy number is never guessed, so without read evidence the end stays open.
+                // Resolver-7: the guard is lifted only when EVERY loop the route passes passes the
+                // test; one loop without evidence leaves its copy number at 1 by construction.
+                if (jg.loopDominance) {
+                    loopCleared = true;
+                    for (const size_t loopIdx : loopIdxs) {
+                    const uint64_t at = loops.prefix[loopIdx].back();
+                    const uint64_t out = route[loops.prefix[loopIdx].size()];
+                    const uint64_t body = loops.bodyFirst[loopIdx];
+                    if (out != body) {
+                        const auto cx = stepReads.find({at, out});
+                        const auto cl = stepReads.find({at, body});
+                        const double reads = cx == stepReads.end() ? 0.0 : static_cast<double>(cx->second);
+                        const double loopReads = cl == stepReads.end() ? 0.0 : static_cast<double>(cl->second);
+                        // The exit needs absolute support (>= max(linkBar, 3) reads) and a measured
+                        // loop-back count: loop reads of 0 mean the copy number was never observed
+                        // (routes only span anchorable endpoints), so the guard stays in force.
+                        const double exitBar = std::max(linkBarGlobal, 3.0);
+                        if (!(reads >= exitBar && loopReads > 0 && reads >= tieRatio_ * loopReads)) {
+                            ++loopRefused;
+                            if (joinTrace_)
+                                std::fprintf(stderr, "[loop-rival] chain=%u end=%d at=%llu exit=%llu exitReads=%.0f loopReads=%.0f\n",
+                                             c, end, static_cast<unsigned long long>(at),
+                                             static_cast<unsigned long long>(out), reads, loopReads);
+                            audit(sideKind, "loop_rival_not_dominated");
+                            return result;
+                        }
+                        ++loopDominated;   // read evidence replaces the absolute copy-number guard
+                    } else {
+                        loopCleared = false;   // the route runs into this loop's body: nothing observed
+                    }
+                    }
+                }
+                if (fixRevisitGuard && !loopCleared) { ++rvRefused; audit(sideKind, "revisit_guard_tandem_copy_number"); return result; }
+            }
+        }
+
+        // R8 (TESSERACT_DIRECT_REPEAT_GUARD, default off): a direct join across a repeat R must
+        // not skip a segment x that is attached to R at both of its ends and nowhere else, when x
+        // is about as deep as the entry arm: the join would delete it (SPAdes NODE_12, 8.4 kb at
+        // 145x). The end stays open.
+        if (jg.directRepeatGuard) {
+            std::vector<uint32_t> routeUnitigs;
+            routeUnitigs.push_back(unitigOf(tailFirst.back()));
+            for (const uint64_t o : cands[pick]) routeUnitigs.push_back(unitigOf(o));
+            const double entryDepth = chainDepth(tailFirst);
+            for (const uint32_t r : routeUnitigs) {
+                if (r == unitigOf(cands[pick].back())) continue;
+                if (!(isRepeat(r) || topoCore(r))) continue;
+                const uint32_t x = detail::skippedLoopSegment(g_, r, 0.7 * entryDepth, routeUnitigs);
+                if (x == UINT32_MAX) continue;
+                ++directRepeatRefused;
+                if (joinTrace_)
+                    std::fprintf(stderr, "[direct-repeat] chain=%u end=%d repeat=%u skipped=%u len=%zu cov=%.1f entryDepth=%.1f\n",
+                                 c, end, r, x, g_.nodes[x].seq.size(), g_.nodes[x].coverage, entryDepth);
+                audit(sideKind, "direct_repeat_skips_segment");
+                return result;
             }
         }
 
@@ -1686,15 +2821,19 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         const uint64_t terminal = cands[pick].back();
         const uint32_t tu = unitigOf(terminal);
         const uint32_t cb = ownerChain[tu];
-        if (cb == UINT32_MAX || cb == c) return result;
+        if (cb == UINT32_MAX || cb == c) {
+            audit(sideKind, cb == c ? "terminal_in_own_chain" : "terminal_in_no_chain");
+            return result;
+        }
         const std::vector<uint64_t>& other = chains[cb];
         const uint32_t j = ownerPos[tu];
         const int storedOrient = orientOf(other[j]);
 
         if (storedOrient == orientOf(terminal) && j == 0) result.endB = 0;
         else if (storedOrient != orientOf(terminal) && j + 1 == other.size()) result.endB = 1;
-        else { ++dbgMidChain; return result; }
+        else { ++dbgMidChain; audit(sideKind, "terminal_mid_chain"); return result; }
         ++dbgOk;
+        audit(byCoverage ? "fallback" : sideKind, "");
 
         result.chainB = cb;
         result.connector.assign(cands[pick].begin(), cands[pick].end() - 1);
@@ -1705,34 +2844,241 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         return result;
     };
 
+    // M4 / M10: the pairs one chain end holds for `target` (reached over `targetInterLen`
+    // interior bases) against every other destination the graph offers from that end, in total
+    // and over the chain's unique members only. A member is unique when it is neither a repeat
+    // nor a collapsed core by topology (crossNode): only its pairs are known to come from this
+    // copy. Routes sharing a destination are one alternative (best-scored route).
+    struct PortVotes {
+        double forTarget = 0, uniqueForTarget = 0;
+        bool hasRival = false;
+        uint64_t rival = 0;
+        double rivalPairs = 0;
+        bool hasUniqueRival = false;
+        uint64_t uniqueRival = 0;
+        double uniqueRivalPairs = 0;
+        std::string split;
+    };
+    auto portVotes = [&](uint32_t c, int end, uint64_t target, int targetInterLen) {
+        PortVotes v;
+        const std::vector<uint64_t>& ch = chains[c];
+        std::vector<uint64_t> tailFirst;
+        if (end == 1) tailFirst.assign(ch.begin(), ch.end());
+        else {
+            tailFirst.reserve(ch.size());
+            for (size_t i = ch.size(); i-- > 0;) tailFirst.push_back(flip(ch[i]));
+        }
+        std::vector<size_t> distToEnd(tailFirst.size(), 0);
+        size_t acc = 0;
+        for (size_t i = tailFirst.size(); i-- > 0;) {
+            distToEnd[i] = acc;
+            acc += addedLen(tailFirst[i]);
+        }
+        std::vector<std::vector<uint64_t>> cands;
+        enumerate(tailFirst.back(), cands);
+        std::vector<uint64_t> dests;
+        std::vector<std::vector<int>> destLens;
+        for (const auto& cand : cands) {
+            if (cand.back() == target) continue;
+            size_t d = 0;
+            while (d < dests.size() && dests[d] != cand.back()) ++d;
+            if (d == dests.size()) { dests.push_back(cand.back()); destLens.emplace_back(); }
+            destLens[d].push_back(interLenOf(cand));
+        }
+        struct Row { uint32_t unitig; bool unique; double forTarget; std::vector<double> forDest; };
+        std::vector<Row> rows;
+        std::vector<double> total(dests.size(), 0.0), uniq(dests.size(), 0.0);
+        for (size_t m = tailFirst.size(); m-- > 0;) {
+            if (static_cast<double>(distToEnd[m]) > reach) break;
+            Row row;
+            row.unitig = unitigOf(tailFirst[m]);
+            row.unique = !isRepeat(row.unitig) && !crossNode(row.unitig);
+            row.forTarget = scoreCandidate(tailFirst[m], target, targetInterLen + static_cast<int>(distToEnd[m]));
+            v.forTarget += row.forTarget;
+            if (row.unique) v.uniqueForTarget += row.forTarget;
+            row.forDest.assign(dests.size(), 0.0);
+            for (size_t d = 0; d < dests.size(); ++d) {
+                for (int len : destLens[d])
+                    row.forDest[d] = std::max(row.forDest[d],
+                        scoreCandidate(tailFirst[m], dests[d], len + static_cast<int>(distToEnd[m])));
+                total[d] += row.forDest[d];
+                if (row.unique) uniq[d] += row.forDest[d];
+            }
+            rows.push_back(std::move(row));
+        }
+        size_t rivalIdx = dests.size(), uniqIdx = dests.size();
+        for (size_t d = 0; d < dests.size(); ++d) {
+            if (rivalIdx == dests.size() || total[d] > total[rivalIdx] ||
+                (total[d] == total[rivalIdx] && dests[d] < dests[rivalIdx])) rivalIdx = d;
+            if (uniqIdx == dests.size() || uniq[d] > uniq[uniqIdx] ||
+                (uniq[d] == uniq[uniqIdx] && dests[d] < dests[uniqIdx])) uniqIdx = d;
+        }
+        if (rivalIdx != dests.size()) {
+            v.hasRival = true;
+            v.rival = dests[rivalIdx];
+            v.rivalPairs = total[rivalIdx];
+        }
+        if (uniqIdx != dests.size()) {
+            v.hasUniqueRival = true;
+            v.uniqueRival = dests[uniqIdx];
+            v.uniqueRivalPairs = uniq[uniqIdx];
+        }
+        if (ledgerOn) {
+            for (const Row& row : rows) {
+                const double forRival = v.hasRival ? row.forDest[rivalIdx] : 0.0;
+                if (!(row.forTarget > 0) && !(forRival > 0)) continue;
+                char buf[96];
+                std::snprintf(buf, sizeof buf, "%s%u%s:%.0f/%.0f", v.split.empty() ? "" : ";", row.unitig,
+                              row.unique ? "" : "r", row.forTarget, forRival);
+                v.split += buf;
+            }
+        }
+        return v;
+    };
+    // M4: mean read length, for the reads expected to thread a junction.
+    const double meanReadLen = reads_.size() > 0
+        ? static_cast<double>(reads_.totalBases()) / static_cast<double>(reads_.size()) : 0.0;
+
     // A separate fallback preserves every accepted legacy nomination. This
     // first experiment uses routes beginning at the actual chain port, without
     // inferring upstream history or skipping other anchorable chain members.
     auto exactThreadContinuation = [&](uint32_t c, int end) {
         Cont result;
         if (chains[c].empty()) return result;
+        // M10: why the thread did not nominate (ledger-only).
+        auto refuse = [&](const char* why) { if (ledgerOn) result.audit.threadReason = why; };
         const uint64_t source = end == 1 ? chains[c].back() : flip(chains[c].front());
+        // gc-aware-repeat (TESSERACT_CROSS_SOURCE_EXCLUSION): a port on a unitig whose both ends
+        // branch is a collapsed repeat by topology. "One observed route" out of it then measures
+        // which copy's exit is threadable by a read -- the adjacent one -- not which copy this
+        // chain is (E. coli library 2 NODE_140: 20 molecules thread the adjacent wrong exit, the right
+        // exit is 185 bp further and gets none). No thread nomination from such a port.
+        if (crossSourceExclusion && crossNode(unitigOf(source))) {
+            ++dbgCrossThreadRefused;
+            refuse("thread_port_collapsed_core");
+            return result;
+        }
         const auto found = threadPorts.find(source);
-        if (found == threadPorts.end()) return result;
+        if (found == threadPorts.end()) { refuse("no_thread"); return result; }
         // No count dominance rule: even a single contrary observed full route
         // means the short reads do not give a mutually consistent continuation.
-        if (found->second.size() != 1) { ++threadConflictingPorts; return result; }
-        const auto entry = found->second.front();
-        if (static_cast<double>(freshThreadSupport[entry.first]) < linkBar) return result;
+        size_t pickedEntry = 0;
+        if (found->second.size() != 1) {
+            // F4a (TESSERACT_LOOP_DOMINANCE, default off): the absolute "one observed route" veto
+            // gives way to dominance. The best route must have at least tieRatio x the molecules of
+            // every other route at this port, and the entry-by-exit table needs a dominant
+            // diagonal: at the route's far port the same route must dominate too.
+            bool dominant = false;
+            if (jg.loopDominance) {
+                auto bestOf = [&](const std::vector<std::pair<size_t, bool>>& list, std::vector<double>& counts) {
+                    counts.clear();
+                    size_t bi = 0;
+                    for (size_t q = 0; q < list.size(); ++q) {
+                        // Resolver-5: every molecule of the route counts, whether or not its mate
+                        // already paired the endpoints (those "must remain visible vetoes");
+                        // freshness is only the separate link-bar requirement below.
+                        counts.push_back(static_cast<double>(threadEvidence.routes[list[q].first].fragments.size()));
+                        if (counts[q] > counts[bi]) bi = q;
+                    }
+                    return bi;
+                };
+                std::vector<double> counts;
+                const size_t bi = bestOf(found->second, counts);
+                if (linkage::dominates(counts, bi, tieRatio_)) {
+                    const auto& re = found->second[bi];
+                    const auto& rr = threadEvidence.routes[re.first].oriented;
+                    const uint64_t farPort = re.second ? rr.front() : (rr.back() ^ 1);
+                    const auto far = threadPorts.find(farPort);
+                    if (far != threadPorts.end()) {
+                        std::vector<double> counts2;
+                        const size_t bj = bestOf(far->second, counts2);
+                        dominant = linkage::dominates(counts2, bj, tieRatio_) && far->second[bj].first == re.first;
+                    }
+                    if (dominant) pickedEntry = bi;
+                }
+                ++(dominant ? dominanceAccepted : dominanceRefused);
+            }
+            if (!dominant) { ++threadConflictingPorts; refuse("thread_conflicting_routes"); return result; }
+        }
+        const auto entry = found->second[pickedEntry];
         auto route = threadEvidence.routes[entry.first].oriented;
         if (entry.second) route = reverseReadThreadPath(route);
+        const double molecules = static_cast<double>(threadEvidence.routes[entry.first].fragments.size());
+        if (ledgerOn) {
+            result.audit.hasThreadTo = true;
+            result.audit.threadTo = route.back();
+            result.audit.threadReads = static_cast<long long>(threadEvidence.routes[entry.first].fragments.size());
+        }
+        if (static_cast<double>(freshThreadSupport[entry.first]) < linkBar) { refuse("thread_below_link_bar"); return result; }
         for (size_t j = 1; j + 1 < route.size(); ++j)
-            if (anchorable(unitigOf(route[j]))) return result;
+            if (anchorable(unitigOf(route[j]))) { refuse("thread_interior_anchorable"); return result; }
         const uint64_t target = route.back();
         const uint32_t targetNode = unitigOf(target);
+        // R5 (TESSERACT_THREAD_REACH, default off): a lone observed route counts as "the" route only
+        // when every rival exit of this port is about as reachable by a read (within 2x the reads
+        // long enough to get there). A rival exit further out than the reads reach has had no
+        // chance to be observed: NODE_140's right exit was 185 bp past the wrong one, and 14 and
+        // 20 molecules threading the adjacent exit said nothing about it.
+        if (jg.threadReach && !readLenSample.empty()) {
+            std::vector<std::vector<uint64_t>> rivals;
+            enumerate(source, rivals);
+            int observed = 0;
+            for (size_t j = 1; j + 1 < route.size(); ++j)
+                observed += static_cast<int>(g_.nodes[unitigOf(route[j])].seq.size()) - (k_ - 1);
+            for (const auto& rv : rivals) {
+                if (rv.back() == target) continue;
+                if (!linkage::equallyReachable(readLenSample, observed, interLenOf(rv), k_)) {
+                    ++threadReachRefused;
+                    refuse("thread_rival_exit_not_equally_reachable");
+                    return result;
+                }
+            }
+        }
         const uint32_t otherChain = ownerChain[targetNode];
-        if (otherChain == UINT32_MAX || otherChain == c) return result;
+        if (otherChain == UINT32_MAX || otherChain == c) { refuse("thread_target_not_a_chain_end"); return result; }
         const auto& other = chains[otherChain];
         const size_t pos = ownerPos[targetNode];
-        if (pos >= other.size()) return result;
+        if (pos >= other.size()) { refuse("thread_target_not_a_chain_end"); return result; }
         if (other[pos] == target && pos == 0) result.endB = 0;
         else if (other[pos] == flip(target) && pos + 1 == other.size()) result.endB = 1;
-        else return result;
+        else { refuse("thread_target_not_a_chain_end"); return result; }
+        // M4 (TESSERACT_THREAD_SUPPORT, default off). The release bar is linkBar fresh
+        // molecules whatever the depth (E. coli library 2: joins on 2 molecules beside joins on 65),
+        // and nothing asks the chain's own pairs. With the rule:
+        //   (b) the molecules threading the route must reach max(3, a tenth of the reads
+        //       expected to thread it at the local depth) -- detail::threadSupportBar;
+        //   (e) the nomination is refused when the chain's unique members put their pairs on
+        //       another destination -- detail::uniquePairsContradictThread;
+        //   (c) at arbitration, below: the other side must be thread-nominated too or hold
+        //       linkBar pairs.
+        if (rules.threadSupport || ledgerOn) {
+            int interLen = 0;
+            for (size_t j = 1; j + 1 < route.size(); ++j)
+                interLen += static_cast<int>(g_.nodes[unitigOf(route[j])].seq.size()) - (k_ - 1);
+            if (rules.threadSupport) {
+                const double localDepth = std::min(g_.nodes[unitigOf(source)].coverage, g_.nodes[targetNode].coverage);
+                const double expected = detail::expectedThreadingReads(localDepth, meanReadLen, k_, interLen);
+                if (molecules < detail::threadSupportBar(linkBar, expected)) {
+                    ++threadBelowExpected;
+                    refuse("thread_below_expected_fraction");
+                    return result;
+                }
+            }
+            const PortVotes votes = portVotes(c, end, target, interLen);
+            if (ledgerOn) {
+                result.audit.threadPairs = votes.forTarget;
+                result.audit.threadHasRival = votes.hasRival;
+                result.audit.threadRival = votes.rival;
+                result.audit.threadRivalPairs = votes.hasRival ? votes.rivalPairs : ledger::kNA;
+                result.audit.threadSplit = votes.split;
+            }
+            if (rules.threadSupport && votes.hasUniqueRival &&
+                detail::uniquePairsContradictThread(votes.uniqueForTarget, votes.uniqueRivalPairs)) {
+                ++threadContradicted;
+                refuse("thread_unique_member_pairs_contradict");
+                return result;
+            }
+        }
         result.chainB = otherChain;
         result.connector.assign(route.begin() + 1, route.end() - 1);
         result.score = static_cast<double>(freshThreadSupport[entry.first]);
@@ -1741,6 +3087,188 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         ++threadNominations;
         return result;
     };
+    // M4 (c): does this side of a thread join stand on evidence of its own? Thread-nominated,
+    // or linkBar pairs, or its own thread (asked here as a probe: every counter the evaluation
+    // touches is restored, so the probe is not counted as a nomination) names `partner`.
+    auto threadSideHolds = [&](const Cont& side, uint32_t sideChain, int sideEnd, uint32_t partnerChain, int partnerEnd) {
+        if (side.exactThread || side.score >= linkBar) return true;
+        const auto savedCross = dbgCrossThreadRefused;
+        const auto savedConflict = threadConflictingPorts;
+        const auto savedNominations = threadNominations;
+        const auto savedBelow = threadBelowExpected;
+        const auto savedContra = threadContradicted;
+        const Cont probe = exactThreadContinuation(sideChain, sideEnd);
+        dbgCrossThreadRefused = savedCross;
+        threadConflictingPorts = savedConflict;
+        threadNominations = savedNominations;
+        threadBelowExpected = savedBelow;
+        threadContradicted = savedContra;
+        return probe.ok && probe.chainB == partnerChain && probe.endB == partnerEnd;
+    };
+    // M10: a thread evaluation replaces the pair evaluation's Cont; keep what the pair
+    // evaluation saw beside it (ledger-only).
+    auto withPairAudit = [&](Cont thread, const Cont& pair) {
+        if (!ledgerOn) return thread;
+        SideAudit a = pair.audit;
+        a.threadReason = thread.audit.threadReason;
+        a.hasThreadTo = thread.audit.hasThreadTo;
+        a.threadTo = thread.audit.threadTo;
+        a.threadReads = thread.audit.threadReads;
+        a.threadPairs = thread.audit.threadPairs;
+        a.threadHasRival = thread.audit.threadHasRival;
+        a.threadRival = thread.audit.threadRival;
+        a.threadRivalPairs = thread.audit.threadRivalPairs;
+        a.threadSplit = thread.audit.threadSplit;
+        thread.audit = std::move(a);
+        return thread;
+    };
+    // The end of a unitig an oriented traversal leaves through / enters at (0 = start, 1 = end).
+    auto leaveEnd = [](uint64_t oid) { return orientOf(oid) == 0 ? 1 : 0; };
+    auto enterEnd = [](uint64_t oid) { return orientOf(oid) == 0 ? 0 : 1; };
+
+    // R2 (TESSERACT_LINKAGE_VETO, default off): the entry-to-exit linkage of every collapsed core
+    // a join crosses. The path is chain A's tail, the connector and chain B's head; a core at the
+    // junction (as the chain's last member, in the connector, or as the partner's first member)
+    // is crossed from its entry (the previous element) to its exit (the next). PP counts the
+    // templates carrying a k-mer specific to that entry AND one specific to that exit, PA the
+    // entry with any rival exit, AP any rival entry with that exit. A contradiction is a veto
+    // whatever the pair score; without PP >= 3 (and >= 3 x the rival counts) the crossing is not
+    // confirmed and the join is refused too. A crossing whose entry or exit has no window of its
+    // own (too short, memory bound) is skipped.
+    // Resolver-1: the key of the window a rival neighbour (link `l` out of a core) stands for: its
+    // own end window, else that of the nearest windowed unitig down its unique continuation within
+    // insert reach. UINT32_MAX when none can be found (a fork, a dead end, too far).
+    auto rivalKey = [&](const Link& l) -> uint32_t {
+        const size_t km1R = static_cast<size_t>(k_ - 1);
+        uint32_t cur = l.to;
+        int end = l.toEnd;
+        double dist = 0;
+        for (int step = 0; step < 12; ++step) {
+            const uint32_t key = linkKey(cur, end);
+            if (key != UINT32_MAX) return key;
+            std::vector<const Link*> live;
+            for (const Link& nx : g_.exits(cur, end == 0 ? 0 : 1))
+                if (!g_.nodes[nx.to].deleted) live.push_back(&nx);
+            if (live.size() != 1) return UINT32_MAX;
+            dist += static_cast<double>(g_.nodes[cur].seq.size()) - static_cast<double>(km1R);
+            if (dist > linkLib.i95) return UINT32_MAX;
+            cur = live[0]->to;
+            end = live[0]->toEnd;
+        }
+        return UINT32_MAX;
+    };
+    struct Crossing { bool refuse = false; const char* reason = ""; std::string note; JoinAuditExtra x; bool haveX = false; };
+    auto crossingCheck = [&](const std::vector<uint64_t>& a, const std::vector<uint64_t>& connector,
+                             const std::vector<uint64_t>& b) {
+        Crossing out;
+        if (!jg.linkageVeto || !linkReady || !insert_.usable) return out;
+        constexpr size_t kTake = 5;
+        std::vector<uint64_t> P(a.size() > kTake ? a.end() - static_cast<std::ptrdiff_t>(kTake) : a.begin(), a.end());
+        const size_t nA = P.size();
+        P.insert(P.end(), connector.begin(), connector.end());
+        P.insert(P.end(), b.begin(), b.size() > kTake ? b.begin() + static_cast<std::ptrdiff_t>(kTake) : b.end());
+        for (size_t i = 1; i + 1 < P.size(); ++i) {
+            if (i + 1 < nA || i > nA + connector.size()) continue;   // not at this junction
+            const uint32_t core = unitigOf(P[i]);
+            if (!linkCore(core)) continue;
+            const int o = orientOf(P[i]);
+            // Resolver-3: a tandem-loop node (a self-loop, or a unitig that is both a predecessor
+            // and a successor) is the F4 loop rules' business: the spacer's own spanning templates
+            // and the path's own continuation after one loop pass would be counted as rival linkage.
+            {
+                bool loopNode = false;
+                for (const Link& l : g_.exits(core, o)) {
+                    if (g_.nodes[l.to].deleted) continue;
+                    if (l.to == core) { loopNode = true; break; }
+                    for (const Link& m : g_.exits(core, 1 - o))
+                        if (!g_.nodes[m.to].deleted && m.to == l.to) { loopNode = true; break; }
+                    if (loopNode) break;
+                }
+                for (const Link& m : g_.exits(core, 1 - o))
+                    if (!g_.nodes[m.to].deleted && m.to == core) loopNode = true;
+                if (loopNode) { ++linkLoopSkipped; continue; }
+            }
+            // The nearest unitig with a window on each side: a short flank (no window of its own)
+            // is looked through, never a reason to wave the crossing past unchecked.
+            uint32_t entryKey = UINT32_MAX, exitKey = UINT32_MAX;
+            size_t entryAt = i, exitAt = i;
+            for (size_t j = i; j-- > 0 && entryKey == UINT32_MAX;) {
+                entryKey = linkKey(unitigOf(P[j]), orientOf(P[j]) == 0 ? 1 : 0);
+                entryAt = j;
+            }
+            for (size_t j = i + 1; j < P.size() && exitKey == UINT32_MAX; ++j) {
+                exitKey = linkKey(unitigOf(P[j]), orientOf(P[j]) == 0 ? 0 : 1);
+                exitAt = j;
+            }
+            if (entryKey == UINT32_MAX || exitKey == UINT32_MAX) {
+                // No evidence either way: a core is never crossed unconfirmed.
+                ++linkNoData;
+                ++linkUnconfirmed;
+                out.refuse = true;
+                if (!*out.reason) out.reason = "linkage_core_unconfirmed";
+                out.note += std::string(out.note.empty() ? "" : ";") + "core=" + std::to_string(core) + ",no_window";
+                continue;
+            }
+            const uint32_t PP = linkCounter.together(entryKey, exitKey);
+            uint32_t PA = 0, AP = 0;
+            // Resolver-1: a rival without a window of its own is looked through to the nearest
+            // windowed unitig within insert reach, as the path side is. A rival that cannot be
+            // measured is no evidence of absence, so the crossing is refused, never counted 0.
+            bool rivalUnmeasured = false;
+            std::set<uint32_t> seenExitRival, seenEntryRival;
+            // The path's own neighbours are not rivals: a windowless own exit followed by a fork
+            // must not read as an unmeasured rival (the path side looks through it along P).
+            const Link ownExit{unitigOf(P[i + 1]), static_cast<uint8_t>(orientOf(P[i + 1]) == 0 ? 0 : 1)};
+            const Link ownEntry{unitigOf(P[i - 1]), static_cast<uint8_t>(orientOf(P[i - 1]) == 0 ? 1 : 0)};
+            for (const Link& l : g_.exits(core, o)) {
+                if (g_.nodes[l.to].deleted || l.to == core || l == ownExit) continue;
+                const uint32_t key = rivalKey(l);
+                if (key == UINT32_MAX) { rivalUnmeasured = true; continue; }
+                if (key == exitKey || !seenExitRival.insert(key).second) continue;
+                PA += linkCounter.together(entryKey, key);
+            }
+            for (const Link& l : g_.exits(core, 1 - o)) {
+                if (g_.nodes[l.to].deleted || l.to == core || l == ownEntry) continue;
+                const uint32_t key = rivalKey(l);
+                if (key == UINT32_MAX) { rivalUnmeasured = true; continue; }
+                if (key == entryKey || !seenEntryRival.insert(key).second) continue;
+                AP += linkCounter.together(key, exitKey);
+            }
+            if (rivalUnmeasured) {
+                ++linkNoData;
+                ++linkUnconfirmed;
+                out.refuse = true;
+                if (!*out.reason) out.reason = "linkage_core_unconfirmed";
+                out.note += std::string(out.note.empty() ? "" : ";") + "core=" + std::to_string(core) + ",rival_no_window";
+                continue;
+            }
+            const size_t km1L = static_cast<size_t>(k_ - 1);
+            // Resolver-8: L is the stretch between the last entry-specific and the first
+            // exit-specific k-mer, so every unitig the keys were looked through adds its own bases.
+            double lookedThrough = 0;
+            for (size_t j = entryAt + 1; j < i; ++j) lookedThrough += static_cast<double>(g_.nodes[unitigOf(P[j])].seq.size()) - static_cast<double>(km1L);
+            for (size_t j = i + 1; j < exitAt; ++j) lookedThrough += static_cast<double>(g_.nodes[unitigOf(P[j])].seq.size()) - static_cast<double>(km1L);
+            const double L = static_cast<double>(g_.nodes[core].seq.size()) + (LinkageCounter::kWord - 1) + lookedThrough;
+            const linkage::Verdict v = linkage::verdict(L, PP, PA, AP, linkLib);
+            ++linkEvals;
+            if (!out.haveX || PP < out.x.PP) {   // the weakest core crossed is what the audit records
+                out.x.PP = PP; out.x.PA = PA; out.x.AP = AP; out.x.L = L;
+                out.haveX = true;
+            }
+            char buf[128];
+            std::snprintf(buf, sizeof buf, "%score=%u:PP=%u,PA=%u,AP=%u,%s", out.note.empty() ? "" : ";", core, PP, PA, AP,
+                          linkage::verdictName(v));
+            out.note += buf;
+            if (v == linkage::Verdict::Join) { ++linkLinked; continue; }
+            out.refuse = true;
+            if (v == linkage::Verdict::Veto) { ++linkVetoed; out.reason = "linkage_core_contradicted"; }
+            else if (v == linkage::Verdict::TooLong) { ++linkTooLong; if (!*out.reason) out.reason = "linkage_core_too_long"; }
+            else { ++linkUnconfirmed; if (!*out.reason) out.reason = "linkage_core_unconfirmed"; }
+        }
+        return out;
+    };
+    std::set<std::pair<uint64_t, uint64_t>> linkRowLogged;
+    buildLinkage();
 
     for (int round = 0; round < 24; ++round) {
         reindex();
@@ -1779,17 +3307,24 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
 
         if (exactReadThreads) {
             for (uint32_t c = 0; c < nc; ++c) for (int e = 0; e < 2; ++e) {
-                if (!cont[c * 2 + e].ok) cont[c * 2 + e] = exactThreadContinuation(c, e);
+                if (!cont[c * 2 + e].ok) cont[c * 2 + e] = withPairAudit(exactThreadContinuation(c, e), cont[c * 2 + e]);
                 else if (cont[c * 2 + e].weak) {
                     // Exact read threads outrank a weak (near-tied) nomination.
                     Cont t = exactThreadContinuation(c, e);
-                    if (t.ok) { cont[c * 2 + e] = t; ++dbgWeakThread; }
+                    if (t.ok) { cont[c * 2 + e] = withPairAudit(std::move(t), cont[c * 2 + e]); ++dbgWeakThread; }
                 }
             }
         }
 
         std::vector<char> merged(nc, 0);
         size_t joins = 0;
+        // M10: why a mutual nomination was not joined at arbitration (ledger-only).
+        std::vector<const char*> arbitration(ledgerOn ? nc * 2 : 0, nullptr);
+        auto arbitrated = [&](uint32_t portA, uint32_t portB, const char* why) {
+            if (!ledgerOn) return;
+            arbitration[portA] = why;
+            arbitration[portB] = why;
+        };
         // Existing reciprocal choices have first claim on chains each round.
         // New fallback joins cannot consume a chain before such a legacy join.
         for (int pass = 0; pass < (exactReadThreads ? 2 : 1); ++pass) {
@@ -1803,9 +3338,31 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     if (!back.ok || back.chainB != c || back.endB != e) continue;
                     if (f.weak || back.weak) {
                         // Only reachable with TESSERACT_ONE_SIDED_TIE.
-                        if (f.weak && back.weak) { ++dbgWeakTwoSided; continue; }
+                        if (f.weak && back.weak) {
+                            ++dbgWeakTwoSided;
+                            arbitrated(c * 2 + e, f.chainB * 2 + f.endB, "rival_within_tie_ratio_both_sides");
+                            continue;
+                        }
                         const Cont& strong = f.weak ? back : f;
-                        if (!strong.decisive || strong.exactThread) { ++dbgWeakPartner; continue; }
+                        if (!strong.decisive || strong.exactThread) {
+                            ++dbgWeakPartner;
+                            arbitrated(c * 2 + e, f.chainB * 2 + f.endB, "rival_within_tie_ratio_partner_not_decisive");
+                            continue;
+                        }
+                        // F1 (TESSERACT_WEAK_CORE_GUARD, default off): every flank of a repeat
+                        // nominates the repeat without a rival, so a partner's decisiveness says
+                        // nothing about a port that is itself a core. Topology only: crossNode
+                        // without its depth term (a core's depth is no signal where the
+                        // neighbour is itself partly repeated).
+                        if (jg.weakCoreGuard) {
+                            const uint64_t portA = e == 1 ? chains[c].back() : flip(chains[c].front());
+                            const uint64_t portB = f.endB == 0 ? chains[f.chainB].front() : flip(chains[f.chainB].back());
+                            if (topoCore(unitigOf(portA)) || topoCore(unitigOf(portB))) {
+                                ++weakCoreRefused;
+                                arbitrated(c * 2 + e, f.chainB * 2 + f.endB, "weak_join_core_port");
+                                continue;
+                            }
+                        }
                     }
                     const bool threadJoin = f.exactThread || back.exactThread;
                     if (exactReadThreads && threadJoin != (pass == 1)) continue;
@@ -1813,7 +3370,26 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                         bool same = f.connector.size() == back.connector.size();
                         for (size_t j = 0; same && j < f.connector.size(); ++j)
                             same = f.connector[j] == flip(back.connector[back.connector.size() - 1 - j]);
-                        if (!same) continue;
+                        if (!same) {
+                            arbitrated(c * 2 + e, f.chainB * 2 + f.endB, "thread_route_differs_between_sides");
+                            continue;
+                        }
+                        // M4 (c): a thread on one side does not excuse the other (E. coli library 2: a
+                        // thread join with 0 pairs on one side, 31 molecules on the other).
+                        // Each side must be thread-nominated, or hold linkBar pairs of its
+                        // own, or -- when it was pair-nominated below the bar, so its thread
+                        // was never asked -- have a thread of its own that names this partner.
+                        // The last clause makes the rule independent of the order in which
+                        // pairs and threads are consulted (with M3 on, such a side is refused
+                        // at pair level and thread-nominated anyway).
+                        if (rules.threadSupport &&
+                            (!threadSideHolds(f, c, e, f.chainB, f.endB) ||
+                             !threadSideHolds(back, f.chainB, f.endB, c, e))) {
+                            if (c * 2 + static_cast<uint32_t>(e) < f.chainB * 2 + static_cast<uint32_t>(f.endB))
+                                ++threadPartnerBelowBar;   // once per mutual pair, not once per side
+                            arbitrated(c * 2 + e, f.chainB * 2 + f.endB, "thread_partner_below_link_bar");
+                            continue;
+                        }
                     }
 
                     // R6 (TESSERACT_FIX_MIRROR_ROUTE, default off). A legacy join takes the
@@ -1829,7 +3405,14 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                         for (size_t j = back.connector.size(); j-- > 0;) other.push_back(flip(back.connector[j]));
                         if (other != f.connector) {
                             ++mrDisagree;
-                            if (fixMirrorRoute) {
+                            if (fixMirrorRoute && f.r3Decided && back.r3Decided) {
+                                // Resolver-10: both sides chose by R3 and chose differently; nothing
+                                // arbitrates between two linkage/depth decisions, so the join waits.
+                                arbitrated(c * 2 + e, f.chainB * 2 + f.endB, "route_r3_disagree");
+                                continue;
+                            } else if (fixMirrorRoute && (f.r3Decided || back.r3Decided)) {
+                                if (back.r3Decided) connector = other;   // keep the R3-chosen connector
+                            } else if (fixMirrorRoute) {
                                 auto minCov = [&](const std::vector<uint64_t>& r) {
                                     double mc = std::numeric_limits<double>::max();
                                     for (uint64_t o : r) mc = std::min(mc, g_.nodes[unitigOf(o)].coverage);
@@ -1865,6 +3448,21 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                         }
                     }
 
+                    const Crossing crossing = crossingCheck(a, connector, b);
+                    if (!crossing.note.empty() && ledgerOn) {
+                        const std::pair<uint64_t, uint64_t> rowKey{a.back(), b.front()};
+                        if (linkRowLogged.insert(rowKey).second)
+                            ledgerJoin("linkage", unitigOf(a.back()), leaveEnd(a.back()), unitigOf(b.front()),
+                                         enterEnd(b.front()), ledger::kNA, ledger::kNA, -1, ledger::kNA, -1,
+                                         crossing.note, crossing.refuse ? "refuse" : "accept",
+                                         crossing.refuse ? crossing.reason : "core_linked",
+                                         crossing.haveX ? &crossing.x : nullptr);
+                    }
+                    if (crossing.refuse) {
+                        arbitrated(c * 2 + e, f.chainB * 2 + f.endB, crossing.reason);
+                        continue;
+                    }
+
                     if (joinTrace_) {
                         bool sameRoute = f.connector.size() == back.connector.size();
                         if (sameRoute) {
@@ -1883,6 +3481,45 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                         for (uint64_t oid : f.connector)
                             std::fprintf(stderr, ",%llu", static_cast<unsigned long long>(oid));
                         std::fprintf(stderr, ",%llu\n", static_cast<unsigned long long>(b.front()));
+                    }
+
+                    if (ledgerOn) {
+                        // M10: one row per accepted join. `from` is this chain's end, `to` the
+                        // partner's. The split is "<from side> | <to side>"; the to side's
+                        // strongest rival, when it has one, is in the reason.
+                        const SideAudit& fa = f.audit;
+                        const SideAudit& ba = back.audit;
+                        const uint64_t fromO = a.back(), toO = b.front();
+                        const char* fromKind = f.exactThread ? "thread" : fa.kind;
+                        const char* toKind = back.exactThread ? "thread" : ba.kind;
+                        const char* kind = threadJoin ? "thread"
+                            : (!std::strcmp(fromKind, "fallback") || !std::strcmp(toKind, "fallback")) ? "fallback"
+                            : (!std::strcmp(fromKind, "lone") && !std::strcmp(toKind, "lone")) ? "lone" : "pair";
+                        const double pairsFrom = f.exactThread ? fa.threadPairs : f.score;
+                        const double pairsTo = back.exactThread ? ba.threadPairs : back.score;
+                        const bool hasRival = f.exactThread ? fa.threadHasRival : fa.hasRival;
+                        const uint64_t rival = f.exactThread ? fa.threadRival : fa.rival;
+                        const double rivalPairs = f.exactThread ? fa.threadRivalPairs : fa.rivalPairs;
+                        const bool toHasRival = back.exactThread ? ba.threadHasRival : ba.hasRival;
+                        const uint64_t toRival = back.exactThread ? ba.threadRival : ba.rival;
+                        const double toRivalPairs = back.exactThread ? ba.threadRivalPairs : ba.rivalPairs;
+                        long long threadReads = -1;
+                        if (f.exactThread) threadReads = fa.threadReads;
+                        if (back.exactThread) threadReads = threadReads < 0 ? ba.threadReads : std::min(threadReads, ba.threadReads);
+                        std::string split = f.exactThread ? fa.threadSplit : fa.split;
+                        const std::string& toSplit = back.exactThread ? ba.threadSplit : ba.split;
+                        if (!toSplit.empty()) split += " | " + toSplit;
+                        if (!crossing.note.empty()) split += " | link:" + crossing.note;
+                        char reason[192];
+                        int w = std::snprintf(reason, sizeof reason, "mutual_best:%s+%s%s", fromKind, toKind,
+                                              (f.weak || back.weak) ? ":weak" : "");
+                        if (toHasRival && w > 0 && static_cast<size_t>(w) < sizeof reason)
+                            std::snprintf(reason + w, sizeof reason - static_cast<size_t>(w), ";to_rival=%u:%.0f",
+                                          unitigOf(toRival), toRivalPairs);
+                        ledgerJoin(kind, unitigOf(fromO), leaveEnd(fromO), unitigOf(toO), enterEnd(toO),
+                                     pairsFrom, pairsTo, hasRival ? static_cast<long long>(unitigOf(rival)) : -1,
+                                     rivalPairs, threadReads, split, "accept", reason,
+                                     crossing.haveX ? &crossing.x : nullptr);
                     }
 
                     a.insert(a.end(), connector.begin(), connector.end());
@@ -1909,11 +3546,100 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 }
             }
         }
+        if (ledgerOn && (joins == 0 || round == 23)) {
+            // M10: one row per chain end left open by the evaluation that stands (the round
+            // that joined nothing, or the last one): every side that had a candidate or a
+            // thread and was not joined, with the condition that refused it. Earlier rounds
+            // re-evaluate the same ends and are not repeated here.
+            for (uint32_t c = 0; c < nc; ++c) {
+                if (merged[c] || chains[c].empty()) continue;
+                for (int e = 0; e < 2; ++e) {
+                    const Cont& f = cont[c * 2 + e];
+                    const SideAudit& fa = f.audit;
+                    const uint64_t fromO = e == 1 ? chains[c].back() : flip(chains[c].front());
+                    const bool threadInformative = fa.threadReason[0] && std::strcmp(fa.threadReason, "no_thread") != 0;
+                    std::string reason;
+                    const char* kind = fa.kind;
+                    bool useThread = false;
+                    double pairsTo = ledger::kNA;
+                    if (f.ok) {
+                        useThread = f.exactThread;
+                        if (useThread) kind = "thread";
+                        const Cont& back = cont[f.chainB * 2 + f.endB];
+                        if (merged[f.chainB]) reason = "partner_joined_elsewhere";
+                        else if (!back.ok) {
+                            reason = "not_mutual:partner_has_no_nomination";
+                            if (back.audit.reason[0]) reason += std::string("(") + back.audit.reason + ")";
+                        } else if (back.chainB != c || back.endB != e) reason = "not_mutual:partner_nominates_another";
+                        else {
+                            reason = arbitration[c * 2 + e] ? arbitration[c * 2 + e] : "mutual_not_joined";
+                            pairsTo = back.exactThread ? back.audit.threadPairs : back.score;
+                        }
+                    } else if (fa.has) {
+                        reason = fa.reason;
+                    } else if (threadInformative) {
+                        useThread = true;
+                        kind = "thread";
+                        reason = fa.threadReason;
+                    } else continue;   // no candidate and no thread: nothing was decided
+                    auto row = [&](bool thread, const char* rowKind, const std::string& why) {
+                        const bool hasTo = thread ? fa.hasThreadTo : fa.has;
+                        const uint64_t toO = thread ? fa.threadTo : fa.to;
+                        const bool hasRival = thread ? fa.threadHasRival : fa.hasRival;
+                        const uint64_t rival = thread ? fa.threadRival : fa.rival;
+                        ledgerJoin(rowKind, unitigOf(fromO), leaveEnd(fromO),
+                                     hasTo ? static_cast<long long>(unitigOf(toO)) : -1, hasTo ? enterEnd(toO) : -1,
+                                     thread ? fa.threadPairs : fa.pairs, pairsTo,
+                                     hasRival ? static_cast<long long>(unitigOf(rival)) : -1,
+                                     thread ? fa.threadRivalPairs : fa.rivalPairs, thread ? fa.threadReads : -1,
+                                     thread ? fa.threadSplit : fa.split, "refuse", why);
+                    };
+                    row(useThread, kind, reason);
+                    // A side refused on its pairs whose thread was asked and refused too is two
+                    // decisions: the thread gets its own row, towards the thread's own target.
+                    if (!f.ok && fa.has && threadInformative) row(true, "thread", fa.threadReason);
+                }
+            }
+        }
         if (joins == 0) break;
     }
     if (exactReadThreads) std::fprintf(stderr,
         "[readthread-result] nominations=%zu conflictingPorts=%zu joins=%zu\n",
         threadNominations, threadConflictingPorts, threadJoins);
+    // v1.8 rule counters: one line per rule, only when the rule is on (evaluations, see
+    // ResolverCounters: a side refused in three rounds counts three times).
+    if (rules.loneEvidence)
+        std::fprintf(stderr, "[lone-evidence] enabled=1 refused=%lld linkBar=%.3f\n", loneEvidenceRefused, linkBar);
+    if (rrVoterRules)
+        std::fprintf(stderr,
+            "[rr-rules] enabled=1 ambiguousAll=%d reachAll=%d trivialSuffix=%d weight=%d supportRatio=%.3f "
+            "contestedEvals=%lld silenced=%lld outOfReach=%lld shared=%lld weightEvals=%lld weightRefused=%lld "
+            "weightAccepted=%lld pairModel=%d\n",
+            rules.spadesRrAmbiguousAll ? 1 : 0, rules.spadesRrReachAll ? 1 : 0, rules.spadesRrTrivialSuffix ? 1 : 0,
+            rules.spadesRrWeight ? 1 : 0, rules.spadesRrSupportRatio, rrEvals, rrSilenced, rrOutOfReach, rrShared,
+            rrWeightEvals, rrWeightRefused, rrWeightAccepted, pairModelOn ? 1 : 0);
+    if (jg.any())
+        std::fprintf(stderr,
+            "[join-guards] weakCore=%d anchorNonCore=%d loopDominance=%d coreLookthrough=%d armCore=%d linkageVeto=%d "
+            "routeLinked=%d threadReach=%d directRepeat=%d | weakCoreRefused=%lld loopRefused=%lld loopDominated=%lld "
+            "dominanceAccepted=%lld dominanceRefused=%lld threadReachRefused=%lld directRepeatRefused=%lld "
+            "linkEvals=%lld linked=%lld vetoed=%lld unconfirmed=%lld tooLong=%lld noData=%lld "
+            "routeLinkedEvals=%lld byLinkage=%lld byDepth=%lld unphased=%lld\n",
+            jg.weakCoreGuard ? 1 : 0, jg.anchorNonCore ? 1 : 0, jg.loopDominance ? 1 : 0, jg.coreLookthrough ? 1 : 0,
+            jg.armCore ? 1 : 0, jg.linkageVeto ? 1 : 0, jg.routeLinked ? 1 : 0, jg.threadReach ? 1 : 0,
+            jg.directRepeatGuard ? 1 : 0, weakCoreRefused, loopRefused, loopDominated, dominanceAccepted,
+            dominanceRefused, threadReachRefused, directRepeatRefused, linkEvals, linkLinked, linkVetoed,
+            linkUnconfirmed, linkTooLong, linkNoData, routeLinkedEvals, routeLinkedByLinkage, routeLinkedByDepth,
+            routeUnphased);
+    if (rules.pairBarLocal)
+        std::fprintf(stderr, "[pair-bar-local] enabled=1 evals=%lld raised=%lld lowered=%lld floor=%d fraction=%.2f globalBar=%.3f\n",
+                     pbEvals, pbRaised, pbLowered, minLinkSupport_, detail::kPairBarLocalFraction, linkBarGlobal);
+    if (rules.threadSupport)
+        std::fprintf(stderr,
+            "[thread-support] enabled=1 belowExpected=%lld contradicted=%lld partnerBelowBar=%lld "
+            "fraction=%.2f floor=%.0f contraryPairs=%.0f meanReadLen=%.1f\n",
+            threadBelowExpected, threadContradicted, threadPartnerBelowBar, detail::kThreadSupportFraction,
+            detail::kThreadSupportFloor, detail::kThreadContraryPairs, meanReadLen);
     // build_v3: the package counters are printed on every run, zeros included, with a trailing
     // enabled= field (OBJECTIVE A2); the leading fields are the package's own.
     std::fprintf(stderr,
@@ -2000,6 +3726,10 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
 
         struct Best { uint32_t partner = UINT32_MAX; double score = 0; int gap = 0; };
         std::vector<Best> best(ends.size());
+        // M5 / M10: each port's second-best partner (the strongest partner other than `best`;
+        // ties to the lowest port, as for the best). Filled only with the rule or the ledger on.
+        struct RunnerUp { uint32_t partner = UINT32_MAX; double score = 0; };
+        std::vector<RunnerUp> runnerUp(rules.scafRunnerUp || ledgerOn ? ends.size() : 0);
         for (size_t idx = 0; idx < ends.size(); ++idx) {
             const End& E = ends[idx];
             if (E.members.empty()) continue;
@@ -2042,6 +3772,17 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     best[idx].gap = kv.second[kv.second.size() / 2];
                 }
             }
+            if (!runnerUp.empty()) {
+                for (const auto& kv : gaps) {
+                    if (kv.first == best[idx].partner) continue;
+                    const double score = static_cast<double>(kv.second.size());
+                    if (score > runnerUp[idx].score ||
+                        (score == runnerUp[idx].score && kv.first < runnerUp[idx].partner)) {
+                        runnerUp[idx].score = score;
+                        runnerUp[idx].partner = kv.first;
+                    }
+                }
+            }
         }
 
         // How many spanning pairs a join needs. A fixed count cannot be right
@@ -2059,11 +3800,70 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             : minScaffoldSupport_ > 0
                 ? static_cast<double>(minScaffoldSupport_)
                 : std::min(10.0, std::max(3.0, medianCoverage_ * 0.06));
+        // M10: one row per scaffold decision of a port (ledger-only). The port's unitig is the
+        // chain-end unitig facing the gap; the rival is the port's second-best partner.
+        auto scaffoldRow = [&](uint32_t idx, const char* decision, const char* reason) {
+            if (!ledgerOn) return;
+            const Best& b = best[idx];
+            const uint64_t fromO = ends[idx].oriented;
+            const uint64_t toO = flip(ends[b.partner].oriented);
+            const bool mutual = best[b.partner].partner == idx;
+            const RunnerUp& r = runnerUp[idx];
+            ledgerJoin("scaffold", unitigOf(fromO), leaveEnd(fromO), unitigOf(toO), enterEnd(toO),
+                         b.score, mutual ? best[b.partner].score : ledger::kNA,
+                         r.partner != UINT32_MAX ? static_cast<long long>(unitigOf(ends[r.partner].oriented)) : -1,
+                         r.partner != UINT32_MAX ? r.score : ledger::kNA, -1, "", decision, reason);
+        };
+        long long scafRunnerUpRefused = 0, scafMustOverlapRefused = 0, scafMustOverlapKept = 0, scafMustOverlapVerified = 0;
         for (uint32_t idx = 0; idx < best.size(); ++idx) {
             const Best& b = best[idx];
-            if (b.partner == UINT32_MAX || b.score < minScaffoldSupport) continue;
-            if (best[b.partner].partner != idx) continue;      // must be mutual
+            if (b.partner == UINT32_MAX) continue;
+            if (b.score < minScaffoldSupport) { scaffoldRow(idx, "refuse", "below_scaffold_support"); continue; }
+            if (best[b.partner].partner != idx) { scaffoldRow(idx, "refuse", "not_mutual_best"); continue; }      // must be mutual
             if (joinTo[idx] != UINT32_MAX || joinTo[b.partner] != UINT32_MAX) continue;
+            // M5 (TESSERACT_SCAF_RUNNERUP, default off). Mutual best above a floor says nothing
+            // about how close each port's second-best partner was: a port with 7 pairs to one
+            // chain and 6 to another is joined as readily as one with 7 and 0. With the rule
+            // the winner must beat the runner-up of BOTH ports by --tie-ratio, the ratio a
+            // contested graph join needs. Refused once per join (from its lower port).
+            if (rules.scafRunnerUp &&
+                (!detail::scaffoldBeatsRunnerUp(b.score, runnerUp[idx].score, tieRatio_) ||
+                 !detail::scaffoldBeatsRunnerUp(best[b.partner].score, runnerUp[b.partner].score, tieRatio_))) {
+                if (idx < b.partner) {
+                    ++scafRunnerUpRefused;
+                    scaffoldRow(idx, "refuse", "runner_up_within_tie_ratio");
+                    scaffoldRow(b.partner, "refuse", "runner_up_within_tie_ratio");
+                }
+                continue;
+            }
+            // TESSERACT_SPADES_SCAF_MUST_OVERLAP (PORT_SPEC 5.14, default off). A scaffold join is
+            // written as Ns. When the pairs put the two ends more than 3 standard errors INTO each
+            // other (true gap below -3 sigma) an N-run is the wrong claim: the join is kept only if
+            // the flank sequences really share an overlap that the estimate does not contradict,
+            // and refused otherwise (the pairs then cannot belong to one adjacency). Decided here,
+            // at the join, on both ports' estimates (numbering independent), once per join.
+            if (rules.spadesScafMustOverlap) {
+                const uint32_t q = b.partner;
+                const double sigma = 1.2533 * insert_.stddev / std::sqrt(std::max(1.0, std::max(b.score, best[q].score)));
+                const double est = std::floor((static_cast<double>(b.gap) + static_cast<double>(best[q].gap)) / 2.0 + 0.5);
+                const double trueGap = est - static_cast<double>(ov);   // estimates are in the release frame: true gap + k-1
+                if (detail::scaffoldMustOverlap(trueGap, sigma)) {
+                    const uint64_t leftO = ends[idx].oriented;
+                    const uint64_t rightO = flip(ends[q].oriented);
+                    const size_t overlap = detail::longestFlankOverlap(g_.oriented(unitigOf(leftO), orientOf(leftO)),
+                                                                       g_.oriented(unitigOf(rightO), orientOf(rightO)), ov);
+                    if (!detail::overlapVerifiesEstimate(overlap, trueGap, sigma)) {
+                        if (idx < q) {
+                            ++scafMustOverlapRefused;
+                            scaffoldRow(idx, "refuse", "must_overlap_no_verified_overlap");
+                            scaffoldRow(q, "refuse", "must_overlap_no_verified_overlap");
+                        }
+                        continue;
+                    }
+                    if (idx < q) ++scafMustOverlapVerified;
+                } else if (idx < q) ++scafMustOverlapKept;
+            }
+            scaffoldRow(idx, "accept", "mutual_best");
             joinTo[idx] = b.partner;
             joinTo[b.partner] = idx;
             joinGap[idx] = std::max(1, b.gap);
@@ -2075,6 +3875,11 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             ++geJoins;
             if (b.gap < 1) ++geFloor1;
         }
+        if (rules.spadesScafMustOverlap)
+            std::fprintf(stderr, "[scaf-must-overlap] enabled=1 refused=%lld keptNoOverlapClaimed=%lld keptVerifiedOverlap=%lld sigmas=%.1f\n",
+                         scafMustOverlapRefused, scafMustOverlapKept, scafMustOverlapVerified, detail::kMustOverlapSigmas);
+        if (rules.scafRunnerUp)
+            std::fprintf(stderr, "[scaf-runnerup] enabled=1 refused=%lld tieRatio=%.3f\n", scafRunnerUpRefused, tieRatio_);
 
         // T20 (TESSERACT_FIX_GAP_ESTIMATE, default off). The release gap of a join is the
         // estimate of whichever port has the lower index -- the median over ITS members'
@@ -2160,7 +3965,20 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                                  joinScore[outPorts[i]], joinGap[outPorts[i]]);
                 std::fprintf(stderr, "\n");
             }
-            if (!fixCycleBreak) continue;
+            // M10: an accepted scaffold join that is not written after all (ledger-only).
+            auto cycleRow = [&](uint32_t port, const char* reason) {
+                if (!ledgerOn) return;
+                auto tail = [&](uint32_t pt) {
+                    return pt % 2 == 1 ? chains[pt / 2].back() : flip(chains[pt / 2].front());
+                };
+                const uint64_t fromO = tail(port), toO = flip(tail(joinTo[port]));
+                ledgerJoin("scaffold", unitigOf(fromO), leaveEnd(fromO), unitigOf(toO), enterEnd(toO),
+                             joinScore[port], ledger::kNA, -1, ledger::kNA, -1, "", "refuse", reason);
+            };
+            if (!fixCycleBreak) {
+                for (uint32_t p : outPorts) cycleRow(p, "scaffold_cycle_not_emitted");
+                continue;
+            }
             uint32_t weakest = outPorts.front();
             for (uint32_t p : outPorts) {
                 const uint32_t lo = std::min(p, joinTo[p]);
@@ -2169,6 +3987,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     weakest = p;
             }
             const uint32_t other = joinTo[weakest];
+            cycleRow(weakest, "scaffold_cycle_broken_at_weakest_join");
             joinTo[weakest] = joinTo[other] = UINT32_MAX;
             joinGap[weakest] = joinGap[other] = 0;
             ++scBroken;
@@ -2670,6 +4489,11 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                                  static_cast<unsigned long long>(next[i]));
                 std::fprintf(stderr, " added=%zu\n", extra);
             }
+            // Resolver-11: the terminal walk is a join decision too; one row per extension.
+            if (ledgerOn)
+                ledgerJoin("prefix", unitigOf(cur), orientOf(cur) == 0 ? 1 : 0, unitigOf(next.back()),
+                             orientOf(next.back()) == 0 ? 0 : 1, ledger::kNA, ledger::kNA, -1, ledger::kNA, -1, "",
+                             "accept", bubble ? "prefix_walk_bubble" : "prefix_walk");
             for (uint64_t nxt : next) {
                 const std::string piece = g_.oriented(unitigOf(nxt), orientOf(nxt));
                 seq += piece.substr(ov);
@@ -2871,6 +4695,9 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         rc.geMedianShift = geShift[geShift.size() / 2];
     }
     rc.gapFlank = fixGapFlank ? 1 : 0;
+    if (crossSourceExclusion)
+        std::fprintf(stderr, "[cross-source] enabled=1 cross_sources=%lld thread_refused=%lld esrs_changed=%lld "
+                     "all_excluded=%lld\n", dbgCrossSources, dbgCrossThreadRefused, dbgEsrsChanged, dbgEsrsAllExcluded);
     rc.gfGaps = gfGaps; rc.gfKept = gfKept; rc.gfOverlapGaps = gfOverlapGaps; rc.gfOverlapBases = gfOverlapBases;
     rc.gfOverlapRejected = gfOverlapRejected; rc.gfFloor1 = gfFloor1; rc.gfUnknown = gfUnknown;
     rc.covContrib = fixCovContrib ? 1 : 0;

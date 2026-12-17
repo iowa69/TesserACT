@@ -1,9 +1,15 @@
 #include "graph.h"
 #include "envflags.h"
+#include "dm_audit.h"
+#include "ledger.h"
+#include "selfcal.h"
+#include "v18_flags.h"
 
 #include "util.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -532,7 +538,10 @@ size_t UnitigGraph::removeTips(size_t maxLen, double covRatio, size_t absLen,
     size_t removed = 0;
     const size_t lenCap = std::max(maxLen, absLen);
     const bool absBranch = absLen > 0 && absCovBound > 0;
+    // v1.8 SC (TESSERACT_STRAND_TIPS). Additive mode with the gate closed: the strand rule adds and keeps nothing.
+    selfcal::Rung* const sct = (sc_ && sc_->tips() && (!sc_->cfg().additive || sc_->errorsOn())) ? sc_ : nullptr;
     std::vector<uint32_t> order;
+    if (sc_) sc_->setPass("removeTips");
     order.reserve(nodes.size());
     for (uint32_t u = 0; u < nodes.size(); ++u) {
         if (!nodes[u].deleted && nodes[u].seq.size() <= lenCap) order.push_back(u);
@@ -563,9 +572,12 @@ size_t UnitigGraph::removeTips(size_t maxLen, double covRatio, size_t absLen,
         // The tip only matters if the junction offers a better alternative.
         double bestAlt = 0;
         size_t alts = 0;
+        uint32_t bestSib = l.to;
+        int bestSibEnd = l.toEnd;   // v1.8 SC: the end of the best sibling that faces the junction
         for (const Link& sib : nodes[l.to].ends[l.toEnd]) {
             if (sib.to == u) continue;
             ++alts;
+            if (nodes[sib.to].coverage > bestAlt || alts == 1) { bestSib = sib.to; bestSibEnd = sib.toEnd; }
             bestAlt = std::max(bestAlt, nodes[sib.to].coverage);
         }
         if (alts == 0) continue;
@@ -574,13 +586,53 @@ size_t UnitigGraph::removeTips(size_t maxLen, double covRatio, size_t absLen,
         // RelativeCoverageTipCondition, which compares against (maxCompetitor + 1) so that
         // a competitor at zero cannot make every tip look strong.
         const double altRef = absBranch ? bestAlt + 1.0 : bestAlt;
-        bool clip = U.seq.size() <= maxLen && U.coverage < covRatio * altRef;
+        const bool relClip = U.seq.size() <= maxLen && U.coverage < covRatio * altRef;
+        bool clip = relClip;
+        std::string strandWhy, keepRow;
+        bool strandKept = false;
+        if (sct && U.seq.size() <= maxLen) {
+            // v1.8 SC: a balanced tip is not cut by the coverage rule (above the floor); a one-strand tip may
+            // go above the tip ratio, up to the cap.
+            const double tr = altRef > 0 ? U.coverage / altRef : 1e9;
+            if ((relClip && tr > sct->cfg().floorRatio) || (!relClip && tr <= sct->tipCapNow())) {
+                const std::vector<std::pair<uint32_t, int>> arm{{u, 0}};
+                const std::vector<std::pair<uint32_t, int>> keptSteps{{bestSib, bestSibEnd}};
+                const selfcal::Call call = sct->call(*this, arm, &keptSteps, sct->keptWindow());
+                const char* why = "";
+                const selfcal::Act act = sct->tipAct(call, tr, relClip, &why);
+                if (act == selfcal::Act::Keep) {
+                    clip = false;
+                    strandKept = true;
+                    keepRow = std::string(why) + " " + call.note();
+                } else if (act == selfcal::Act::Clip) {
+                    clip = true;
+                    strandWhy = std::string(why) + " " + call.note();
+                }
+            }
+        }
 
         // Absolute: short enough and thin enough that no competitor need be consulted.
         if (!clip && absBranch && U.seq.size() <= absLen && U.coverage <= absCovBound) {
             clip = true;
         }
+        if (strandKept) {
+            // counted and written only when the tip really stays: the absolute rule is not the strand rule's to veto
+            if (clip) { if (sct->tip.strandKeep) --sct->tip.strandKeep; }
+            else if (ledger::enabled()) ledgerRow("tip_strand", u, bestAlt, altRef > 0 ? U.coverage / altRef : ledger::kNA, "keep", keepRow.c_str());
+        }
         if (clip) {
+            if (sc_ && sc_->dumping()) {   // debug dump (SC-9): every removed tip, whoever decided
+                sc_->dumpRemoval("tip", U.seq, U.coverage, altRef > 0 ? U.coverage / altRef : -1.0,
+                                 !strandWhy.empty() ? "strand:error_tip" : relClip ? "base:cov<ratio*sibling" : "base:abs");
+            }
+            if (ledger::enabled()) {   // v1.8 decision ledger (report-only)
+                const bool byRatio = relClip && strandWhy.empty();
+                ledgerRow("tip", u, bestAlt,
+                          (byRatio || !strandWhy.empty()) && altRef > 0 ? U.coverage / altRef : ledger::kNA, "remove",
+                          !strandWhy.empty() ? strandWhy.c_str()
+                          : !byRatio ? "len<=abs_len&cov<=abs_bound"
+                                   : absBranch ? "cov<ratio*(sibling+1)" : "cov<ratio*sibling");
+            }
             deleteNode(u);
             ++removed;
         }
@@ -596,12 +648,33 @@ struct SimplePath {
     std::string seq;
     double minCov = 0;
     std::vector<uint32_t> nodes;
+    std::vector<int> entries;   // v1.8 SC: the end each node is entered through (0 = traversed forward)
     bool valid = false;
+    int lastExit = 0;   // the end of the last node the path leaves through (v1.8 guards)
 };
 
 }  // namespace
 
-size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLoserCoverage) {
+size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLoserCoverage,
+                               bool guards) {
+    // Relative branch (gc-aware-repeat; TESSERACT_BUBBLE_RELATIVE = ratio, 0 = off). The loser
+    // cap is a multiple of the GLOBAL depth (0.35 x peak, ~27x at k=127 on E. coli library 1). A
+    // single-substitution error bubble (two 2k-1 paths) in a GC-rich region at 4x the median
+    // has a loser at 60x or more and is never popped: 240 such clean bubbles survive in that
+    // graph, all forks. The intent stated where the cap is set -- a true error bubble sits
+    // well below the half-depth a two-copy split would give -- is a RATIO, so pop also when
+    // the loser is at most this fraction of the winner. Diverged repeat copies sit near 1:1.
+    const double rel = bubbleRelOverride_ >= 0 ? bubbleRelOverride_ : env::real("TESSERACT_BUBBLE_RELATIVE", 0.0);
+    // v1.8 SC (TESSERACT_STRAND_BUBBLES): with the rung's strand model on, the arm's class decides the
+    // relative pops (selfcal.h decideArm); the absolute-cap pops are left as they were.
+    // Only where the release has a relative rule (rel > 0): the strand verdict does not add a relative rule.
+    // (ABS_VETO is its own switch: it protects a REAL arm from the absolute cap, and adds no pop.)
+    // ADDITIVE mode (TESSERACT_STRAND_MODE, the default under SELFCAL): the base decision (absolute cap, relative rule)
+    // stands, and the strand rule adds ERROR-class pops whether or not the release has a relative rule (SC-5).
+    const bool addMode = sc_ && sc_->cfg().additive;
+    selfcal::Rung* const sc = (sc_ && sc_->bubbles() && (addMode ? (sc_->errorsOn() || sc_->cfg().absVeto) : (rel > 0 || sc_->cfg().absVeto))) ? sc_ : nullptr;
+    if (sc) sc->setPass("popBubbles");
+    const bool strandPops = sc && (addMode || rel > 0);   // veto mode: the strand verdict may add pops only where the release has a relative rule
     size_t popped = 0;
     const size_t ov = static_cast<size_t>(k_ - 1);
 
@@ -618,6 +691,7 @@ size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLose
             if (p.seq.empty()) p.seq = s;
             else p.seq += s.substr(ov);
             p.nodes.push_back(cur);
+            p.entries.push_back(entry);
             p.minCov = p.nodes.size() == 1 ? nodes[cur].coverage
                                            : std::min(p.minCov, nodes[cur].coverage);
             if (p.seq.size() > budget) return p;
@@ -631,6 +705,7 @@ size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLose
                 // one, so it is what the two walks must agree on.
                 p.endNode = nxt.to;
                 p.endEnd = nxt.toEnd;
+                p.lastExit = exit;
                 p.valid = true;
                 return p;
             }
@@ -662,7 +737,8 @@ size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLose
 
                     const SimplePath& loser = (a.minCov <= b.minCov) ? a : b;
                     const SimplePath& winner = (a.minCov <= b.minCov) ? b : a;
-                    if (maxLoserCoverage > 0 && loser.minCov > maxLoserCoverage) continue;
+                    const bool relativeLoser = rel > 0 && loser.minCov <= rel * winner.minCov;
+                    if (!sc && maxLoserCoverage > 0 && loser.minCov > maxLoserCoverage && !relativeLoser) continue;
                     bool shared = false;
                     for (uint32_t ln : loser.nodes) {
                         if (std::find(winner.nodes.begin(), winner.nodes.end(), ln) != winner.nodes.end()) {
@@ -671,8 +747,115 @@ size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLose
                         }
                     }
                     if (shared) continue;
+                    const bool overCap = maxLoserCoverage > 0 && loser.minCov > maxLoserCoverage;
+                    bool strandPop = false, strandBypass = false, strandUndecidedPop = false, basePassed = false;
+                    std::string strandNote;
+                    if (sc) {
+                        const double ratioLW = winner.minCov > 0 ? loser.minCov / winner.minCov : 1e9;
+                        const selfcal::Config& scc = sc->cfg();
+                        const double evalCap = sc->errorsOn() ? (addMode ? std::max(sc->errCapNow(), rel) : std::max(sc->errCapNow(), sc->undCapNow())) : rel;
+                        if ((ratioLW > evalCap || !strandPops) && !(scc.absVeto && !overCap)) {
+                            // above every strand cap: only the absolute-cap pop (release) can remove it
+                            if (overCap) continue;
+                            strandPop = false;
+                        } else {
+                            std::vector<std::pair<uint32_t, int>> arm, kept;
+                            for (size_t q = 0; q < loser.nodes.size(); ++q) arm.emplace_back(loser.nodes[q], loser.entries[q]);
+                            for (size_t q = 0; q < winner.nodes.size(); ++q) kept.emplace_back(winner.nodes[q], winner.entries[q]);
+                            const selfcal::Call call = sc->call(*this, arm, &kept);
+                            const selfcal::Verdict sv = sc->bubbleVerdict(call, ratioLW, !overCap, !overCap || relativeLoser, strandPops);
+                            strandNote = std::string(sv.reason) + " " + call.note();
+                            if (!sv.pop) {
+                                if (ledger::enabled()) {
+                                    ledgerRow("bubble_strand", loser.nodes.front(), winner.minCov, ratioLW, "keep", strandNote.c_str());
+                                }
+                                continue;
+                            }
+                            basePassed = overCap && addMode && relativeLoser;   // additive: the release's own relative pop
+                            strandPop = overCap && !basePassed;   // a pop the cap would not have made: it rests on the strand verdict
+                            strandBypass = sv.coreBypass;
+                            strandUndecidedPop = overCap && std::string(sv.reason) == "strand:undecided";
+                        }
+                        if (!strandPop && overCap && !basePassed) continue;
+                    }
+                    if (strandUndecidedPop) {
+                        // v1.8 SC (LADDER O.4): an undecided pop must not remove an exit of a collapsed core. An exit
+                        // here is a loser whose junction flank branches at both ends; it stays unless the core keeps
+                        // both ends branching without it.
+                        const bool aLoses2 = a.minCov <= b.minCov;
+                        const Link& ls = aLoses2 ? links[i] : links[j];
+                        const SimplePath& lp2 = aLoses2 ? a : b;
+                        std::vector<uint32_t> flanks2;
+                        for (const Link& fl : nodes[ls.to].ends[ls.toEnd]) flanks2.push_back(fl.to);
+                        for (const Link& fl : nodes[lp2.nodes.back()].ends[lp2.lastExit]) flanks2.push_back(fl.to);
+                        std::vector<uint32_t> gone(loser.nodes.begin(), loser.nodes.end());
+                        bool coreExit = false;
+                        for (uint32_t fl : flanks2) {
+                            if (nodes[fl].deleted || nodes[fl].ends[0].size() < 2 || nodes[fl].ends[1].size() < 2) continue;
+                            if (!coreStaysBranching(fl, gone)) coreExit = true;
+                        }
+                        if (coreExit) {
+                            ++sc->bubble.coreVeto;
+                            if (ledger::enabled()) {
+                                ledgerRow("bubble_strand", loser.nodes.front(), winner.minCov, winner.minCov > 0 ? loser.minCov / winner.minCov : ledger::kNA, "keep",
+                                          "veto:undecided_core_exit");
+                            }
+                            continue;
+                        }
+                    }
+                    if (guards) {
+                        // v1.8 TESSERACT_BUBBLE_GUARDS (F7, R7). The pop rests on the relative
+                        // ratio alone when the absolute cap would have kept the loser.
+                        const bool aLoses = a.minCov <= b.minCov;
+                        const Link& lstart = aLoses ? links[i] : links[j];
+                        const SimplePath& lp = aLoses ? a : b;
+                        BubbleGuardInput gi;
+                        gi.loserCov = loser.minCov;
+                        gi.winnerCov = winner.minCov;
+                        for (const Link& f : nodes[lstart.to].ends[lstart.toEnd]) gi.srcFlanks.push_back(f.to);
+                        for (const Link& f : nodes[lp.nodes.back()].ends[lp.lastExit]) gi.sinkFlanks.push_back(f.to);
+                        gi.relativeOnly = (relativeLoser || strandPop) && overCap;
+                        gi.ratio = strandPop && winner.minCov > 0 ? loser.minCov / winner.minCov : rel;
+                        gi.needSingleEdit = true;
+                        gi.singleEdit = withinOneEdit(a.seq, b.seq);
+                        const BubbleGuardVerdict gv = bubbleGuard(gi);
+                        bool block = gv.block;
+                        if (block && sc && strandBypass && std::string(gv.reason) == "R7_copy_difference") {
+                            // v1.8 SC: an error-class arm may pass the copy-difference veto only if every
+                            // core-like flank (branching at both ends) keeps both ends branching without it.
+                            std::vector<uint32_t> gone(loser.nodes.begin(), loser.nodes.end());
+                            bool anyCore = false, allStay = true;
+                            std::vector<uint32_t> flanks = gi.srcFlanks;
+                            flanks.insert(flanks.end(), gi.sinkFlanks.begin(), gi.sinkFlanks.end());
+                            for (uint32_t f : flanks) {
+                                if (nodes[f].deleted || nodes[f].ends[0].size() < 2 || nodes[f].ends[1].size() < 2) continue;
+                                anyCore = true;
+                                if (!coreStaysBranching(f, gone)) allStay = false;
+                            }
+                            if (anyCore && allStay) { block = false; ++sc->bubble.coreBypass; }
+                            else if (anyCore) ++sc->bubble.coreVeto;
+                        } else if (block && sc && std::string(gv.reason) == "R7_copy_difference") {
+                            ++sc->bubble.coreVeto;
+                        }
+                        if (block) {
+                            if (ledger::enabled()) {
+                                ledgerRow("bubble_guard", loser.nodes.front(), winner.minCov,
+                                          winner.minCov > 0 ? loser.minCov / winner.minCov : ledger::kNA,
+                                          "keep", gv.reason);
+                            }
+                            continue;
+                        }
+                    }
                     for (uint32_t ln : loser.nodes) {
-                        if (ln != u && ln != a.endNode) deleteNode(ln);
+                        if (ln == u || ln == a.endNode) continue;
+                        if (ledger::enabled()) {   // v1.8 decision ledger (report-only)
+                            const std::string why = !strandNote.empty() ? strandNote
+                                                    : (overCap ? "loser<=rel*winner" : "loser<=cap");
+                            ledgerRow("bubble", ln, winner.minCov,
+                                      winner.minCov > 0 ? loser.minCov / winner.minCov : ledger::kNA,
+                                      "remove", why.c_str());
+                        }
+                        deleteNode(ln);
                     }
                     ++popped;
                     changed = true;
@@ -802,7 +985,8 @@ size_t UnitigGraph::filterByReadDepth(double fraction) {
 }
 
 
-size_t UnitigGraph::removeLocallyWeak(double fraction, double absoluteFloor) {
+size_t UnitigGraph::removeLocallyWeak(double fraction, double absoluteFloor, size_t maxLen,
+                                      bool deadEndGuard) {
     if (fraction <= 0) return 0;
     // Decided against the graph as it stands, then applied, so that removing
     // one weak unitig cannot make its equally weak neighbour look strong.
@@ -828,25 +1012,76 @@ size_t UnitigGraph::removeLocallyWeak(double fraction, double absoluteFloor) {
         // both senses at once: a small fraction of its neighbours *and* far
         // below the depth at which the genome itself is assembled.
         if (U.coverage >= absoluteFloor) continue;
-        if (U.coverage < fraction * localMedian) doomed[u] = 1;
+        if (U.coverage < fraction * localMedian) {
+            doomed[u] = 1;
+            // v1.8 decision ledger (report-only): written where the decision is taken, on the
+            // graph the decision was taken on. With the M9 guards the row is written when the
+            // removal is carried out or refused, below.
+            if (!deadEndGuard && maxLen == 0) {
+                ledgerRow("local_weak", u, localMedian, U.coverage / localMedian, "remove",
+                          "cov<frac*local_median&cov<floor");
+            }
+        }
     }
     size_t removed = 0;
     for (uint32_t u = 0; u < nodes.size(); ++u) {
         if (!doomed[u] || nodes[u].deleted) continue;
+        if (deadEndGuard || maxLen > 0) {
+            // v1.8 TESSERACT_LOCAL_WEAK_GUARD (M9): a length cap, and no deletion that would
+            // leave a neighbour with a dead end it did not have. Judged one at a time on the
+            // graph as it stands, so two adjacent doomed unitigs cannot strand each other.
+            const Unitig& U = nodes[u];
+            double localMedian = 0.0;
+            {
+                std::vector<double> nbr;
+                for (int e = 0; e < 2; ++e) {
+                    for (const Link& l : U.ends[e]) {
+                        if (!nodes[l.to].deleted) nbr.push_back(nodes[l.to].coverage);
+                    }
+                }
+                if (!nbr.empty()) {
+                    std::sort(nbr.begin(), nbr.end());
+                    localMedian = nbr[nbr.size() / 2];
+                }
+            }
+            const char* why = nullptr;
+            if (maxLen > 0 && U.seq.size() > maxLen) why = "kept:len>cap";
+            else if (deadEndGuard && deadEndChangeIfDeleted(u) > 0) why = "kept:would_strand_neighbour";
+            if (why) {
+                ledgerRow("local_weak", u, localMedian, localMedian > 0 ? U.coverage / localMedian : ledger::kNA,
+                          "keep", why);
+                continue;
+            }
+            ledgerRow("local_weak", u, localMedian, localMedian > 0 ? U.coverage / localMedian : ledger::kNA,
+                      "remove", "cov<frac*local_median&cov<floor");
+        }
         deleteNode(u);
         ++removed;
     }
     return removed;
 }
 
-size_t UnitigGraph::removeErroneousConnections(double covThreshold, size_t maxLen) {
+size_t UnitigGraph::removeErroneousConnections(double covThreshold, size_t maxLen, bool allLinks) {
+    // Relative branch (gc-aware-repeat; TESSERACT_EC_RELATIVE = ratio, 0 = off). The absolute
+    // cut above is a multiple of the GLOBAL depth. On a GC-biased library (NextSeq 2x300
+    // STEC: depth x10 from 34% to 62% GC) a systematic error in a region at 5x the median
+    // carries more than that multiple, survives every round and leaves a branch -- a unitig
+    // break -- in the GC-rich half of the genome. A connector far weaker than the strongest
+    // alternative at BOTH of its junctions is an error whatever its absolute depth, which
+    // is SPAdes' RelativeCoverageECRemover idea. The alternatives gate below still applies.
+    const double rel = env::real("TESSERACT_EC_RELATIVE", 0.0);
+    // v1.8 SC (TESSERACT_STRAND_EC): only where the release has a relative rule (rel > 0).
+    // Additive mode: the strand rule may add ERROR-class cuts whether or not the release has a relative rule.
+    selfcal::Rung* const sce = (sc_ && sc_->ec() && (sc_->cfg().additive ? sc_->errorsOn() : rel > 0)) ? sc_ : nullptr;
+    if (sc_) sc_->setPass("removeErroneousConnections");
     size_t removed = 0;
     for (uint32_t u = 0; u < nodes.size(); ++u) {
         Unitig& U = nodes[u];
         if (U.deleted) continue;
         if (U.seq.size() > maxLen) continue;
         if (U.ends[0].empty() || U.ends[1].empty()) continue;   // not a connector
-        if (U.coverage >= covThreshold) continue;
+        const bool belowAbsolute = U.coverage < covThreshold;
+        if (!belowAbsolute && !(rel > 0) && !sce) continue;
 
         // The previous guard here read
         //     if (U.ends[0].size() + U.ends[1].size() < 2) continue;
@@ -859,23 +1094,74 @@ size_t UnitigGraph::removeErroneousConnections(double covThreshold, size_t maxLe
         // SPAdes gates the same operation on outdeg(start) > 1 && indeg(end) > 1: both
         // junctions must retain another edge once this one is gone. Implement that.
         bool alternatives = true;
+        double weakestJunctionBest = std::numeric_limits<double>::infinity();
+        uint32_t weakestNode = u;   // v1.8 SC: the strongest sibling at the weaker junction
+        int weakestEnd = 0;         // the end of it that faces the junction
         for (int e = 0; e < 2 && alternatives; ++e) {
-            const Link& l = U.ends[e][0];
-            size_t live = 0;
-            for (const Link& sib : nodes[l.to].ends[l.toEnd]) {
-                if (!nodes[sib.to].deleted) ++live;
+            // 1.7.0 reads the first link of each end only. TESSERACT_EC_ALL_LINKS (G3) reads
+            // every link: each unitig this one hangs on must keep another live link, and the
+            // junction's strongest alternative is the weakest such best over the links.
+            const size_t nLinks = allLinks ? U.ends[e].size() : 1;
+            for (size_t li = 0; li < nLinks && alternatives; ++li) {
+                const Link& l = U.ends[e][li];
+                if (allLinks && l.to == u) { alternatives = false; break; }   // self-linked
+                size_t live = 0;
+                double best = 0.0;   // the strongest alternative to U at this junction
+                uint32_t bestNode = u;
+                int bestEnd = 0;
+                for (const Link& sib : nodes[l.to].ends[l.toEnd]) {
+                    if (nodes[sib.to].deleted) continue;
+                    // graph-6: with ALL_LINKS count only the siblings other than U (a hairpin
+                    // links twice to one end of v); 1.7.0 counts U's own link.
+                    if (!allLinks || sib.to != u) ++live;
+                    if (sib.to != u) {
+                        if (nodes[sib.to].coverage > best || bestNode == u) { bestNode = sib.to; bestEnd = sib.toEnd; }
+                        best = std::max(best, nodes[sib.to].coverage);
+                    }
+                }
+                if (live < (allLinks ? 1u : 2u)) alternatives = false;   // only this edge -- cutting orphans it
+                if (best < weakestJunctionBest) { weakestNode = bestNode; weakestEnd = bestEnd; }
+                weakestJunctionBest = std::min(weakestJunctionBest, best);
             }
-            if (live < 2) alternatives = false;   // only this edge -- cutting orphans it
         }
         if (!alternatives) continue;
+        const bool releaseCut = belowAbsolute || (rel > 0 && U.coverage < rel * weakestJunctionBest);
+        std::string strandWhy;
+        if (sce && weakestNode != u && weakestJunctionBest > 0 && std::isfinite(weakestJunctionBest)) {
+            // v1.8 SC: a balanced connector is not cut by the coverage rule (above the floor); a one-strand
+            // connector may be cut above the bound, up to the cap.
+            const double cr = U.coverage / weakestJunctionBest;
+            if ((releaseCut && cr > sce->cfg().floorRatio) || (!releaseCut && cr <= sce->ecCapNow())) {
+                const std::vector<std::pair<uint32_t, int>> arm{{u, 0}};
+                const std::vector<std::pair<uint32_t, int>> keptSteps{{weakestNode, weakestEnd}};
+                const selfcal::Call call = sce->call(*this, arm, &keptSteps, sce->keptWindow());
+                const char* why = "";
+                const selfcal::Act act = sce->connectorAct(call, cr, releaseCut, belowAbsolute, &why);
+                if (act == selfcal::Act::Keep) {
+                    if (ledger::enabled()) ledgerRow("ec_strand", u, weakestJunctionBest, cr, "keep", (std::string(why) + " " + call.note()).c_str());
+                    continue;
+                }
+                if (act == selfcal::Act::Clip) strandWhy = std::string(why) + " " + call.note();
+            }
+        }
+        if (!releaseCut && strandWhy.empty()) continue;
 
+        if (sc_ && sc_->dumping()) {   // debug dump (SC-9): every removed connector, whoever decided
+            sc_->dumpRemoval("connector", U.seq, U.coverage, weakestJunctionBest > 0 && std::isfinite(weakestJunctionBest) ? U.coverage / weakestJunctionBest : -1.0,
+                             belowAbsolute ? "base:cov<bound" : strandWhy.empty() ? "base:cov<rel*weaker_junction_best" : "strand:error_connector");
+        }
+        // v1.8 decision ledger (report-only)
+        ledgerRow(belowAbsolute ? "ec" : (strandWhy.empty() ? "ec_relative" : "ec_strand"), u, weakestJunctionBest,
+                  weakestJunctionBest > 0 ? U.coverage / weakestJunctionBest : ledger::kNA, "remove",
+                  !strandWhy.empty() && !belowAbsolute ? strandWhy.c_str()
+                  : belowAbsolute ? "cov<bound" : "cov<rel*weaker_junction_best");
         deleteNode(u);
         ++removed;
     }
     return removed;
 }
 
-size_t UnitigGraph::removeIsolated(double covThreshold, size_t maxLen) {
+size_t UnitigGraph::removeIsolated(double covThreshold, size_t maxLen, const char* ledgerRule) {
     size_t removed = 0;
     for (uint32_t u = 0; u < nodes.size(); ++u) {
         Unitig& U = nodes[u];
@@ -883,6 +1169,8 @@ size_t UnitigGraph::removeIsolated(double covThreshold, size_t maxLen) {
         if (!U.ends[0].empty() || !U.ends[1].empty()) continue;
         if (U.seq.size() > maxLen) continue;
         if (U.coverage >= covThreshold) continue;
+        // v1.8 decision ledger (report-only)
+        ledgerRow(ledgerRule, u, ledger::kNA, ledger::kNA, "remove", "isolated&cov<bound&len<=tip_len");
         deleteNode(u);
         ++removed;
     }
@@ -1103,6 +1391,30 @@ size_t UnitigGraph::closeGapsByOverlap(size_t minIntersection,
         nodes.push_back(std::move(nb));
         addLink(ends[i].u, ends[i].end, b, 0);
         addLink(b, 1, ends[j].u, ends[j].end);
+        // Resolver-11: the gap closer is a join decision too (node ids as of this call; the
+        // unitigs are renumbered by the next compaction).
+        if (ledger::enabled()) {
+            const uint64_t jkey = ledger::key::join(nodes[ends[i].u].seq, ends[i].end, nodes[ends[j].u].seq, ends[j].end, k_);
+            ledger::join(k_, "gapclose", ends[i].u, ends[i].end, ends[j].u, ends[j].end, ledger::kNA, ledger::kNA, -1,
+                         ledger::kNA, -1, "", "accept", ("overlap_" + std::to_string(ov)).c_str(), jkey);
+            if (dmaudit::on()) {   // v1.8 SC: matrix audit, reads only
+                dm::Features gf;
+                gf.gap_kind = 1;   // gap_overlap
+                gf.len_bp = static_cast<double>(ov);
+                const uint32_t ui = ends[i].u, uj = ends[j].u;
+                const int ei = ends[i].end, ej = ends[j].end;
+                dmaudit::gap("gapclose", k_, ledgerReadLen_, ui, ei, uj, ej, jkey, "accept", gf, [&]() {
+                    dmaudit::ObjectSeq o;
+                    const std::string& sa = nodes[ui].seq;
+                    const std::string& sb = nodes[uj].seq;
+                    const std::string a = ei == 1 ? sa : reverseComplement(sa);
+                    const std::string b = ej == 0 ? sb : reverseComplement(sb);
+                    o.a = a.size() > 150 ? a.substr(a.size() - 150) : a;
+                    o.b = b.size() > 150 ? b.substr(0, 150) : b;
+                    return o;
+                });
+            }
+        }
         return true;
     };
 
@@ -1274,6 +1586,24 @@ size_t UnitigGraph::closeGapsByOverlap(size_t minIntersection,
 void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
                            double bubbleCoverageLimit, int maxRounds,
                            std::vector<SimplifyRoundStats>* rounds, double errorThreshold) {
+    simplifyRun(meanCoverage, readLength, verbose, bubbleCoverageLimit, maxRounds, rounds,
+                errorThreshold, false);
+}
+
+// The round loop. cleanupPass = false is simplify(). cleanupPass = true is the stage after gap
+// closing (v1.8 PORT 5.7, TESSERACT_SPADES_CLEANUP; entered from simplifyAfterGapClose): the same
+// tip and bubble rules with the same bounds at their full values, no connection, isolated or
+// locally-weak removal and no dead-end join, two passes always and then until a pass removes
+// nothing, ten at most. It shares this body so that the two cannot drift apart.
+//
+// The v1.8 graph flags (src/v18_flags.h; review/v18/spades/PORT_SPEC.md 5.1-5.8) are read once,
+// here. With all of them off, and cleanupPass false, every statement below computes what it
+// computed in 1.7.0.
+void UnitigGraph::simplifyRun(double meanCoverage, int readLength, bool verbose,
+                              double bubbleCoverageLimit, int maxRounds,
+                              std::vector<SimplifyRoundStats>* rounds, double errorThreshold,
+                              bool cleanupPass) {
+    const v18::GraphRules v18g = v18::graphRules();
     // Tip clipping is where TesserACT and SPAdes differ most. SPAdes clips tips up to
     //     max(min(k, read_length/2) * 3.5, read_length)
     // and removes any whose coverage is below 2.0x the best alternative (rctc 2.0).
@@ -1303,6 +1633,15 @@ void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
         tipLen = static_cast<size_t>(std::max(kk * kTipLenMult,
                                               static_cast<double>(readLength)));
     }
+    // v1.8 PORT 5.8 (TESSERACT_SPADES_UNITS): SPAdes measures a length in k-mers and its K is
+    // k - 1, so its bounds reach k - 1 bases further than the same formula read in bases, and it
+    // takes RL/2 as an integer and rounds the product half up. A unitig of n k-mers is
+    // n + k - 1 bases, so the bound in k-mers plus k - 1 is the bound in bases for every
+    // comparison below (tips, connections, isolated unitigs).
+    const size_t unitsK1 = static_cast<size_t>(std::max(0, k_ - 1));
+    if (v18g.spadesUnits) {
+        tipLen = (kTipLenMult > 0 ? spadesLengthBound(k_, readLength, kTipLenMult) : tipLen) + unitsK1;
+    }
     const size_t bubbleLen = static_cast<size_t>(std::max(3 * k_, 2 * readLength));
 
     // T29 / T36 counters and the T29 flag, read on every call.
@@ -1310,17 +1649,54 @@ void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
     size_t hiddenStops = 0, roundsRun = 0;
     double stoppedAtRamp = 0.0;
     size_t joinSetting = 0, jdePairs = 0, jdeCalls = 0, jdeSkipped = 0, jdeJoined = 0;
+    size_t pathBulgeNodes = 0, pathBulgeVetoed = 0;   // v1.8 G1, for the rung's log line
 
-    for (int round = 0; round < maxRounds; ++round) {
+    // v1.8 PORT 5.5 (TESSERACT_SPADES_SCHEDULE): ten iterations, all of them run whatever they
+    // remove, with the connection bound at i/10 of its full value and the tip and bubble rules
+    // at full strength from the first; then the same iteration at the full bound until one
+    // removes nothing, ten more at most. maxRounds is not consulted. The cleanup pass has its
+    // own limit (ten) and no ramp.
+    const bool spadesLoop = v18g.spadesSchedule && !cleanupPass;
+    // v1.8 PORT 5.9 (TESSERACT_SPADES_EC_BOUND): the assembler passes the fitted bound
+    // (ecfit, reads-only histogram) as errorThreshold; here it is what the connection cut
+    // (times i/10) and the long tips (unramped) are measured against, as TESSERACT_FITTED_EC
+    // does. It needs the ordered connection pass and the schedule: without them it does nothing.
+    const bool ecBoundOn = v18g.spadesEcBound && v18g.spadesEcOrder && v18g.spadesSchedule && !cleanupPass;
+    // v1.8 S1 (TESSERACT_SIMPLIFY_CONVERGE): stop on the first quiet round exactly as 1.7 does,
+    // but if the 1.7 round budget (maxRounds) runs out while rounds still change something,
+    // keep going at the ramp reached (1.0) until a round changes nothing, 64 rounds at most. The SPAdes schedule has its
+    // own convergence rule and takes precedence.
+    const bool converge = v18g.simplifyConverge && !cleanupPass && !spadesLoop;
+    constexpr int kConvergeCap = 64;
+    const int roundLimit = cleanupPass ? 10 : (spadesLoop ? 20 : (converge ? std::max(maxRounds, kConvergeCap) : maxRounds));
+    for (int round = 0; round < roundLimit; ++round) {
         // Aggressiveness ramps up across rounds: early passes only remove the
         // obviously spurious, so genuine low-coverage sequence survives long
         // enough to be joined into something defensible.
-        const double ramp = 0.4 + 0.6 * static_cast<double>(round) /
-                                  static_cast<double>(std::max(1, maxRounds - 1));
+        const double ramp = cleanupPass ? 1.0
+                            : spadesLoop ? std::min(1.0, static_cast<double>(round + 1) / 10.0)
+                            : std::min(converge ? 1.0 : 1e9,
+                                       0.4 + 0.6 * static_cast<double>(round) /
+                                                 static_cast<double>(std::max(1, maxRounds - 1)));
+        // What the tip rules are scaled by: the round's ramp, except under the SPAdes schedule,
+        // where only the connection bound is ramped.
+        const double tipRamp = spadesLoop ? 1.0 : ramp;
         SimplifyRoundStats st;
         st.round = round + 1;
+        // What this round's decision-ledger rows carry (report-only).
+        ledgerRound_ = round + 1;
+        ledgerDepth_ = meanCoverage;
+        ledgerReadLen_ = readLength;
+        ledgerCleanup_ = cleanupPass;
+        QueuedPassStats queued;
+        // v1.8 SC: the library's strand model, fitted on the graph as this round finds it.
+        if (sc_ && !cleanupPass) sc_->refit(*this, round + 1, verbose);
 
-        const double tipRatio = kTipRatio > 0 ? kTipRatio * ramp : 0.35 * ramp + 0.05;
+        double tipRatio = kTipRatio > 0 ? kTipRatio * tipRamp : 0.35 * tipRamp + 0.05;
+        // v1.8 PORT 5.10 (TESSERACT_SPADES_TIP_RCTC): SPAdes' constant ratio, no ramp, and
+        // "<=" rather than "<" (a hair above the ratio, so a tip exactly at ratio x (sibling + 1)
+        // goes). The sibling + 1 of the relative rule is the absolute branch's, on by default.
+        if (v18g.spadesTipRctc > 0) tipRatio = std::nextafter(v18g.spadesTipRctc, 1e300);
         // The absolute branch. Length coefficient 10 against the relative branch's 3.5,
         // and the coverage bound is the same error threshold the chimera cut uses, so the
         // two agree on what "thin" means. Off unless a bound is supplied.
@@ -1337,19 +1713,57 @@ void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
             const double ecK = std::min<double>(k_, readLength / 2.0);
             tipAbsLen = static_cast<size_t>(
                 std::max(kTipAbsMult * ecK, static_cast<double>(readLength)));
+            if (v18g.spadesUnits) tipAbsLen = spadesLengthBound(k_, readLength, kTipAbsMult) + unitsK1;
             // Same bound the erroneous-connection cut uses below, so the two agree on
             // what counts as error-level coverage.
-            const bool kFittedEcTip = env::on("TESSERACT_FITTED_EC", false);
+            // graph-7: the cleanup pass measures long tips against the same fitted bound as the rounds.
+            const bool kFittedEcTip = env::on("TESSERACT_FITTED_EC", false) ||
+                                      (v18g.spadesEcBound && v18g.spadesEcOrder && v18g.spadesSchedule);
             tipAbsCov = (kFittedEcTip && errorThreshold > 0)
-                            ? errorThreshold * ramp
-                            : std::max(meanCoverage * 0.12, 3.0) * ramp;
+                            ? errorThreshold * tipRamp
+                            : std::max(meanCoverage * 0.12, 3.0) * tipRamp;
         }
-        st.tipsRemoved = removeTips(tipLen, tipRatio, tipAbsLen, tipAbsCov);
+        if (v18g.spadesTipTopology || v18g.spadesTipRequeue) {
+            // v1.8 PORT 5.3 / 5.4: the same two rules, on SPAdes' tip topology and/or as a
+            // queued pass (graph.h).
+            st.tipsRemoved = removeTipsSpades(tipLen, tipRatio, tipAbsLen, tipAbsCov,
+                                              v18g.spadesTipTopology, v18g.spadesTipRequeue, &queued);
+            st.merged += queued.merged;
+        } else {
+            st.tipsRemoved = removeTips(tipLen, tipRatio, tipAbsLen, tipAbsCov);
+        }
         st.merged += compact();
-        // A true error bubble sits well below even the half-depth a two-copy
-        // split would give, which is what separates it from real divergence.
-        st.bubblesPopped = popBubbles(bubbleLen, 0.95, meanCoverage * bubbleCoverageLimit);
+        if (v18g.spadesBulgeRatio > 0) {
+            // v1.8 PORT 5.2: SPAdes' relative bulge rule in place of popBubbles; the absolute
+            // cap (bubbleCoverageLimit) and TESSERACT_BUBBLE_RELATIVE are not consulted.
+            BulgeOptions bo;
+            bo.paths = v18g.spadesBulgePaths;
+            bo.project = v18g.spadesBulgeProject;
+            bo.guards = v18g.bubbleGuards;
+            st.bubblesPopped = removeBulgesSpades(v18g.spadesBulgeRatio, 0.95, &queued, bo);
+            st.merged += queued.merged;
+        } else {
+            // A true error bubble sits well below even the half-depth a two-copy
+            // split would give, which is what separates it from real divergence.
+            st.bubblesPopped = popBubbles(bubbleLen, 0.95, meanCoverage * bubbleCoverageLimit,
+                                          v18g.bubbleGuards);
+        }
         st.merged += compact();
+        // v1.8 SC: with the strand model on for this library the superbubble pass also runs, at the
+        // undecided ratio; each candidate's class decides (the pass is a no-op when the gate is off).
+        // Additive mode: the pass runs whenever the gate is open, with or without TESSERACT_PATH_BULGE (SC-5): it is the pass
+        // the release does not have, so the full strand rule applies in it.
+        const bool scBulgePass = sc_ && sc_->bubbles() && (v18g.pathBulge > 0 || (sc_->cfg().additive && sc_->errorsOn()));
+        const double pathBulgeRatio = scBulgePass ? std::max(v18g.pathBulge, sc_->undCapNow()) : v18g.pathBulge;
+        if (pathBulgeRatio > 0) {
+            // v1.8 G1 (TESSERACT_PATH_BULGE): the nested error structures popBubbles cannot walk.
+            PathBulgeStats pb;
+            st.bubblesPopped += removePathBulges(pathBulgeRatio, bubbleLen, 0.95, meanCoverage,
+                                                 v18g.bubbleGuards, &pb, scBulgePass && sc_->cfg().additive ? v18g.pathBulge : -1.0);
+            pathBulgeNodes += pb.removedNodes;
+            pathBulgeVetoed += pb.vetoed;
+            st.merged += compact();
+        }
         const double chimeraFactor = env::real("TESSERACT_CHIMERA_FACTOR", 0.12);
         // Cutting long low-coverage connectors risks severing real sequence,
         // so the operation stays confined to short ones. Raising this ceiling
@@ -1369,7 +1783,7 @@ void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
         // Fitted per rung when available, otherwise the fixed multiple of the mean. A
         // fixed multiple cannot track a threshold that moves across a ladder; the fitted
         // one is read from this rung's own count histogram.
-        const bool kFittedEc = env::on("TESSERACT_FITTED_EC", false);
+        const bool kFittedEc = env::on("TESSERACT_FITTED_EC", false) || ecBoundOn;
         const double chimeraCut =
             (kFittedEc && errorThreshold > 0)
                 ? errorThreshold * ramp
@@ -1387,11 +1801,38 @@ void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
         // survive, which is what makes the longer reach safe.
         const double kEcLenMult = env::real("TESSERACT_EC_LEN_MULT", 5.0);
         const double ecK = std::min<double>(k_, readLength / 2.0);
-        const size_t ecLen = static_cast<size_t>(
+        size_t ecLen = static_cast<size_t>(
             2.0 * std::max(kEcLenMult * ecK, static_cast<double>(readLength)) - 1.0);
-        st.chimerasRemoved = removeErroneousConnections(chimeraCut, ecLen);
+        if (v18g.spadesUnits) {
+            const size_t half = spadesLengthBound(k_, readLength, kEcLenMult);
+            ecLen = (half > 0 ? 2 * half - 1 : 0) + unitsK1;
+        }
+        if (cleanupPass) {
+            // v1.8 PORT 5.7: no connection removal after gap closing.
+        } else if (v18g.spadesEcOrder) {
+            // v1.8 PORT 5.1: ascending coverage, re-test, compress, re-queue (graph.h). The
+            // queue is filled up to the bound this rung reaches at the end of its ramp.
+            const double fullCut = (kFittedEc && errorThreshold > 0)
+                                       ? errorThreshold
+                                       : std::max(meanCoverage * chimeraFactor, chimeraFloor);
+            st.chimerasRemoved = removeErroneousConnectionsOrdered(
+                chimeraCut, fullCut, ecLen, env::real("TESSERACT_EC_RELATIVE", 0.0), &queued);
+            st.merged += queued.merged;
+        } else {
+            st.chimerasRemoved = removeErroneousConnections(chimeraCut, ecLen, v18g.ecAllLinks);
+        }
         st.merged += compact();
-        st.isolatedRemoved = removeIsolated(meanCoverage * 0.25 * ramp, tipLen);
+        // v1.8 PORT 5.6 (TESSERACT_SPADES_ISOLATED_FINAL): no isolated removal inside the rounds;
+        // removeIsolatedFinal runs once, after gap closing has had its chance to use them.
+        if (!cleanupPass && !v18g.spadesIsolatedFinal) {
+            st.isolatedRemoved = removeIsolated(meanCoverage * 0.25 * ramp, tipLen);
+        } else if (!cleanupPass) {
+            // graph-1: error-level islands (at or below the rung's error bound, any length) still
+            // go inside the rounds, so the late gap closer never bridges them; plausible depth
+            // is deferred to removeIsolatedFinal.
+            const double islandBound = std::min(meanCoverage * 0.25 * ramp, isolatedErrorBound(meanCoverage, errorThreshold));
+            st.isolatedRemoved = removeIsolated(islandBound, std::numeric_limits<size_t>::max(), "isolated_error");
+        }
 
         // Local weakness, for the replicons a global cutoff cannot serve.
         // On by default. Over the whole 40-isolate panel: genome fraction
@@ -1403,8 +1844,10 @@ void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
         // sequence recovered is repeat-adjacent and carries more of them.
         // Set TESSERACT_LOCAL_WEAK=0 to turn it off.
         const double localWeak = env::real("TESSERACT_LOCAL_WEAK", 0.10);
-        if (localWeak > 0) {
-            st.lowDepthRemoved += removeLocallyWeak(localWeak, meanCoverage * 0.25);
+        if (localWeak > 0 && !cleanupPass) {
+            // v1.8 M9 (TESSERACT_LOCAL_WEAK_GUARD): the connector length ceiling as the cap.
+            st.lowDepthRemoved += removeLocallyWeak(localWeak, meanCoverage * 0.25,
+                                                    v18g.localWeakGuard ? ecLen : 0, v18g.localWeakGuard);
             st.merged += compact();
         }
 
@@ -1426,7 +1869,7 @@ void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
         // are skipped. That compact() would have merged nothing the one below does not, so
         // the graph and st.merged are unchanged.
         joinSetting = joinOverlap;
-        if (joinOverlap > 0) {
+        if (joinOverlap > 0 && !cleanupPass) {
             const size_t pairs = countExactK1DeadEndPairs(*this);
             jdePairs += pairs;
             if (pairs > 0) {
@@ -1459,20 +1902,66 @@ void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
 
         if (verbose) {
             std::fprintf(stderr,
-                         "    round %-2d tips=%-6zu bubbles=%-5zu chimeras=%-5zu isolated=%-5zu"
+                         "    %s %-2d tips=%-6zu bubbles=%-5zu chimeras=%-5zu isolated=%-5zu"
                          "lowdepth=%-5zu deadends=%-5zu "
                          "  unitigs=%-8zu N50=%zu\n",
+                         cleanupPass ? "cleanup" : "round",
                          round + 1, st.tipsRemoved, st.bubblesPopped, st.chimerasRemoved,
                          st.isolatedRemoved, st.lowDepthRemoved, st.deadEnds,
                          st.unitigs, st.n50);
         }
         ++roundsRun;
         stoppedAtRamp = ramp;
-        if (changes == 0) break;
+        if (cleanupPass) {
+            if (round >= 1 && changes == 0) break;    // two passes always, then until quiet
+        } else if (spadesLoop) {
+            if (round >= 10 && changes == 0) break;   // the ten ramped iterations always run
+        } else if (converge) {
+            if (changes == 0) break;   // quiet where 1.7 would stop; never forced up to ramp 1.0 (S1)
+        } else if (changes == 0) {
+            break;
+        }
+    }
+    ledgerRound_ = 0;
+    ledgerDepth_ = -1.0;
+    ledgerCleanup_ = false;
+
+    // v1.8: which SPAdes ports shaped this rung's rounds. Printed only when one is on, so a
+    // default log is the 1.7.0 log. stderr only.
+    if (verbose && !cleanupPass &&
+        (v18g.spadesEcOrder || v18g.spadesBulgeRatio > 0 || v18g.spadesTipTopology ||
+         v18g.spadesTipRequeue || v18g.spadesSchedule || v18g.spadesIsolatedFinal ||
+         v18g.spadesUnits)) {
+        std::fprintf(stderr,
+                     "  k=%-3d [spades_ports] ec_order=%d bulge_ratio=%g tip_topology=%d tip_requeue=%d "
+                     "schedule=%d isolated_final=%d units=%d rounds=%zu tipLen=%zu\n",
+                     k_, v18g.spadesEcOrder ? 1 : 0, v18g.spadesBulgeRatio,
+                     v18g.spadesTipTopology ? 1 : 0, v18g.spadesTipRequeue ? 1 : 0,
+                     v18g.spadesSchedule ? 1 : 0, v18g.spadesIsolatedFinal ? 1 : 0,
+                     v18g.spadesUnits ? 1 : 0, roundsRun, tipLen);
+    }
+
+    // v1.8: the flags that act on the graph rules of this rung, one line each, only when set.
+    if (verbose && !cleanupPass && (converge || v18g.pathBulge > 0 || v18g.bubbleGuards ||
+                                    v18g.spadesTipRctc > 0 || v18g.ecAllLinks || v18g.localWeakGuard ||
+                                    ecBoundOn)) {
+        std::fprintf(stderr,
+                     "  k=%-3d [graph_rules] converge=%d rounds=%zu cap=%d path_bulge=%g "
+                     "path_bulge_nodes=%zu path_bulge_vetoed=%zu bubble_guards=%d tip_rctc=%g "
+                     "ec_all_links=%d local_weak_guard=%d ec_bound=%d\n",
+                     k_, converge ? 1 : 0, roundsRun, kConvergeCap, v18g.pathBulge, pathBulgeNodes,
+                     pathBulgeVetoed, v18g.bubbleGuards ? 1 : 0, v18g.spadesTipRctc,
+                     v18g.ecAllLinks ? 1 : 0, v18g.localWeakGuard ? 1 : 0, ecBoundOn ? 1 : 0);
+    }
+    // v1.8 per-rung diagnostic (the unitig count and graph N50 this rung's rounds ended on).
+    // Only with the ledger on, so that a log compared against a golden file is unchanged.
+    if (verbose && !cleanupPass && ledger::enabled()) {
+        std::fprintf(stderr, "  k=%-3d [graph_rung] rounds=%zu unitigs=%zu N50=%zu totalLength=%zu\n", k_,
+                     roundsRun, liveCount(), n50(), totalLength());
     }
 
     // Counter lines on every call, zeros included (OBJECTIVE amendment A2). stderr only.
-    if (verbose) {
+    if (verbose && !cleanupPass) {
         std::fprintf(stderr,
                      "  k=%-3d [simplify_count_all] enabled=%d rounds=%zu stoppedAtRho=%.3f "
                      "hiddenStops=%zu\n",

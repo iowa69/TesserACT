@@ -1501,7 +1501,7 @@ env -u TESSERACT_MODEL_DIR HOME="$D/home" PATH="$D/mk:$D/shim:$PATH" CURL_LOG="$
     bash "$ROOT/install.sh" --prefix "$D/inst" </dev/null >"$D/install.out" 2>&1; st=$?
 rc=0; miss=""
 [ "$st" -eq 0 ] || rc=1
-for f in bin/tesseract libexec/tesseract/tesseract-asm libexec/tesseract/tesseract-get-models \
+for f in bin/tesseract libexec/tesseract/tesseract-asm libexec/tesseract/tesseract-get-models libexec/tesseract/tesseract-draw-graph \
          libexec/tesseract/models.sha256 share/tesseract/om2detect.sketch; do
     [ -e "$D/inst/$f" ] || miss="$miss $f"
 done

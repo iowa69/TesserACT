@@ -199,6 +199,9 @@ private:
     double basePeak_ = 0.0;
     int baseK_ = 0;
     int finalK_ = 0;   // largest k in the ladder, set before the loop
+    // ---- v1.8 WP-G ----
+    double ecBoundRatio_ = 0.0;   // TESSERACT_SPADES_EC_BOUND: the last accepted fit's bound / reference depth
+    // ---- end v1.8 WP-G ----
 
     bool diagnosticBatchComplete_ = false;
     bool diagnosticForkChild_ = false;

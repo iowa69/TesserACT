@@ -2,10 +2,14 @@
 #include "envflags.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <unordered_map>
 
 #include "util.h"
@@ -16,6 +20,7 @@ const char* mapperName(Mapper m) {
     switch (m) {
         case Mapper::Bowtie2: return "bowtie2";
         case Mapper::BwaMem:  return "bwa";
+        case Mapper::Minimap2: return "minimap2";
         case Mapper::None:    return "none";
     }
     return "none";
@@ -97,6 +102,168 @@ bool writeFasta(const std::string& path, const std::vector<std::string>& contigs
 
 }  // namespace
 
+// ---- v1.8: the SAM stream --------------------------------------------------------------------
+
+Mapper mapperOfProgram(const std::string& program) {
+    const size_t slash = program.find_last_of('/');
+    const std::string base = slash == std::string::npos ? program : program.substr(slash + 1);
+    if (base.compare(0, 8, "minimap2") == 0) return Mapper::Minimap2;
+    if (base.compare(0, 7, "bowtie2") == 0) return Mapper::Bowtie2;
+    if (base.compare(0, 3, "bwa") == 0) return Mapper::BwaMem;
+    return Mapper::None;
+}
+
+std::string mapperStreamCommand(Mapper mapper, const std::string& program, const std::string& refFasta,
+                                int threads, bool interleavedPairs, const std::string& stderrPath) {
+    const std::string prog = shellQuote(safePath(program));
+    const std::string qref = shellQuote(safePath(refFasta));
+    const std::string t = std::to_string(threads > 0 ? threads : 1);
+    const std::string err = stderrPath.empty() ? std::string("/dev/null") : shellQuote(safePath(stderrPath));
+    if (mapper == Mapper::Minimap2) {
+        // -ax sr pairs adjacent reads of one name by itself, so the same command serves paired
+        // and single-end input. --secondary=no: one placement per read; -Y: a supplementary
+        // alignment keeps its clipped bases.
+        return prog + " -ax sr --secondary=no -Y -t " + t + " " + qref + " - 2>" + err;
+    }
+    if (mapper == Mapper::BwaMem) {
+        return prog + " index " + qref + " >/dev/null 2>" + err + " && " + prog + " mem -Y " +
+               (interleavedPairs ? "-p " : "") + "-t " + t + " " + qref + " - 2>>" + err;
+    }
+    return std::string();
+}
+
+SamLineKind parseSamLine(char* line, SamRecord& out) {
+    if (line[0] == '@') return SamLineKind::Header;
+    // qname flag rname pos mapq cigar rnext pnext tlen seq qual: all eleven are mandatory.
+    char* f[11] = {nullptr};
+    int nf = 0;
+    for (char* p = line; p != nullptr && nf < 11;) {
+        f[nf++] = p;
+        char* tab = std::strchr(p, '\t');
+        if (tab) { *tab = '\0'; p = tab + 1; }
+        else {
+            size_t L = std::strlen(p);
+            while (L > 0 && (p[L - 1] == '\n' || p[L - 1] == '\r')) p[--L] = '\0';
+            p = nullptr;
+        }
+    }
+    if (nf < 11) return SamLineKind::Malformed;
+    out.qname = f[0];
+    out.flag = std::atoi(f[1]);
+    out.rname = f[2];
+    out.pos = std::atol(f[3]);
+    out.mapq = std::atoi(f[4]);
+    out.cigar = f[5];
+    out.rnext = f[6];
+    out.pnext = std::atol(f[7]);
+    out.tlen = std::atol(f[8]);
+    out.seq = f[9];
+    out.qual = f[10];
+    out.seqLen = std::strlen(f[9]);
+    return SamLineKind::Record;
+}
+
+bool samCigarConsistent(const char* cigar, size_t seqLen) {
+    uint64_t qlen = 0;
+    for (const char* c = cigar; *c;) {
+        if (*c < '0' || *c > '9') return false;
+        uint64_t len = 0;
+        while (*c >= '0' && *c <= '9') {
+            len = len * 10 + static_cast<uint64_t>(*c++ - '0');
+            if (len > (1ull << 32)) return false;
+        }
+        if (!*c) return false;   // a length with no operator
+        switch (*c++) {
+            case 'M': case 'I': case 'S': case '=': case 'X': qlen += len; break;
+            case 'D': case 'N': case 'H': case 'P': break;
+            default: return false;
+        }
+    }
+    return qlen == seqLen;
+}
+
+MapperStream::~MapperStream() {
+    std::string ignored;
+    if (pid_ > 0 || out_ || inFd_ >= 0) finish(ignored);
+    std::free(line_);
+}
+
+bool MapperStream::start(const std::string& command, bool feedStdin, std::string& error) {
+    int toChild[2] = {-1, -1}, fromChild[2] = {-1, -1};
+    auto closeAll = [&]() {
+        for (int fd : {toChild[0], toChild[1], fromChild[0], fromChild[1]}) if (fd >= 0) ::close(fd);
+    };
+    // Close-on-exec on every end: the child keeps only the two that are dup2'ed onto 0 and 1,
+    // so it sees end of input as soon as the parent closes its write end.
+    if (::pipe(fromChild) != 0 || (feedStdin && ::pipe(toChild) != 0)) {
+        error = std::string("cannot create a pipe: ") + std::strerror(errno);
+        closeAll();
+        return false;
+    }
+    for (int fd : {toChild[0], toChild[1], fromChild[0], fromChild[1]}) {
+        if (fd >= 0) ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (feedStdin) posix_spawn_file_actions_adddup2(&fa, toChild[0], 0);
+    else posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, fromChild[1], 1);
+    const char* argv[] = {"sh", "-c", command.c_str(), nullptr};
+    pid_t pid = -1;
+    const int rc = ::posix_spawn(&pid, "/bin/sh", &fa, nullptr, const_cast<char* const*>(argv), ::environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0) {
+        error = std::string("cannot start the mapper: ") + std::strerror(rc);
+        closeAll();
+        return false;
+    }
+    pid_ = pid;
+    ::close(fromChild[1]);
+    if (feedStdin) {
+        ::close(toChild[0]);
+        inFd_ = toChild[1];
+    }
+    out_ = ::fdopen(fromChild[0], "r");
+    if (!out_) {
+        error = "cannot read the mapper's output";
+        ::close(fromChild[0]);
+        std::string ignored;
+        finish(ignored);
+        return false;
+    }
+    return true;
+}
+
+void MapperStream::closeStdin() {
+    if (inFd_ >= 0) { ::close(inFd_); inFd_ = -1; }
+}
+
+char* MapperStream::readLine() {
+    if (!out_) return nullptr;
+    return ::getline(&line_, &lineCap_, out_) > 0 ? line_ : nullptr;
+}
+
+bool MapperStream::finish(std::string& error) {
+    closeStdin();
+    if (out_) { std::fclose(out_); out_ = nullptr; }
+    if (pid_ <= 0) { if (error.empty()) error = "the mapper was not started"; return false; }
+    int status = 0;
+    pid_t w;
+    do { w = ::waitpid(static_cast<pid_t>(pid_), &status, 0); } while (w < 0 && errno == EINTR);
+    pid_ = -1;
+    if (w < 0) { error = "cannot wait for the mapper"; return false; }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
+    if (WIFEXITED(status)) {
+        const int code = WEXITSTATUS(status);
+        error = code == 127 ? "the mapper was not found" : "the mapper exited with status " + std::to_string(code);
+    } else if (WIFSIGNALED(status)) {
+        error = "the mapper was killed by signal " + std::to_string(WTERMSIG(status));
+    } else {
+        error = "the mapper failed";
+    }
+    return false;
+}
+
 MapPolishStats mapPolish(std::vector<std::string>& contigs, const MapPolishOptions& opt) {
     MapPolishStats st;
     st.mapper = mapperName(opt.mapper);
@@ -142,6 +309,13 @@ MapPolishStats mapPolish(std::vector<std::string>& contigs, const MapPolishOptio
         // Local alignment keeps a read whose tail runs off a contig end, which
         // is exactly where the assembly is least certain.
         cmd += " --local --no-unal 2>/dev/null";
+    } else if (opt.mapper == Mapper::Minimap2) {
+        // Not reachable from --map-polish (parseMapper does not return it); here so that a
+        // caller that sets the option directly gets minimap2 and not the bwa command line.
+        cmd = binary(opt.mapperDir, "minimap2") + " -ax sr -t " + t + " " + qref + " " +
+              joinList(opt.reads1);
+        if (!opt.reads2.empty()) cmd += " " + joinList(opt.reads2);
+        cmd += " 2>/dev/null";
     } else {
         cmd = binary(opt.mapperDir, "bwa") + " index " + qref + " >/dev/null 2>&1 && " +
               binary(opt.mapperDir, "bwa") + " mem -t " + t + " " + qref + " " +
@@ -152,6 +326,10 @@ MapPolishStats mapPolish(std::vector<std::string>& contigs, const MapPolishOptio
     // bwa takes its mates as two file arguments rather than a comma list.
     if (opt.mapper == Mapper::BwaMem && opt.reads1.size() > 1) {
         st.error = "bwa polishing takes a single read pair";
+        return st;
+    }
+    if (opt.mapper == Mapper::Minimap2 && opt.reads1.size() > 1) {
+        st.error = "minimap2 polishing takes a single read pair";
         return st;
     }
 

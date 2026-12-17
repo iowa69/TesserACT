@@ -23,6 +23,44 @@ from thousands of closed genomes of the species can lay out your chromosome alon
 conserved gene order of its relatives, joining pieces that short reads alone cannot place.
 Models are optional and used only when you ask.
 
+## What is new in 1.8.0 beta 1
+
+This is a **beta**: try it, compare it with 1.7.0, and report what you see. 1.7.0 stays the
+stable release.
+
+- **GC-biased libraries assemble far more contiguously.** Some libraries (for example NextSeq
+  2x300 with short inserts) sequence GC-rich fragments several times deeper than the rest, which
+  makes error branches and unique GC-rich sequence look like repeats. The run now measures this
+  bias and, when it is 1.8x or more, assembles again with rules that judge branches by local
+  rather than genome-wide depth (`--gc-robust auto`, the default; `off` restores 1.7.0).
+- **Self-calibration** (`--self-calibration auto`, the default). Before a weak branch is
+  removed, the reads that carry it are counted on each strand, and the library's own error model
+  is fitted from its clear cases. One-strand branches are sequencing errors and are removed even
+  when they are fairly deep; branches both strands support are left to the base rules. The fit
+  turns itself off where errors and real sequence do not separate (shallow or strand-skewed
+  reads), and report.json shows the formula it used. In auto mode it runs inside the GC-robust
+  assembly, so the GC bias check is made exactly as without it; `on` uses it in every assembly,
+  `off` never.
+- **Evaluation without a reference** (`--evaluate auto`): every junction a contig crosses is
+  tested against the read pairs (spanning pairs, which side of a repeat the reads enter and
+  leave on), with one integrity verdict in report.html and report.json. Needs minimap2 or bwa.
+- **Assembly graph picture** in report.html (`--graph-figure auto`) when Plastr with its `draw`
+  command is installed; otherwise the report says so in one line.
+- **Decision ledger** (`--ledger`): decisions.tsv records every graph and join decision with the
+  numbers it was taken on.
+
+On two GC-biased *E. coli* NextSeq 2x300 libraries, against 1.7.0 and SPAdes 4.2.0 on the same
+reads (QUAST against a related-strain reference, contigs >= 500 bp):
+
+| library | 1.7.0 N50 / NGA50 | 1.8.0b1 N50 / NGA50 | SPAdes N50 / NGA50 | read-disputed sites, 1.8.0b1 / SPAdes |
+|---|---|---|---|---|
+| E. coli library 1 | 32.8 / 28.4 kb | 88.6 / 86.6 kb | 96.2 / 86.9 kb | 5 / 31 |
+| E. coli library 2 | 36.2 / 33.7 kb | 95.6 / 86.7 kb | 96.2 / 88.5 kb | 9 / 33 |
+
+Every new join was checked against the read pairs and none was contradicted. On the six unbiased
+*Klebsiella*, *A. baumannii* and *Salmonella* libraries tested, the contigs are identical to
+1.7.0.
+
 ## How to install it
 
 With conda (Linux and macOS):
