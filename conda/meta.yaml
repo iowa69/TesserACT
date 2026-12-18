@@ -1,9 +1,9 @@
 {% set name = "tesseract-assembler" %}
 {% set version = "1.8.0b1" %}
-{# DEV TREE: the sha256 below is still the v1.7.0 tarball. Recompute it for the v1.8.0 tag before any release. #}
-{# sha256 of the v1.7.0 tag.s tarball, computed as: #}
-{# git archive --prefix=TesserACT-1.7.0/ v1.7.0 | gzip -n | sha256sum #}
-{% set sha256 = "1242e8298c2789da06fe8a9ad7ebdcfe166da01ba1d4b68fdaf04cf879064ad3" %}
+{# sha256 of the v1.8.0b1 tag's tarball (same as GitHub's archive), computed as: #}
+{# git archive --prefix=TesserACT-1.8.0b1/ v1.8.0b1 | gzip -n | sha256sum #}
+{# Beta: there is no conda package for 1.8.0b1; the recipe is kept consistent for the check. #}
+{% set sha256 = "4d302d104af0a0c27334e22039a2b8230d9f75107899725adb1cc65ec5a2823b" %}
 
 package:
   name: {{ name|lower }}
