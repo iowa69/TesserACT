@@ -1496,7 +1496,7 @@ size_t UnitigGraph::closeGapsByOverlap(size_t minIntersection,
     // Stub-tolerant pass (maxStub > 0, TESSERACT_GAPCLOSE_STUB). A coverage dropout leaves
     // two dead ends whose sequences overlap by fewer than k-1 bases, and on a thin library
     // one of them usually runs 1-2 bases past the true sequence into an error the graph
-    // could not clip (nothing branches there). Measured on ACIBAU-45 (17x, k=77): 64
+    // could not clip (nothing branches there). Measured on an Acinetobacter library (17x, k=77): 64
     // pair-nominated end-pairs, 135 overlaps tested, 3 bridged. Here each nominated end
     // that is still open may shed up to maxStub terminal bases; fewest shed bases win, then
     // the longest exact overlap (>= stubMinOverlap). An end with more than one such partner

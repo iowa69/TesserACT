@@ -23,10 +23,15 @@ from thousands of closed genomes of the species can lay out your chromosome alon
 conserved gene order of its relatives, joining pieces that short reads alone cannot place.
 Models are optional and used only when you ask.
 
-## What is new in 1.8.0 beta 1
+## What is new in 1.8.0 beta 2
 
 This is a **beta**: try it, compare it with 1.7.0, and report what you see. 1.7.0 stays the
 stable release.
+
+Beta 2 over beta 1: the gap-nomination step runs in parallel with identical output (about 40%
+less wall time on a nine-library panel), and two statistical certificates now cross single-copy
+tandem repeats that beta 1 left open (`TESSERACT_TANDEM_CERT=0` and `TESSERACT_LOOP_RIVAL=0` turn
+them off and give the beta 1 assembly). The table below was measured with beta 1.
 
 - **GC-biased libraries assemble far more contiguously.** Some libraries (for example NextSeq
   2x300 with short inserts) sequence GC-rich fragments several times deeper than the rest, which

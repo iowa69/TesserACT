@@ -264,7 +264,7 @@ PairEvidence ContigEndLinks::circular(uint32_t contig) const {
     // then reaches from one end of the contig to the other, so its two reads sit at
     // opposite ends on opposite strands whatever the topology, and the position test that
     // separates a junction-spanning pair from an inward-facing one has nothing left to
-    // separate. The three contigs that survived the position fix on KP1000 were 336, 388
+    // separate. The three contigs that survived the position fix on one Klebsiella library were 336, 388
     // and 489 bp -- all of them well inside a fragment, none of them a plausible replicon.
     const int64_t minLen = static_cast<int64_t>(insert_.mean + 3.0 * insert_.stddev);
     if (static_cast<int64_t>(contigLen_[contig]) < minLen) return ev;

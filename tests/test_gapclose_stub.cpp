@@ -2,7 +2,7 @@
 //
 // On thin libraries the two dead ends a coverage dropout leaves behind usually overlap by
 // 60-97 bases, but one of them ends in a 1-2 base stub of wrong sequence, so the exact
-// overlap test never fires: on ACIBAU-45 (17x) the closer tested 135 pair-nominated
+// overlap test never fires: on an Acinetobacter library (17x) the closer tested 135 pair-nominated
 // overlaps at k=77 and bridged 3. The stub pass lets each nominated dead end shed up to
 // maxStub terminal bases and then asks for an exact overlap of at least stubMinOverlap.
 #define main originalGapEvidenceTests

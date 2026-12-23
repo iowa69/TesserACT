@@ -313,6 +313,18 @@ const Spec kTable[] = {
     // ---- v1.8 WP-R review-fix flags ----
     K("TESSERACT_GAPFILL_PROVE_TRUNCATED", Kind::Binary),    // WP-R: a budget-stopped fill is re-searched at the dominance floor
     // ---- end v1.8 WP-R review-fix flags ----
+    // ---- F1: tandem copy-number certificate (tandem_cert.{h,cpp}, resolve.cpp) ----
+    I("TESSERACT_TANDEM_CERT", 0, 2),                        // 0 = off, 1 = decide (default), 2 = audit only ([tandem] lines, no decision)
+    R("TESSERACT_TANDEM_CERT_ALPHA", 1e-9, 0.5),             // a copy number is certified at posterior >= 1 - alpha (default 0.01)
+    I("TESSERACT_TANDEM_CERT_MAX_COPIES", 1, 11),            // the largest copy number a certificate may carry (default 1; above 1 is unvalidated)
+    // ---- end F1 ----
+    // ---- R2: rival certificates and thread-word gap filling (rival_cert.{h,cpp}, gapfill_thread.{h,cpp}) ----
+    // LOOP_RIVAL defaults to 1, the others to 0; 1 = decide, 2 = audit only (every trigger is measured, decided and logged; the output does not change).
+    I("TESSERACT_LOOP_RIVAL", 0, 2),                         // LR: a near-tied rival that is the end's own unitig by a direct loop, refuted by the missing wrap fragments
+    I("TESSERACT_CHAIN_RIVAL", 0, 2),                        // CR: a near-tied rival that is an interior member of the pick's partner chain at the chain's own offset
+    I("TESSERACT_GAPFILL_THREAD_WORD", 0, 2),                // GT: an ambiguous or budget-stopped gap fill re-searched with read-length words as a thread filter
+    I("TESSERACT_GAPFILL_DOMINANCE_CAL", 0, 2),              // DC: audit only (any non-zero value): the library-calibrated dominance decision next to the release's
+    // ---- end R2 ----
     // ---- v1.8 evaluation-completion flags ----
     // The evaluator's open items (Opus review evaluation-4 ... evaluation-9). All default OFF and report-only;
     // read through v18::evalRules() (src/v18_flags.h). TESSERACT_EVAL_COMPLETE=1 switches all eight on.

@@ -212,7 +212,7 @@ RepliconAssignment assignReplicons(const std::vector<std::string>& contigs,
     }
 
     // ---- propagate class along read pairs -----------------------------------
-    // Most contigs end up unassigned, and they are the short ones: on KP1000, 69 of 103.
+    // Most contigs end up unassigned, and they are the short ones: on one Klebsiella library, 69 of 103.
     // That is a classification failure that precedes grouping, because a contig never
     // called plasmid can never be put on a plasmid. The cause is the same sampling arithmetic
     // that broke co-membership -- one marker per 512 31-mers means a 1 kb contig expects two

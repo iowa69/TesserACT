@@ -19,6 +19,7 @@
 #include "p2_libguard.h"
 #include "seqio.h"
 #include "resolve_route_density.h"
+#include "rival_cert.h"
 
 namespace ts {
 
@@ -237,6 +238,12 @@ private:
     // pair implies, excluding whatever sequence lies between the two unitigs.
     using SpanList = std::vector<int32_t>;
     std::unordered_map<uint64_t, std::unordered_map<uint64_t, SpanList>> support_;
+
+    // R2 (TESSERACT_LOOP_RIVAL, TESSERACT_CHAIN_RIVAL; src/rival_cert.h): per unitig, its
+    // same-unitig forward/reverse fragments, sorted. buildSupport() sees these pairs and, in the
+    // release, keeps only their length for the insert model. Filled only when one of the two
+    // rules is on; empty otherwise.
+    std::vector<std::vector<rival::SameFragment>> sameFrags_;
 
     InsertModel insert_;
 public:

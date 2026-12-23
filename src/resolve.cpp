@@ -9,12 +9,14 @@
 #include "read_thread_evidence.h"
 #include "linkage.h"
 #include "resolve_core.h"
+#include "tandem_cert.h"
 #include "v18_flags.h"
 
 #include "organism.h"   // forEachMarkerKmer, for the plasmid vouch below
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +27,7 @@
 #include <numeric>
 #include <cstdlib>
 #include <thread>
+#include <tuple>
 
 namespace ts {
 
@@ -723,6 +726,12 @@ void PairedResolver::buildSupport() {
     // only when TESSERACT_P2_LIBGUARD is on. Counting changes nothing the resolver decides.
     const bool libGuard = env::on("TESSERACT_P2_LIBGUARD", false);
     std::atomic<size_t> lgSame{0}, lgInward{0}, lgOutward{0}, lgDovetail{0}, lgSameStrand{0};
+    // R2 (TESSERACT_LOOP_RIVAL, TESSERACT_CHAIN_RIVAL; src/rival_cert.h): the same-unitig
+    // forward/reverse fragments are kept (start and apparent length), not only their length.
+    // Nothing the release decides reads them.
+    const bool keepSame = env::integer("TESSERACT_LOOP_RIVAL", 1) != 0 || env::integer("TESSERACT_CHAIN_RIVAL", 0) != 0;
+    std::vector<std::vector<std::pair<uint32_t, rival::SameFragment>>> localSame(keepSame ? static_cast<size_t>(threads_) : 0);
+    sameFrags_.clear();
 
     auto worker = [&](int tid) {
         auto& samples = insertSamples[static_cast<size_t>(tid)];
@@ -747,6 +756,15 @@ void PairedResolver::buildSupport() {
             const int len2 = static_cast<int>(reads_.length(i2));
 
             if (a1.unitig == a2.unitig) {
+                if (keepSame && a1.orient != a2.orient) {
+                    const bool firstFwd = a1.orient == 0;
+                    rival::SameFragment sf;
+                    sf.pos = firstFwd ? a1.pos : a2.pos;
+                    sf.apparent = firstFwd ? a2.pos + len2 - a1.pos : a1.pos + len1 - a2.pos;
+                    sf.lenF = static_cast<uint16_t>(std::min(firstFwd ? len1 : len2, 65535));
+                    sf.lenR = static_cast<uint16_t>(std::min(firstFwd ? len2 : len1, 65535));
+                    localSame[static_cast<size_t>(tid)].push_back({a1.unitig, sf});
+                }
                 if (libGuard) {
                     ++lSame;
                     if (a1.orient == a2.orient) {
@@ -818,6 +836,16 @@ void PairedResolver::buildSupport() {
     std::vector<std::thread> pool;
     for (int t = 0; t < threads_; ++t) pool.emplace_back(worker, t);
     for (auto& th : pool) th.join();
+
+    if (keepSame) {
+        // Sorted per unitig: the counts made on them do not depend on the thread count.
+        sameFrags_.assign(g_.nodes.size(), {});
+        for (auto& v : localSame) {
+            for (const auto& kv : v) sameFrags_[kv.first].push_back(kv.second);
+            std::vector<std::pair<uint32_t, rival::SameFragment>>().swap(v);
+        }
+        for (auto& v : sameFrags_) std::sort(v.begin(), v.end());
+    }
 
     for (auto& sup : localSupport) {
         for (auto& kv : sup) {
@@ -912,6 +940,7 @@ void PairedResolver::buildSupport() {
     libGuardFired_ = lg.fired;
     if (libGuardFired_) {
         support_.clear();
+        sameFrags_.clear();
         readAnchors_.clear();
         scaffolding_ = false;
     }
@@ -1370,6 +1399,64 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             stats.matesDeduplicated, stats.fragmentsConflicting);
     }
 
+    // F1 (TESSERACT_TANDEM_CERT, default 1; src/tandem_cert.h): the tandem copy-number
+    // certificate. 1 = decide, 2 = audit only (every locus is counted, decided and logged, and
+    // nothing below reads the table). The table is built once, from the reads and the graph the
+    // resolver holds; a locus without a certificate keeps the release behaviour (the T07 guard,
+    // the tie ratio).
+    const int tandemMode = static_cast<int>(env::integer("TESSERACT_TANDEM_CERT", 1));
+    tandem::Table tandemTable;
+    long long tcGuardLifted = 0, tcGuardKept = 0, tcTieResolved = 0, tcRedirected = 0, tcRefutedKept = 0;
+    long long tcJoins = 0;   // joins made on a side that a certificate spelled or picked
+    if (tandemMode != 0) {
+        tandem::Params tandemParams;
+        tandemParams.alpha = env::real("TESSERACT_TANDEM_CERT_ALPHA", tandem::kAlpha);
+        // Copy numbers above one are certified only on request: they were never checked against a
+        // known array (src/tandem_cert.h, kMaxCertified).
+        tandemParams.maxCertified = static_cast<int>(env::integer("TESSERACT_TANDEM_CERT_MAX_COPIES", tandem::kMaxCertified));
+        // Calibration windows come from the unitigs the resolver anchors on, near theta; the same
+        // unitigs are the only flanks a certified locus may have.
+        std::vector<uint8_t> singleCopy(n, 0);
+        if (medianCoverage_ > 0)
+            for (uint32_t u = 0; u < n; ++u)
+                singleCopy[u] = anchorable(u) && g_.nodes[u].coverage >= 0.5 * medianCoverage_ &&
+                                g_.nodes[u].coverage <= 1.5 * medianCoverage_;
+        const auto tandemStart = std::chrono::steady_clock::now();
+        tandemTable = tandem::build(g_, reads_, singleCopy, medianCoverage_, threads_, tandemParams);
+        const double tandemSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - tandemStart).count();
+        size_t certified = 0;
+        for (const tandem::LocusResult& lr : tandemTable.loci) {
+            const tandem::Locus& l = lr.locus;
+            const tandem::Evidence& e = lr.evidence;
+            const tandem::Verdict& v = lr.verdict;
+            const size_t lenR = g_.nodes[unitigOf(l.R)].seq.size(), lenB = g_.nodes[unitigOf(l.B)].seq.size();
+            if (v.copies >= 0) ++certified;
+            char verdict[32];
+            if (v.copies >= 0) std::snprintf(verdict, sizeof verdict, "n%d", v.copies);
+            else std::snprintf(verdict, sizeof verdict, "undecided");
+            // Every number the decision used is on the line: threads (counts, lambda at the locus,
+            // rateShape, noise), flanks, the depth ratio with its one-copy centre and spread, the
+            // variant census, and the fit checks.
+            std::fprintf(stderr,
+                "[tandem] R=%u lenR=%zu B=%u lenB=%zu period=%zu A=%u E=%u ARB=%.0f BRE=%.0f BRB=%.0f ARE=%.0f "
+                "other=%.0f lambda=%.2f rateShape=%.2f windows=%d scale=%.3f noise=%.5f flanksSingleCopy=%d "
+                "bodyDepth=%.2f repeatDepth=%.2f ratio=%.4f ratioOneCopy=%.4f ratioSd=%.4f ratioWindows=%zu ratioP=%.4f "
+                "exact=%.0f near=%.0f nearRate=%.4f nearLimit=%.2f nearP=%.4f nearWindows=%d totalP=%.4f balanceP=%.4f fitP=%.4f "
+                "best=%d posterior=%.5f threadsOnly=%.5f runnerUp=%d:%.5f verdict=%s reason=%s\n",
+                unitigOf(l.R), lenR, unitigOf(l.B), lenB, lenR + lenB - 2 * ov, unitigOf(l.A), unitigOf(l.E),
+                e.ab, e.be, e.bb, e.ae, e.other, e.lambda * e.scale, e.rateShape, e.threadWindows, e.scale,
+                e.noise, e.flanksSingleCopy ? 1 : 0, e.bodyDepth, e.repeatDepth, e.ratio,
+                e.haveRatio ? std::exp(e.ratioCenter) : 0.0, e.ratioSd, e.ratioDev.size(), v.ratioP,
+                e.exactReads, e.nearReads, e.nearRate, v.nearLimit, e.nearP, e.haveNear ? e.nearWindows : 0, v.totalP,
+                v.balanceP, v.fitP,
+                v.best, v.pBest, v.pThreads, v.runnerUp, v.pRunnerUp, verdict, v.reason);
+        }
+        std::fprintf(stderr, "[tandem-loci] mode=%d loci=%zu certified=%zu undecided=%zu alpha=%g maxCopies=%d flank=%d seconds=%.2f\n",
+                     tandemMode, tandemTable.loci.size(), certified, tandemTable.loci.size() - certified,
+                     tandemParams.alpha, tandemParams.maxCertified, tandem::kFlank, tandemSeconds);
+    }
+    const bool tandemDecide = tandemMode == 1;
+
     auto flip = [](uint64_t oid) { return orientedId(unitigOf(oid), 1 - orientOf(oid)); };
     auto addedLen = [&](uint64_t oid) { return g_.nodes[unitigOf(oid)].seq.size() - ov; };
 
@@ -1656,6 +1743,14 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         bool weak = false;
         bool decisive = false;
         bool r3Decided = false;   // R3 chose the interior (linkage or depth), mirror arbitration keeps it
+        // F1 (TESSERACT_TANDEM_CERT=1): the certificate that spelled or picked this side's route
+        // (0 = none; 1 = guard, the array spelled; 2 = tie resolved; 3 = redirected) and its locus.
+        int tandemHook = 0;
+        uint32_t tandemR = UINT32_MAX;
+        // R2 (TESSERACT_LOOP_RIVAL=1, TESSERACT_CHAIN_RIVAL=1): the row of the rival certificate
+        // that took a rival out of this side's tie (-1 = none).
+        int loopRow = -1;
+        int chainRow = -1;
     };
 
     // Best continuation off one end of a chain, scored with every member of
@@ -1892,6 +1987,349 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     long long dbgWeakNom = 0, dbgWeakLongBranch = 0, dbgWeakTwoSided = 0, dbgWeakPartner = 0;
     long long dbgWeakJoin = 0, dbgWeakThread = 0, dbgFbmKept = 0, dbgFbmRefused = 0;
     long long dbgJtExt = 0, dbgFbTraced = 0, dbgFbTracedRefused = 0;   // JOIN_TRACE extensions
+
+    // ---- R2 (TESSERACT_LOOP_RIVAL default 1, TESSERACT_CHAIN_RIVAL default 0; src/rival_cert.h) -----------
+    // 1 = decide, 2 = audit only (every trigger is counted, decided and logged; no score changes).
+    // A near-tied rival that is the nominating end's own unitig by a direct loop (LR), or an
+    // interior member of the pick's partner chain at the distance that chain predicts (CR), is
+    // scored with pairs the pick's own route explains. Each rule measures the one observation
+    // its rival would additionally need and takes the rival out of the tie only at a posterior
+    // of 1 - alpha; otherwise the tie ratio decides as in the release.
+    const int loopMode = static_cast<int>(env::integer("TESSERACT_LOOP_RIVAL", 1));
+    const int chainMode = static_cast<int>(env::integer("TESSERACT_CHAIN_RIVAL", 0));
+    std::vector<uint8_t> rivalSingleCopy;   // the control unitigs: anchorable and within 0.5-1.5 of theta (F1's flank test)
+    double rivalSingleBp = 0;               // their total length
+    double rivalChimDensity = 0;            // fragments per bp^2 between two of them that no route explains
+    // CR exposure. The resolver anchors a read on the unitig that owns most of its unique
+    // anchor words, and a unitig little longer than the (k-1)-base overlaps it shares with its
+    // neighbours owns few or none: reads that lie on it are anchored next door or not at all.
+    // The pairs such a unitig can show are bounded by the reads anchored on it, so a count of
+    // zero there is silence, not detachment. rivalAnchored[u] = reads anchored on u that have a
+    // mapped mate; rivalReadDensity = the same per base on the single-copy control unitigs.
+    std::vector<double> rivalAnchored;
+    double rivalReadDensity = 0;
+    const bool rivalReady = (loopMode != 0 || chainMode != 0) && insert_.usable && medianCoverage_ > 0 &&
+                            sameFrags_.size() == n;
+    if (loopMode != 0 || chainMode != 0) {
+        rivalSingleCopy.assign(n, 0);
+        double sumSq = 0;
+        size_t singles = 0, sameTotal = 0;
+        if (medianCoverage_ > 0)
+            for (uint32_t u = 0; u < n; ++u) {
+                rivalSingleCopy[u] = anchorable(u) && g_.nodes[u].coverage >= 0.5 * medianCoverage_ &&
+                                     g_.nodes[u].coverage <= 1.5 * medianCoverage_;
+                if (!rivalSingleCopy[u]) continue;
+                const double len = static_cast<double>(g_.nodes[u].seq.size());
+                rivalSingleBp += len;
+                sumSq += len * len;
+                ++singles;
+            }
+        for (const auto& v : sameFrags_) sameTotal += v.size();
+        double farPairs = 0;
+        if (rivalReady) {
+            // A pair between two single-copy unitigs whose span already exceeds the longest
+            // plausible fragment fits no route between them: chimeric. Each fragment is stored
+            // under both of its unitigs; it is counted where the first key is the smaller one.
+            for (const auto& kv : support_) {
+                const uint32_t u = unitigOf(kv.first);
+                if (!rivalSingleCopy[u]) continue;
+                for (const auto& kv2 : kv.second) {
+                    const uint32_t v = unitigOf(kv2.first);
+                    if (v <= u || !rivalSingleCopy[v]) continue;
+                    for (const int32_t span : kv2.second)
+                        if (span > insert_.maxPlausible) farPairs += 1;
+                }
+            }
+            const double area = (rivalSingleBp * rivalSingleBp - sumSq) / 2.0;
+            rivalChimDensity = area > 0 ? (farPairs + 0.5) / area : 0.0;
+            // Each fragment between two unitigs is stored once under each of them.
+            rivalAnchored.assign(n, 0.0);
+            for (const auto& kv : support_) {
+                double here = 0;
+                for (const auto& kv2 : kv.second) here += static_cast<double>(kv2.second.size());
+                rivalAnchored[unitigOf(kv.first)] += here;
+            }
+            double onSingles = 0;
+            for (uint32_t u = 0; u < n; ++u) {
+                rivalAnchored[u] += 2.0 * static_cast<double>(sameFrags_[u].size());
+                if (rivalSingleCopy[u]) onSingles += rivalAnchored[u];
+            }
+            rivalReadDensity = rivalSingleBp > 0 ? onSingles / rivalSingleBp : 0.0;
+        }
+        std::fprintf(stderr, "[rival-cal] loop=%d chain=%d ready=%d singleCopy=%zu singleCopyBp=%.0f sameUnitigFragments=%zu "
+                     "chimericPairs=%.0f chimericDensity=%.4g anchoredReadsPerBp=%.4f alpha=%g minControls=%d slots=%zu\n",
+                     loopMode, chainMode, rivalReady ? 1 : 0, singles, rivalSingleBp, sameTotal, farPairs, rivalChimDensity,
+                     rivalReadDensity, rival::kAlpha, rival::kMinControls, rival::kControlSlots);
+    }
+    auto rivalNorm = [&](uint32_t u) {
+        const double x = medianCoverage_ > 0 ? g_.nodes[u].coverage / medianCoverage_ : 1.0;
+        return x > 0 ? x : 1.0;
+    };
+    auto rivalScale = [&](double coverage) { return medianCoverage_ > 0 ? std::min(1.0, coverage / medianCoverage_) : 1.0; };
+    // The share of the reads lying on unitig u that the resolver anchored on it: reads anchored
+    // on u over what the same number of bases shows on the single-copy controls, per copy of u.
+    // At most 1; 0 for a unitig that holds no anchor. Both rules thin their expectations by it:
+    // a pair can only be counted where both of its reads were anchored.
+    auto anchorExposure = [&](uint32_t u) {
+        const double bases = static_cast<double>(addedLen(orientedId(u, 0)));
+        const double expected = rivalReadDensity * bases * std::max(1.0, rivalNorm(u));
+        if (!(expected > 0) || u >= rivalAnchored.size()) return 0.0;
+        return std::min(1.0, rivalAnchored[u] / expected);
+    };
+
+    // LR. One row per (nominating end, loop distance): the statistic does not change between rounds.
+    struct LoopRow {
+        uint64_t from = 0;
+        int interLen = 0, period = 0;
+        rival::LoopEvidence e;
+        rival::LoopVerdict v;
+    };
+    std::vector<LoopRow> loopRows;
+    std::map<std::pair<uint64_t, int>, int> loopIndex;
+    long long lrEvals = 0, lrRemoved = 0, lrPickIsLoop = 0, lrJoins = 0;
+    auto loopRivalRow = [&](uint64_t from, int interLen, uint64_t pickTerm, double pickPairs, double rivalPairs) -> int {
+        const auto key = std::make_pair(from, interLen);
+        const auto known = loopIndex.find(key);
+        if (known != loopIndex.end()) return known->second;
+        LoopRow row;
+        row.from = from;
+        row.interLen = interLen;
+        const uint32_t U = unitigOf(from);
+        const int lenU = static_cast<int>(g_.nodes[U].seq.size());
+        row.period = lenU - (k_ - 1) + interLen;
+        if (rivalReady && row.period > 0) {
+            const int lo = insert_.minPlausible, hi = insert_.maxPlausible;
+            row.e.wrap = rival::wrapCount(sameFrags_[U], row.period, lo, hi);
+            std::vector<double> vals;
+            for (const auto& slot : tandem::controlSlots(g_, rivalSingleCopy, static_cast<size_t>(row.period) + static_cast<size_t>(lenU),
+                                                         rival::kControlSlots))
+                vals.push_back(rival::virtualWrapCount(sameFrags_[slot.first], static_cast<int>(slot.second), lenU, row.period, lo, hi) /
+                               rivalNorm(slot.first));
+            rival::controlMoments(vals, row.e.lambda, row.e.shape);
+            row.e.controls = static_cast<int>(vals.size());
+            double noise = 0;
+            for (uint32_t u = 0; u < n; ++u)
+                if (rivalSingleCopy[u]) noise += rival::wrapNoiseCount(sameFrags_[u], lenU, row.period, lo, hi);
+            row.e.nu = rivalSingleBp > 0 ? (noise + 0.5) * static_cast<double>(lenU) / rivalSingleBp : rival::kNoiseFloor;
+            row.e.scale = rivalScale(g_.nodes[U].coverage);
+            // The controls are single-copy unitigs, where every read anchors; U may anchor fewer.
+            row.e.exposure = anchorExposure(U);
+        }
+        row.v = rival::decideLoop(row.e);
+        const char* verdict = row.v.refuted ? "refuted" : "kept";
+        std::fprintf(stderr,
+            "[loop-rival] from=%u.%d U=%u lenU=%d interLen=%d P=%d pick=%u pickPairs=%.0f rivalPairs=%.0f wrap=%d lambda=%.2f "
+            "shape=%.2f scale=%.3f exposure=%.3f nu=%.4f controls=%d posterior=%.5f verdict=%s reason=%s mode=%s\n",
+            U, orientOf(from) == 0 ? 1 : 0, U, lenU, interLen, row.period, unitigOf(pickTerm), pickPairs, rivalPairs,
+            row.e.wrap, row.e.lambda, row.e.shape, row.e.scale, row.e.exposure, row.e.nu, row.e.controls, row.v.posterior, verdict,
+            row.v.reason, loopMode == 1 ? "decide" : "audit");
+        if (ledgerOn) {
+            char why[256], split[192];
+            std::snprintf(why, sizeof why, "loop_rival:%s;mode=%s;U=%u;P=%d;posterior=%.5f", row.v.reason,
+                          loopMode == 1 ? "decide" : "audit", U, row.period, row.v.posterior);
+            std::snprintf(split, sizeof split, "wrap=%d;lambda=%.2f;shape=%.2f;scale=%.3f;exposure=%.3f;nu=%.4f;controls=%d",
+                          row.e.wrap, row.e.lambda, row.e.shape, row.e.scale, row.e.exposure, row.e.nu, row.e.controls);
+            ledgerJoin("loop_rival", U, orientOf(from) == 0 ? 1 : 0, unitigOf(pickTerm), orientOf(pickTerm) == 0 ? 0 : 1,
+                       pickPairs, ledger::kNA, U, rivalPairs, row.e.wrap, split, row.v.refuted ? "refute" : "keep", why);
+        }
+        loopRows.push_back(row);
+        loopIndex.emplace(key, static_cast<int>(loopRows.size()) - 1);
+        return static_cast<int>(loopRows.size()) - 1;
+    };
+
+    // CR. One row per (nominating end, pick, rival, the two route distances, the arm): two routes
+    // of equal length to the same terminal have arms of their own, and each needs its own verdict;
+    // the arm also changes when the chains do.
+    struct ChainRow {
+        uint64_t from = 0, pick = 0, rival = 0;
+        int interPick = 0, interRival = 0;
+        uint32_t chain = UINT32_MAX;
+        long offset = 0, offsetDiff = 0;
+        std::string arm;
+        double exposureFrom = 0, exposureRival = 0;   // the arm's anchor exposure in (c) and in (d)
+        double expSource = 0, expPick = 0, expRivalEnd = 0;   // anchor exposure of `from`, tP and tQ
+        rival::ChainEvidence e;
+        rival::ChainVerdict v;
+    };
+    std::vector<ChainRow> chainRows;
+    std::map<std::tuple<uint64_t, uint64_t, uint64_t, int, int, std::string>, int> chainIndex;
+    long long crEvals = 0, crRemoved = 0, crJoins = 0;
+    // Fragments with one read on each of two unitigs, in any orientation and at any span.
+    auto pairsBetween = [&](uint32_t u, uint32_t v) {
+        double pairs = 0;
+        for (int ou = 0; ou < 2; ++ou) {
+            const auto it = support_.find(orientedId(u, ou));
+            if (it == support_.end()) continue;
+            for (int ovr = 0; ovr < 2; ++ovr) {
+                const auto jt = it->second.find(orientedId(v, ovr));
+                if (jt != it->second.end()) pairs += static_cast<double>(jt->second.size());
+            }
+        }
+        return pairs;
+    };
+    // The control count of two segment sets (read midpoints, relative to the end of `from`'s
+    // territory) on the single-copy slots, and the noise two detached windows of that size show.
+    // `armLeft` / `armRight` (one entry per interval of that side, or null) are the anchor
+    // exposures of an arm's unitigs: the control mean each interval contributes is thinned by
+    // its unitig's exposure, and the thinned share of the whole is returned (1 with no arm side).
+    // The gamma shape is the control slots' own: thinning does not change how the local rate varies.
+    auto pairControl = [&](const std::vector<rival::Interval>& left, const std::vector<rival::Interval>& right,
+                           rival::PairEvidence& pe, const std::vector<double>* armLeft = nullptr,
+                           const std::vector<double>* armRight = nullptr) -> double {
+        int lo = std::numeric_limits<int>::max(), hi = std::numeric_limits<int>::min();
+        double areaL = 0, areaR = 0;
+        for (const rival::Interval& i : left) { lo = std::min(lo, i.lo); hi = std::max(hi, i.hi); areaL += i.hi - i.lo; }
+        for (const rival::Interval& i : right) { lo = std::min(lo, i.lo); hi = std::max(hi, i.hi); areaR += i.hi - i.lo; }
+        pe.nu = std::max(rival::kNoiseFloor, rivalChimDensity * areaL * areaR);
+        if (left.empty() || right.empty() || hi <= lo) return 0.0;
+        const std::vector<rival::Interval>& armSide = armLeft ? left : right;
+        const std::vector<double>* armExp = armLeft ? armLeft : armRight;
+        std::vector<double> vals, perArm(armExp ? armSide.size() : 0, 0.0);
+        for (const auto& slot : tandem::controlSlots(g_, rivalSingleCopy, static_cast<size_t>(hi - lo), rival::kControlSlots)) {
+            const double norm = rivalNorm(slot.first);
+            const int origin = static_cast<int>(slot.second) - lo;
+            if (!armExp) {
+                vals.push_back(rival::virtualPairCount(sameFrags_[slot.first], origin, left, right, insert_.minPlausible,
+                                                       insert_.maxPlausible) / norm);
+                continue;
+            }
+            double total = 0;
+            for (size_t a = 0; a < armSide.size(); ++a) {
+                const std::vector<rival::Interval> one = {armSide[a]};
+                const double c = rival::virtualPairCount(sameFrags_[slot.first], origin, armLeft ? one : left, armLeft ? right : one,
+                                                         insert_.minPlausible, insert_.maxPlausible) / norm;
+                perArm[a] += c;
+                total += c;
+            }
+            vals.push_back(total);
+        }
+        rival::controlMoments(vals, pe.lambda, pe.shape);
+        pe.controls = static_cast<int>(vals.size());
+        if (!armExp) return 1.0;
+        double all = 0, seen = 0;
+        for (size_t a = 0; a < perArm.size(); ++a) {
+            all += perArm[a];
+            seen += perArm[a] * (a < armExp->size() ? (*armExp)[a] : 0.0);
+        }
+        return all > 0 ? seen / all : 0.0;
+    };
+    // -1 when the rival is not a chain rival of the pick (the trigger): the pick's terminal must
+    // be the end of its chain that faces `from`, the rival's terminal another member of that
+    // chain met in the same direction of travel, and the rival's route distance the pick's plus
+    // the chain's own offset between the two.
+    auto chainRivalRow = [&](uint32_t c, uint64_t from, const std::vector<uint64_t>& routeP,
+                             const std::vector<uint64_t>& routeQ, double pickPairs, double rivalPairs) -> int {
+        const uint64_t tP = routeP.back(), tQ = routeQ.back();
+        const uint32_t uP = unitigOf(tP), uQ = unitigOf(tQ), uF = unitigOf(from);
+        const uint32_t cb = ownerChain[uP];
+        if (cb == UINT32_MAX || cb == c || uQ == uP || ownerChain[uQ] != cb) return -1;
+        const std::vector<uint64_t>& other = chains[cb];
+        const size_t jp = ownerPos[uP], jq = ownerPos[uQ];
+        const int dir = rival::chainTrigger(c, cb, ownerChain[uQ], other, jp, jq, tP, tQ);
+        if (dir == 0) return -1;   // not a chain rival (rival_cert.h)
+        const int interP = interLenOf(routeP), interQ = interLenOf(routeQ);
+        long offset = 0;
+        std::vector<uint32_t> onChain;   // the unitigs of the chain from tP to tQ, both included
+        for (size_t j = jp; j != jq; j = dir == 1 ? j + 1 : j - 1) {
+            offset += static_cast<long>(addedLen(other[j]));
+            onChain.push_back(unitigOf(other[j]));
+            if (offset > static_cast<long>(interQ) + static_cast<long>(reach) + 1000) return -1;   // far past any identity
+        }
+        onChain.push_back(uQ);
+        long diff = 0;
+        if (!rival::offsetIdentity(interQ, interP, offset, &diff)) return -1;
+        ChainRow row;
+        row.from = from; row.pick = tP; row.rival = tQ;
+        row.interPick = interP; row.interRival = interQ;
+        row.chain = cb; row.offset = offset; row.offsetDiff = diff;
+        // The alternative arm: the unitigs of the rival's route that are neither on the pick's
+        // route nor in the chain, as midpoint intervals behind the end of `from`.
+        std::vector<rival::Interval> arm;
+        std::vector<double> armExposure;     // per interval of `arm`: anchorExposure() of its unitig
+        std::vector<uint32_t> armUnitigs;
+        double armReads = 0;
+        int at = 0;
+        for (size_t j = 0; j + 1 < routeQ.size(); ++j) {
+            const uint32_t u = unitigOf(routeQ[j]);
+            const int len = static_cast<int>(addedLen(routeQ[j]));
+            bool shared = u == uF || u == uP || ownerChain[u] == cb ||
+                          std::find(onChain.begin(), onChain.end(), u) != onChain.end();
+            for (size_t q = 0; q + 1 < routeP.size() && !shared; ++q) shared = unitigOf(routeP[q]) == u;
+            if (!shared) {
+                arm.push_back({at, at + len});
+                armExposure.push_back(rivalReady ? anchorExposure(u) : 0.0);
+                if (std::find(armUnitigs.begin(), armUnitigs.end(), u) == armUnitigs.end()) {
+                    armUnitigs.push_back(u);
+                    if (u < rivalAnchored.size()) armReads += rivalAnchored[u];
+                    row.arm += (row.arm.empty() ? "" : ",") + std::to_string(u);
+                }
+            }
+            at += len;
+        }
+        // The arm is part of the key: a parallel route of the same length is another row.
+        const auto key = std::make_tuple(from, tP, tQ, interP, interQ, row.arm);
+        const auto known = chainIndex.find(key);
+        if (known != chainIndex.end()) return known->second;
+        rival::ChainEvidence& e = row.e;
+        e.pickSingleCopy = uP < rivalSingleCopy.size() && rivalSingleCopy[uP];
+        e.hasArm = !arm.empty();
+        if (rivalReady) {
+            const int reachI = static_cast<int>(reach);
+            const std::vector<rival::Interval> fromTail = {{-std::min(static_cast<int>(addedLen(from)), reachI), 0}};
+            e.pick.n = scoreCandidate(from, tP, interP);
+            pairControl(fromTail, {{interP, interP + std::min(static_cast<int>(addedLen(tP)), reachI)}}, e.pick);
+            // Every count is thinned by the anchor exposure of each unitig it rests on, the
+            // two ends as well as the arm.
+            row.expSource = anchorExposure(uF);
+            row.expPick = anchorExposure(uP);
+            row.expRivalEnd = anchorExposure(uQ);
+            e.pick.scale = rivalScale(std::min(g_.nodes[uF].coverage, g_.nodes[uP].coverage)) * row.expSource * row.expPick;
+            if (e.hasArm) {
+                for (const uint32_t u : armUnitigs) {
+                    e.armFrom.n += pairsBetween(uF, u);
+                    e.armRival.n += pairsBetween(u, uQ);
+                }
+                // The expectation under "adjacent" is what the arm's anchored reads could show.
+                row.exposureFrom = pairControl(fromTail, arm, e.armFrom, nullptr, &armExposure);
+                e.armFrom.scale = rivalScale(g_.nodes[uF].coverage) * row.exposureFrom * row.expSource;
+                row.exposureRival = pairControl(arm, {{interQ, interQ + std::min(static_cast<int>(addedLen(tQ)), reachI)}},
+                                                e.armRival, &armExposure, nullptr);
+                e.armRival.scale = rivalScale(g_.nodes[uQ].coverage) * row.exposureRival * row.expRivalEnd;
+            }
+        }
+        row.v = rival::decideChain(e);
+        const char* verdict = row.v.subsumed ? "subsumed" : "kept";
+        std::fprintf(stderr,
+            "[chain-rival] from=%u.%d pick=%u rival=%u chain=%u interPick=%d interRival=%d offset=%ld offsetDiff=%ld arm=%s "
+            "pickSingleCopy=%d pickPairs=%.0f rivalPairs=%.0f nP=%.0f lambdaP=%.2f shapeP=%.2f scaleP=%.3f pAdjacent=%.5f "
+            "armReads=%.0f nAlt=%.0f lambdaAlt=%.2f shapeAlt=%.2f exposureAlt=%.3f scaleAlt=%.3f nuAlt=%.4f pDetached=%.5f "
+            "nAltRival=%.0f lambdaAltRival=%.2f shapeAltRival=%.2f exposureAltRival=%.3f scaleAltRival=%.3f nuAltRival=%.4f "
+            "pDetachedRival=%.5f exposureSource=%.3f exposurePick=%.3f exposureRivalEnd=%.3f pJoint=%.5f controls=%d "
+            "verdict=%s reason=%s mode=%s\n",
+            uF, orientOf(from) == 0 ? 1 : 0, uP, uQ, cb, interP, interQ, offset, diff, row.arm.empty() ? "-" : row.arm.c_str(),
+            e.pickSingleCopy ? 1 : 0, pickPairs, rivalPairs, e.pick.n, e.pick.lambda, e.pick.shape, e.pick.scale, row.v.pPick,
+            armReads, e.armFrom.n, e.armFrom.lambda, e.armFrom.shape, row.exposureFrom, e.armFrom.scale, e.armFrom.nu,
+            row.v.pArmFrom, e.armRival.n, e.armRival.lambda, e.armRival.shape, row.exposureRival, e.armRival.scale,
+            e.armRival.nu, row.v.pArmRival, row.expSource, row.expPick, row.expRivalEnd, row.v.pJoint,
+            std::min(e.pick.controls, std::min(e.armFrom.controls, e.armRival.controls)), verdict, row.v.reason,
+            chainMode == 1 ? "decide" : "audit");
+        if (ledgerOn) {
+            char why[288], split[256];
+            std::snprintf(why, sizeof why, "chain_rival:%s;mode=%s;chain_offset=%ld;offset_diff=%ld;p_adjacent=%.5f;"
+                          "p_detached=%.5f;p_detached_rival=%.5f;p_joint=%.5f", row.v.reason, chainMode == 1 ? "decide" : "audit",
+                          offset, diff, row.v.pPick, row.v.pArmFrom, row.v.pArmRival, row.v.pJoint);
+            std::snprintf(split, sizeof split, "arm=%s;nP=%.0f/%.2f;nAlt=%.0f/%.2f;nAltRival=%.0f/%.2f;single_copy=%d",
+                          row.arm.empty() ? "-" : row.arm.c_str(), e.pick.n, e.pick.lambda * e.pick.scale, e.armFrom.n,
+                          e.armFrom.lambda * e.armFrom.scale, e.armRival.n, e.armRival.lambda * e.armRival.scale,
+                          e.pickSingleCopy ? 1 : 0);
+            ledgerJoin("chain_rival", uF, orientOf(from) == 0 ? 1 : 0, uP, orientOf(tP) == 0 ? 0 : 1, pickPairs, ledger::kNA,
+                       uQ, rivalPairs, -1, split, row.v.subsumed ? "subsume" : "keep", why);
+        }
+        chainRows.push_back(row);
+        chainIndex.emplace(key, static_cast<int>(chainRows.size()) - 1);
+        return static_cast<int>(chainRows.size()) - 1;
+    };
+    // ---- end R2 setup ------------------------------------------------------------------------
 
     auto bestContinuation = [&](uint32_t c, int end) {
         Cont result;
@@ -2530,7 +2968,133 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 c, end, pick, candScores.c_str());
         }
 
-        if (cands.size() > 1 && !byCoverage && !rrDecided) {
+        // F1 (TESSERACT_TANDEM_CERT=1), a body long enough to anchor. The body and the exit of a
+        // tandem locus are then both candidates of the entry flank, and the release scores them as
+        // rivals: a near tie leaves the end open, and a clear win of the exit joins the flanks with
+        // the body left out. At a locus certified at one copy they are consecutive, not rivals: the
+        // certificate rules out the exit after the entry flank and the body after the body. When the
+        // pick is a ruled-out candidate, or ties with one, the choice is made among the others
+        // under the unchanged bar and tie ratio; if that does not give a clear pick, nothing changes.
+        bool tandemPicked = false;
+        if (tandemDecide && cands.size() > 1 && !byCoverage && !rrDecided) {
+            std::vector<char> ruledOut(cands.size(), 0);
+            bool any = false;
+            uint32_t ruledR = UINT32_MAX;   // the locus whose certificate rules a candidate out
+            for (size_t i = 0; i < cands.size(); ++i) {
+                uint64_t refuted = 0;
+                if (cands[i].size() < 2 || !tandemTable.refutedSuccessor(tailFirst.back(), cands[i][0], refuted) ||
+                    cands[i][1] != refuted) continue;
+                // A body too short to anchor is never a candidate: its array is spelled at the
+                // revisit guard below, not chosen here.
+                const tandem::LocusResult* lr = tandemTable.at(unitigOf(cands[i][0]));
+                if (!lr || !anchorable(unitigOf(lr->locus.B))) continue;
+                ruledOut[i] = 1;
+                any = true;
+                if (ruledR == UINT32_MAX) ruledR = unitigOf(cands[i][0]);
+            }
+            if (any) {
+                bool tied = false;
+                if (second > 0 && best < tieRatio_ * second)
+                    for (size_t i = 0; i < cands.size() && !tied; ++i)
+                        tied = scores[i] * tieRatio_ >= best && cands[i].back() != cands[pick].back();
+                if (ruledOut[pick] || tied) {
+                    double best2 = -1, second2 = -1;
+                    size_t pick2 = cands.size();
+                    for (size_t i = 0; i < cands.size(); ++i) {
+                        if (ruledOut[i]) continue;
+                        if (scores[i] > best2) { second2 = best2; best2 = scores[i]; pick2 = i; }
+                        else if (scores[i] > second2) second2 = scores[i];
+                    }
+                    if (pick2 < cands.size() && best2 >= linkBar && !(second2 > 0 && best2 < tieRatio_ * second2)) {
+                        ++(tied ? tcTieResolved : tcRedirected);
+                        if (joinTrace_)
+                            std::fprintf(stderr, "[tandem-pick] chain=%u end=%d from=%u was=%u now=%u tied=%d\n", c, end,
+                                         unitigOf(tailFirst.back()), unitigOf(cands[pick].back()),
+                                         unitigOf(cands[pick2].back()), tied ? 1 : 0);
+                        pick = pick2;
+                        best = best2;
+                        second = second2;
+                        tandemPicked = true;
+                        result.tandemHook = tied ? 2 : 3;
+                        result.tandemR = ruledR;
+                    } else if (ruledOut[pick]) {
+                        // The certificate rules the pick out, but no other candidate clears the bar
+                        // on its own: F1 adds no refusal and no unsupported pick. Counted, so a run
+                        // shows how often the release decision stands against a certificate.
+                        ++tcRefutedKept;
+                    }
+                }
+            }
+        }
+
+        // R2 (TESSERACT_LOOP_RIVAL, TESSERACT_CHAIN_RIVAL): a near tie with a rival that the pick's
+        // own route explains. The rival is evaluated only where the release is about to refuse
+        // (a rival within the tie ratio that ends somewhere else); in decide mode a refuted loop
+        // rival and a subsumed chain rival lose their score (the pick's is never raised), and the
+        // unchanged tie test below runs on what is left. The link bar was passed above; the revisit guard,
+        // the terminal check and the mutual choice come after, as for any pick.
+        if ((loopMode != 0 || chainMode != 0) && cands.size() > 1 && !byCoverage && !rrDecided && !tandemPicked &&
+            best >= linkBar && second > 0 && best < tieRatio_ * second) {
+            const uint64_t fromO = tailFirst.back();
+            const uint64_t pickTerm = cands[pick].back();
+            const double best0 = best;
+            if (loopMode != 0 && pickTerm == fromO) ++lrPickIsLoop;   // the loop itself leads: left to the release
+            // Each near-tied rival route gets its own verdict (a chain rival's row is keyed on
+            // its arm). rival::applyCertificates() then takes a terminal out only when every
+            // near-tied route to it is certified, and never raises the pick's score.
+            std::vector<uint8_t> certified(cands.size(), 0), removed;
+            std::vector<int> rowOf(cands.size(), -1);
+            std::vector<uint8_t> isLoop(cands.size(), 0);
+            std::vector<uint64_t> terminals(cands.size());
+            bool any = false;
+            for (size_t i = 0; i < cands.size(); ++i) terminals[i] = cands[i].back();
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (i == pick || cands[i].back() == pickTerm) continue;
+                if (!(scores[i] > 0) || scores[i] * tieRatio_ < best0) continue;   // not a near-tied rival
+                if (rival::loopTrigger(fromO, cands[i].back())) {
+                    if (loopMode == 0) continue;
+                    ++lrEvals;
+                    const int rowIdx = loopRivalRow(fromO, interLenOf(cands[i]), pickTerm, best0, scores[i]);
+                    if (loopMode != 1 || !loopRows[static_cast<size_t>(rowIdx)].v.refuted) continue;
+                    certified[i] = 1;
+                    isLoop[i] = 1;
+                    rowOf[i] = rowIdx;
+                    any = true;
+                } else if (chainMode != 0) {
+                    const int rowIdx = chainRivalRow(c, fromO, cands[pick], cands[i], best0, scores[i]);
+                    if (rowIdx < 0) continue;
+                    ++crEvals;
+                    if (chainMode != 1 || !chainRows[static_cast<size_t>(rowIdx)].v.subsumed) continue;
+                    certified[i] = 1;
+                    rowOf[i] = rowIdx;
+                    any = true;
+                }
+            }
+            if (any) {
+                double second2 = -1;
+                const size_t gone = rival::applyCertificates(scores, terminals, pick, certified, tieRatio_, removed, second2);
+                if (gone > 0) {
+                    // One removal per terminal: parallel routes to it carry the same pairs.
+                    std::vector<uint64_t> counted;
+                    for (size_t i = 0; i < cands.size(); ++i) {
+                        if (!removed[i]) continue;
+                        if (isLoop[i]) result.loopRow = rowOf[i];
+                        else result.chainRow = rowOf[i];
+                        if (std::find(counted.begin(), counted.end(), terminals[i]) != counted.end()) continue;
+                        counted.push_back(terminals[i]);
+                        if (isLoop[i]) ++lrRemoved;
+                        else ++crRemoved;
+                    }
+                    best = scores[pick];
+                    second = second2;
+                    if (joinTrace_)
+                        std::fprintf(stderr, "[rival-pick] chain=%u end=%d from=%u pick=%u best=%.1f second=%.1f loopRow=%d chainRow=%d\n",
+                                     c, end, unitigOf(fromO), unitigOf(pickTerm), best, second, result.loopRow, result.chainRow);
+                }
+            }
+        }
+
+        if (cands.size() > 1 && !byCoverage && !rrDecided && !tandemPicked) {
             bool tieExempt = false;   // L4 weak or XO1 nomination: skip the same-destination re-pick
             // A near tie means the repeat is genuinely unresolved; guessing
             // would manufacture a misassembly.
@@ -2754,12 +3318,59 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             if (onRoute) {
                 ++rvPicked;
                 bool loopCleared = false;
+                // F1 (TESSERACT_TANDEM_CERT=1): the guard refuses because the copy number of the
+                // loop was never measured. Where every loop the pick passes is a certified tandem
+                // locus, it has been: the route is rebuilt with each body spelled its certified
+                // number of times (A R (B R)^n E) and goes on to the terminal and mutual-choice
+                // checks like any other pick. One loop without a certificate keeps the release
+                // behaviour: F4b where it is on, the guard where it is on, the collapsed route
+                // where both are off. The certificate is asked BEFORE F4b: F4b compares single-read
+                // counts of the exit and of the loop-back, which are equal at a one-copy array, so
+                // it would refuse (or, clearing the loop, keep the collapsed route) exactly where
+                // the copy number has been measured.
+                if (tandemDecide) {
+                    std::vector<int> copiesAt(route.size(), -1);   // per route position: n of the loop at that node
+                    uint32_t firstR = UINT32_MAX;
+                    bool all = true;
+                    for (size_t li = 0; li < loops.prefix.size() && all; ++li) {
+                        const auto& pre = loops.prefix[li];
+                        if (!(pre.size() < route.size() && std::equal(pre.begin(), pre.end(), route.begin()))) continue;
+                        const size_t at = pre.size() - 1;
+                        const uint64_t entry = at == 0 ? tailFirst.back() : route[at - 1];
+                        const int nCopies = tandemTable.copies(entry, route[at], loops.bodyFirst[li], route[at + 1]);
+                        if (nCopies < 0 || (copiesAt[at] >= 0 && copiesAt[at] != nCopies)) all = false;
+                        else { copiesAt[at] = nCopies; if (firstR == UINT32_MAX) firstR = unitigOf(route[at]); }
+                    }
+                    if (all) {
+                        std::vector<uint64_t> spelled;
+                        for (size_t q = 0; q < route.size(); ++q) {
+                            spelled.push_back(route[q]);
+                            if (copiesAt[q] <= 0) continue;
+                            const tandem::LocusResult* lr = tandemTable.at(unitigOf(route[q]));
+                            const uint64_t body = route[q] == lr->locus.R ? lr->locus.B : flip(lr->locus.B);
+                            for (int rep = 0; rep < copiesAt[q]; ++rep) { spelled.push_back(body); spelled.push_back(route[q]); }
+                        }
+                        if (joinTrace_) {
+                            std::fprintf(stderr, "[tandem-route] chain=%u end=%d from=%u route=", c, end, unitigOf(tailFirst.back()));
+                            for (size_t q = 0; q < spelled.size(); ++q)
+                                std::fprintf(stderr, "%s%u", q ? "," : "", unitigOf(spelled[q]));
+                            std::fprintf(stderr, "\n");
+                        }
+                        cands[pick] = std::move(spelled);   // `route` aliases cands[pick]: not read again
+                        loopCleared = true;
+                        ++tcGuardLifted;
+                        result.tandemHook = 1;
+                        result.tandemR = firstR;
+                    } else {
+                        ++tcGuardKept;
+                    }
+                }
                 // F4b (TESSERACT_LOOP_DOMINANCE, default off): the pruned loop-back is a rival.
                 // The chosen exit must dominate the loop's own exit in single-read counts; the
                 // copy number is never guessed, so without read evidence the end stays open.
                 // Resolver-7: the guard is lifted only when EVERY loop the route passes passes the
                 // test; one loop without evidence leaves its copy number at 1 by construction.
-                if (jg.loopDominance) {
+                if (jg.loopDominance && !loopCleared) {
                     loopCleared = true;
                     for (const size_t loopIdx : loopIdxs) {
                     const uint64_t at = loops.prefix[loopIdx].back();
@@ -3521,6 +4132,61 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                                      rivalPairs, threadReads, split, "accept", reason,
                                      crossing.haveX ? &crossing.x : nullptr);
                     }
+                    // F1: a join whose route a tandem certificate spelled (guard) or picked (tie,
+                    // redirect) on either side. Counted, and with the ledger on it gets a row of
+                    // its own after the accept row: kind tandem_cert, decision "certify", the hook
+                    // and the locus with its counts and posterior. A thread join is the thread's.
+                    if (!threadJoin && (f.tandemHook != 0 || back.tandemHook != 0)) {
+                        ++tcJoins;
+                        if (ledgerOn) {
+                            const Cont& side = f.tandemHook != 0 ? f : back;
+                            const tandem::LocusResult* lr = tandemTable.at(side.tandemR);
+                            if (lr) {
+                                const tandem::Evidence& te = lr->evidence;
+                                const tandem::Verdict& tv = lr->verdict;
+                                const char* hook = side.tandemHook == 1 ? "guard" : side.tandemHook == 2 ? "tie" : "redirect";
+                                char why[256], split[192];
+                                std::snprintf(why, sizeof why, "tandem_cert:%s;R=%u;B=%u;A=%u;E=%u;n=%d;posterior=%.5f;threads_only=%.5f",
+                                              hook, unitigOf(lr->locus.R), unitigOf(lr->locus.B), unitigOf(lr->locus.A),
+                                              unitigOf(lr->locus.E), tv.copies, tv.pBest, tv.pThreads);
+                                std::snprintf(split, sizeof split, "ARB=%.0f;BRE=%.0f;BRB=%.0f;ARE=%.0f;ratio=%.4f;ratio_p=%.4f;near=%.0f/%.0f",
+                                              te.ab, te.be, te.bb, te.ae, te.ratio, tv.ratioP, te.nearReads, te.exactReads);
+                                ledgerJoin("tandem_cert", unitigOf(a.back()), leaveEnd(a.back()), unitigOf(b.front()), enterEnd(b.front()),
+                                           f.score, back.score, -1, ledger::kNA,
+                                           static_cast<long long>(tv.copies == 0 ? te.ae : te.ab + te.be), split, "certify", why);
+                            }
+                        }
+                    }
+
+                    // R2: a join whose side lost a rival to a loop or chain certificate. Counted, and
+                    // with the ledger on it gets a row of its own after the accept row (decision
+                    // "certify", as the tandem certificate's: not a second accepted join).
+                    if (!threadJoin && (f.loopRow >= 0 || back.loopRow >= 0)) {
+                        ++lrJoins;
+                        if (ledgerOn) {
+                            const LoopRow& lr = loopRows[static_cast<size_t>(f.loopRow >= 0 ? f.loopRow : back.loopRow)];
+                            char why[192], split[160];
+                            std::snprintf(why, sizeof why, "loop_rival:join;U=%u;P=%d;posterior=%.5f", unitigOf(lr.from), lr.period,
+                                          lr.v.posterior);
+                            std::snprintf(split, sizeof split, "wrap=%d;lambda=%.2f;shape=%.2f;scale=%.3f;exposure=%.3f;nu=%.4f",
+                                          lr.e.wrap, lr.e.lambda, lr.e.shape, lr.e.scale, lr.e.exposure, lr.e.nu);
+                            ledgerJoin("loop_rival", unitigOf(a.back()), leaveEnd(a.back()), unitigOf(b.front()), enterEnd(b.front()),
+                                       f.score, back.score, unitigOf(lr.from), ledger::kNA, lr.e.wrap, split, "certify", why);
+                        }
+                    }
+                    if (!threadJoin && (f.chainRow >= 0 || back.chainRow >= 0)) {
+                        ++crJoins;
+                        if (ledgerOn) {
+                            const ChainRow& cr = chainRows[static_cast<size_t>(f.chainRow >= 0 ? f.chainRow : back.chainRow)];
+                            char why[224], split[192];
+                            std::snprintf(why, sizeof why, "chain_rival:join;rival=%u;chain_offset=%ld;p_adjacent=%.5f;p_detached=%.5f;"
+                                          "p_detached_rival=%.5f", unitigOf(cr.rival), cr.offset, cr.v.pPick, cr.v.pArmFrom, cr.v.pArmRival);
+                            std::snprintf(split, sizeof split, "arm=%s;nP=%.0f;nAlt=%.0f;nAltRival=%.0f", cr.arm.empty() ? "-" : cr.arm.c_str(),
+                                          cr.e.pick.n, cr.e.armFrom.n, cr.e.armRival.n);
+                            ledgerJoin("chain_rival", unitigOf(a.back()), leaveEnd(a.back()), unitigOf(b.front()), enterEnd(b.front()),
+                                       f.score, back.score, unitigOf(cr.rival), ledger::kNA, -1, split, "certify", why);
+                        }
+                    }
 
                     a.insert(a.end(), connector.begin(), connector.end());
                     a.insert(a.end(), b.begin(), b.end());
@@ -3606,6 +4272,26 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     if (exactReadThreads) std::fprintf(stderr,
         "[readthread-result] nominations=%zu conflictingPorts=%zu joins=%zu\n",
         threadNominations, threadConflictingPorts, threadJoins);
+    // F1: evaluations, like the counters above (a side evaluated in three rounds counts three times);
+    // `joins` are joins: the accepted ones with a certificate on either side.
+    if (tandemMode != 0)
+        std::fprintf(stderr, "[tandem-result] mode=%d guardLifted=%lld guardKept=%lld tieResolved=%lld redirected=%lld "
+                     "refutedKept=%lld joins=%lld\n", tandemMode, tcGuardLifted, tcGuardKept, tcTieResolved, tcRedirected,
+                     tcRefutedKept, tcJoins);
+    // R2: triggers are distinct loci (one row each), evaluations and removals are per round, joins are joins.
+    if (loopMode != 0) {
+        size_t refuted = 0;
+        for (const LoopRow& r : loopRows) refuted += r.v.refuted ? 1 : 0;
+        std::fprintf(stderr, "[loop-rival-result] mode=%d triggers=%zu refuted=%zu kept=%zu evaluations=%lld removed=%lld "
+                     "pickIsLoop=%lld joins=%lld\n", loopMode, loopRows.size(), refuted, loopRows.size() - refuted, lrEvals,
+                     lrRemoved, lrPickIsLoop, lrJoins);
+    }
+    if (chainMode != 0) {
+        size_t subsumed = 0;
+        for (const ChainRow& r : chainRows) subsumed += r.v.subsumed ? 1 : 0;
+        std::fprintf(stderr, "[chain-rival-result] mode=%d candidates=%zu subsumed=%zu kept=%zu evaluations=%lld removed=%lld "
+                     "joins=%lld\n", chainMode, chainRows.size(), subsumed, chainRows.size() - subsumed, crEvals, crRemoved, crJoins);
+    }
     // v1.8 rule counters: one line per rule, only when the rule is on (evaluations, see
     // ResolverCounters: a side refused in three rounds counts three times).
     if (rules.loneEvidence)

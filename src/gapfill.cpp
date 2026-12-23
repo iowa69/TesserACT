@@ -18,6 +18,7 @@
 
 #include "dm_audit.h"
 #include "emit_fixflags.h"
+#include "gapfill_thread.h"
 #include "kmer.h"
 #include "ledger.h"
 #include "util.h"
@@ -277,6 +278,14 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                        int threads, int k, int flank,
                        const std::vector<uint8_t>* inputAmbiguousReads,
                        const std::vector<uint8_t>* allow, size_t* blocked) {
+    return closeGaps(contigs, reads, threads, k, flank, inputAmbiguousReads, allow, blocked, nullptr);
+}
+
+GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& reads,
+                       int threads, int k, int flank,
+                       const std::vector<uint8_t>* inputAmbiguousReads,
+                       const std::vector<uint8_t>* allow, size_t* blocked,
+                       const GapFillThreadContext* threadCtx) {
     if (blocked) *blocked = 0;
     GapFillStats stats;
     util::Timer timer;
@@ -298,6 +307,14 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // no solution cap) and still gives one path or a dominant one, the closure is proven under
     // the unchanged rule and is taken. Otherwise it stays withheld. Only meaningful with T09 on.
     const bool proveTruncated = env::on("TESSERACT_GAPFILL_PROVE_TRUNCATED", false);
+    // R2 (src/gapfill_thread.h), read per call, both default 0.
+    // GT (TESSERACT_GAPFILL_THREAD_WORD; 1 = decide, 2 = audit): a gap the release ladder left
+    // as "ambiguous_paths" or "truncated_search_strict_budget" is searched again with the
+    // read-thread admission test. DC (TESSERACT_GAPFILL_DOMINANCE_CAL; audit at any non-zero
+    // value): the library-calibrated dominance decision is logged next to the release's.
+    // Both run after every release decision is made, and only GT = 1 changes a gap.
+    const int threadMode = static_cast<int>(env::integer("TESSERACT_GAPFILL_THREAD_WORD", 0));
+    const bool domCal = env::integer("TESSERACT_GAPFILL_DOMINANCE_CAL", 0) != 0;
     std::atomic<size_t> nProofTried{0}, nProofClosed{0};
     // M10: the join ledger (report-only). One record per gap, written in gap order after the
     // parallel section so the rows do not depend on scheduling.
@@ -312,14 +329,14 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // T11 also for gaps nothing spanned although both anchors clear the floor. On thin
     // libraries the seed is usually the last k bases of a contig that runs 1-2 bases into an
     // error stub: the stub k-mer is spelled by the 2-3 reads that carry the error, so it is not
-    // "low", yet no walk from it reaches the target. Measured on ACIBAU-45 (17x): seed counts
+    // "low", yet no walk from it reaches the target. Measured on an Acinetobacter library (17x): seed counts
     // 2-4 against target counts 5-37 at the open gaps. Default off; every gap T11 already
     // handles, and every release closure, is unchanged.
     const bool backoffUnspanned = defaults::gapfillBackoffUnspanned();   // opt-in (src/defaults.h)
     std::atomic<size_t> nUnspannedTried{0}, nUnspannedClosed{0};
     // A last floor of 1, tried only when floors {minCount,3,2} found NO path (never after an
     // ambiguous result: a lower floor can only add paths). On thin libraries the junction a
-    // dropout leaves is often crossed by one read only: on ACIBAU-45 (17x), 18 of the 21 gaps
+    // dropout leaves is often crossed by one read only: on an Acinetobacter library (17x), 18 of the 21 gaps
     // still open after the stub-tolerant closer had a 21-mer minimum count of exactly 1 across
     // the junction -- unreachable at any floor >= 2, while SPAdes, which keeps count-1 k-mers of
     // corrected reads, crosses them. Accepted only as the single path, from an untruncated
@@ -330,7 +347,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // TESSERACT_GAPFILL_ORIGINAL: the floor-1 vote and locus check (and so every retry closure)
     // read the bases as sequenced instead of as corrected. On thin libraries the corrector can
     // rewrite a read of this locus to a paralog's spelling, and a fill spelled from the paralog then
-    // finds the corrected reads agreeing with it (ACIBAU-48 NODE_974, and the 4 retry fills the
+    // finds the corrected reads agreeing with it (an 8x Acinetobacter library, one contig, and the 4 retry fills the
     // corrected-read checks passed there). Bases below kOriginalMinQ count as unknown.
     const bool originalEvidence = defaults::gapfillOriginal() && reads.hasOriginalQualities();
     constexpr int kOriginalMinQ = 10;
@@ -354,7 +371,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     constexpr int kFloor1VoteK = 17;
     // The vote cannot see a read from another copy of the sequence. A flank 31-mer the copies
     // share recruits the other copy's reads, and where this locus is thin they can be the only
-    // reads across the hole: on ACIBAU-48 (8x) a fill spelled a paralog's three SNPs within
+    // reads across the hole: on an 8x Acinetobacter library a fill spelled a paralog's three SNPs within
     // 20 bases, backed by three of its read pairs against one read from this locus. Those
     // reads disagree with this locus' flanks, though. Each recruited read is placed on the
     // contig around the fill (kFloor1CtxFlank bases past either anchor) by its unique
@@ -362,19 +379,19 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // least kFloor1MinFlankOverlap bases with at most kFloor1FlankMismatch mismatches there.
     // Every base of the anchors and the fill must then be spelled by such a read, and no other
     // base may be seen in >= 2 of their fragments and more often than the path's own. The
-    // anchors are checked too: in that ACIBAU-48 case the paralog's bases sat in the seed
+    // anchors are checked too: in that 8x case the paralog's bases sat in the seed
     // k-mer, a dead-end tip the graph had already followed into the other copy, and the fill
     // written from it was clean. Refused there, the T11 back-off can still step past the tip.
     // Two refinements, both from fills that check refused although every base was right:
     //  - A read whose whole placement disagrees with the context at more than
     //    max(kFloor1NoisyMismatch, kFloor1NoisyFraction of its overlap) bases is a degraded
-    //    tail, not evidence: on ACIBAU-15 two such reads (11-15 mismatches each, both matching
+    //    tail, not evidence: on a third Acinetobacter library two such reads (11-15 mismatches each, both matching
     //    the flanks exactly) outvoted the one clean read at a base SPAdes and every raw read
     //    agree on. It no longer votes either way.
     //  - Across a long fill no read reaches 20 bases into an outer flank from the middle (a
     //    135-base fill left five bases with no anchored read). A read that is not anchored but
     //    matches the context almost exactly (>= kFloor1CleanOverlap bases, <= kFloor1CleanMismatch
-    //    mismatches) may spell such a base. It never votes against anchored reads: on ACIBAU-48
+    //    mismatches) may spell such a base. It never votes against anchored reads: on an 8x library
     //    one clean but unanchored read would otherwise have cancelled the two anchored reads
     //    that outvote a fill whose 21-mers no raw read contains.
     constexpr size_t kFloor1CtxFlank = 150;
@@ -530,6 +547,9 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     std::vector<uint8_t> backedOff(gaps.size(), 0);
     std::vector<uint8_t> ovlJoined(gaps.size(), 0);   // TESSERACT_GAPFILL_OVERLAP closures
     if (ledgerOn) gapAudit.resize(gaps.size());
+    // R2: the release ladder's outcome per gap, kept only for GT and DC.
+    std::vector<LadderResult> relOf;
+    if (threadMode != 0 || domCal) relOf.resize(gaps.size());
     std::atomic<size_t> cursor{0};
     std::atomic<size_t> nAmbiguous{0}, nNoPath{0}, nThinPool{0}, nBudget{0};
     std::atomic<size_t> nSeedGone{0}, nTargetGone{0};
@@ -864,7 +884,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     } else if (kc < k && !retryFillOk(seed, target, w.solutions[bestI].seq)) {
                         // TESSERACT_GAPFILL_MULTIK: a shorter word is shared by more copies of a
                         // repeat; a retry closure at any floor must pass the floor-1 vote and locus
-                        // check. Unchecked, the k=25/21 retries on ACIBAU-48 (8x) wrote 7 fills with
+                        // check. Unchecked, the k=25/21 retries on an 8x Acinetobacter library wrote 7 fills with
                         // 2-3 substitutions in 15 bases that every remapped read contradicts.
                         ++nMultiKVetoed;
                         res.why = "shorter_k_retry_vetoed";
@@ -1150,6 +1170,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 if (ledgerOn) gapAudit[g].why = "anchor_unreadable";
                 continue;
             }
+            if (!relOf.empty()) relOf[g] = rel;
             if (ledgerOn) {
                 // The release attempt's deciding search; a later closure (anchor back-off,
                 // shorter word, overlap join) renames the outcome below.
@@ -1339,6 +1360,370 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         for (int t = 0; t < threads; ++t) pool.emplace_back(solve, t);
         for (auto& th : pool) th.join();
     }
+    // ---- R2: GT and DC (src/gapfill_thread.h) ---------------------------------------------
+    struct ThreadRow {
+        size_t gap = 0;
+        gapthread::Verdict v;
+        double flankDepth = 0;
+        bool clash = false;
+        uint16_t floor = 0;
+        int expansions = 0, expansionsAtOne = 0;
+        bool truncated = false, truncatedAtOne = false;
+        bool applied = false;
+    };
+    struct DomRow {
+        size_t gap = 0;
+        double best = 0, runnerUp = 0;
+        bool releaseClosed = false, calibratedClosed = false;
+    };
+    std::vector<ThreadRow> threadRows;
+    std::vector<DomRow> domRows;
+    gapthread::Calibration threadCal;
+    int threadW = 0;
+    if (!relOf.empty()) {
+        std::vector<size_t> gtGaps, dcGaps;
+        for (size_t g = 0; g < gaps.size(); ++g) {
+            const LadderResult& r = relOf[g];
+            const bool refused = std::strcmp(r.why, "ambiguous_paths") == 0 ||
+                                 std::strcmp(r.why, "truncated_search_strict_budget") == 0;
+            if (threadMode != 0 && !closed[g] && refused) gtGaps.push_back(g);
+            if (domCal && r.solutions >= 2) dcGaps.push_back(g);
+        }
+        // The pool of one gap as the release attempt counts it, and its W-mers (reads containing each).
+        auto countPool = [&](const std::vector<uint32_t>& pool, int kAt, gapthread::Counts& out) {
+            out.clear();
+            for (uint32_t r : pool) {
+                auto count = [&](const Kmer& km, uint32_t) {
+                    uint16_t& c = out[km];
+                    if (c < kCountCeil) ++c;
+                };
+                if (hadInputN(r)) forEachKmer(reads, r, kAt, count);
+                else forEachKmerRaw(reads, r, kAt, count);
+            }
+        };
+        auto countWords = [&](const std::vector<uint32_t>& pool, int W, gapthread::Counts& out) {
+            out.clear();
+            std::vector<Kmer> seen;
+            for (uint32_t r : pool) {
+                seen.clear();
+                auto add = [&](const Kmer& km, uint32_t) { seen.push_back(km); };
+                if (hadInputN(r)) forEachKmer(reads, r, W, add);
+                else forEachKmerRaw(reads, r, W, add);
+                std::sort(seen.begin(), seen.end());
+                seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+                for (const Kmer& km : seen) {
+                    uint16_t& c = out[km];
+                    if (c < kCountCeil) ++c;
+                }
+            }
+        };
+        // The pool depth of a gap's flanks, as the depth certificate of gapthread::certify() reads
+        // it: the largest of three medians of pool counts of flank k-mers -- over the part of the
+        // left flank a thread path must spell (its last W bases), over that part of the right
+        // flank (its first W + k bases), and over both whole flanks. Another copy that shares
+        // only the bases next to the gap raises the first two, one that shares the flanks raises
+        // the third. Only k-mers that recruit are read (a k-mer `index` marks as shared between
+        // gaps or controls recruits nothing, and its count is not a depth); 0 when fewer than
+        // half of the k-mers of any of the three can be read. The controls are measured the same way.
+        auto flankDepthOf = [&](const Local& loc, const std::string& L, const std::string& R, int W,
+                                const std::unordered_map<Kmer, uint32_t, KmerHasher>& index) -> double {
+            auto median = [&](const std::vector<std::pair<const std::string*, std::pair<size_t, size_t>>>& parts) -> double {
+                std::vector<uint16_t> seen;
+                size_t total = 0;
+                for (const auto& part : parts) {
+                    const std::string& side = *part.first;
+                    Kmer fwd = 0, rc = 0;
+                    int valid = 0;
+                    for (size_t p = part.second.first; p < part.second.second && p < side.size(); ++p) {
+                        const int b = baseCode(side[p]);
+                        if (b < 0) { valid = 0; continue; }
+                        fwd = pushBack(fwd, b, k);
+                        rc = pushFrontRc(rc, b, k);
+                        if (++valid < k) continue;
+                        ++total;
+                        const auto it = index.find(fwd < rc ? fwd : rc);
+                        if (it != index.end() && it->second == kAmbiguousGap) continue;
+                        seen.push_back(loc.at(fwd, k));
+                    }
+                }
+                if (seen.empty() || 2 * seen.size() < total) return 0.0;
+                std::nth_element(seen.begin(), seen.begin() + static_cast<std::ptrdiff_t>(seen.size() / 2), seen.end());
+                return static_cast<double>(seen[seen.size() / 2]);
+            };
+            const size_t nearL = static_cast<size_t>(std::max(W, k)), nearR = static_cast<size_t>(std::max(W, k) + k);
+            const double left = median({{&L, {L.size() > nearL ? L.size() - nearL : 0, L.size()}}});
+            const double right = median({{&R, {0, nearR}}});
+            const double both = median({{&L, {0, L.size()}}, {&R, {0, R.size()}}});
+            if (!(left > 0) || !(right > 0) || !(both > 0)) return 0.0;
+            return std::max(both, std::max(left, right));
+        };
+        if (!gtGaps.empty() || !dcGaps.empty()) {
+            // The thread word: the assembly k, at most 2/3 of the median read length of the pools in question.
+            std::vector<uint32_t> lens;
+            {
+                std::vector<uint8_t> in(gaps.size(), 0);
+                for (size_t g : gtGaps) in[g] = 1;
+                for (size_t g : dcGaps) in[g] = 1;
+                for (size_t g = 0; g < gaps.size(); ++g)
+                    if (in[g]) for (uint32_t r : bucket[g]) lens.push_back(reads.length(r));
+            }
+            int medianLen = 0;
+            if (!lens.empty()) {
+                std::nth_element(lens.begin(), lens.begin() + static_cast<std::ptrdiff_t>(lens.size() / 2), lens.end());
+                medianLen = static_cast<int>(lens[lens.size() / 2]);
+            }
+            threadW = gapthread::wordLength(threadCtx ? threadCtx->assemblyK : 0, medianLen, k);
+
+            // The calibration: one virtual gap per control window, flank | gap | flank from its
+            // start, the gap lengths cycling. Recruitment, pool limits, counts and the walk are
+            // the release's; the walk runs at floor 2, where false paths appear.
+            std::vector<gapthread::ControlGap> ctl;
+            std::unordered_map<Kmer, uint32_t, KmerHasher> cIndex;
+            if (threadCtx && !threadCtx->controls.empty()) {
+                const std::vector<std::string>& wins = threadCtx->controls;
+                const size_t fl = static_cast<size_t>(flank);
+                ctl.resize(wins.size());
+                std::vector<int> vlen(wins.size(), -1);
+                auto indexControl = [&](const std::string& s, size_t from, size_t to, uint32_t id) {
+                    Kmer fwd = 0, rc = 0;
+                    int valid = 0;
+                    for (size_t p = from; p < to; ++p) {
+                        const int b = baseCode(s[p]);
+                        if (b < 0) { valid = 0; continue; }
+                        fwd = pushBack(fwd, b, k);
+                        rc = pushFrontRc(rc, b, k);
+                        if (++valid < k) continue;
+                        const Kmer canon = fwd < rc ? fwd : rc;
+                        auto it = cIndex.find(canon);
+                        if (it == cIndex.end()) cIndex.emplace(canon, id);
+                        else if (it->second != id) it->second = kAmbiguousGap;
+                    }
+                };
+                for (size_t i = 0; i < wins.size(); ++i) {
+                    const size_t G = static_cast<size_t>(gapthread::kVirtualGapLengths[i % 4]);
+                    if (wins[i].size() < 2 * fl + G) continue;
+                    vlen[i] = static_cast<int>(G);
+                    indexControl(wins[i], 0, fl, static_cast<uint32_t>(i));
+                    indexControl(wins[i], fl + G, 2 * fl + G, static_cast<uint32_t>(i));
+                }
+                std::vector<std::vector<uint32_t>> cbucket(wins.size());
+                {
+                    std::vector<std::vector<std::vector<uint32_t>>> local(
+                        static_cast<size_t>(threads), std::vector<std::vector<uint32_t>>(wins.size()));
+                    const bool paired = reads.paired();
+                    auto worker = [&](int tid) {
+                        auto& mine = local[static_cast<size_t>(tid)];
+                        for (size_t r = static_cast<size_t>(tid); r < reads.size(); r += static_cast<size_t>(threads)) {
+                            uint32_t hit = kAmbiguousGap;
+                            bool conflict = false;
+                            auto probe = [&](const Kmer& km, uint32_t) {
+                                if (conflict) return;
+                                auto it = cIndex.find(km);
+                                if (it == cIndex.end() || it->second == kAmbiguousGap) return;
+                                if (hit == kAmbiguousGap) hit = it->second;
+                                else if (hit != it->second) conflict = true;
+                            };
+                            if (hadInputN(r)) forEachKmer(reads, r, k, probe);
+                            else forEachKmerRaw(reads, r, k, probe);
+                            if (conflict || hit == kAmbiguousGap) continue;
+                            mine[hit].push_back(static_cast<uint32_t>(r));
+                            if (paired && reads.hasMate(r)) mine[hit].push_back(static_cast<uint32_t>(reads.mateOf(r)));
+                        }
+                    };
+                    std::vector<std::thread> pool;
+                    pool.reserve(static_cast<size_t>(threads));
+                    for (int t = 0; t < threads; ++t) pool.emplace_back(worker, t);
+                    for (auto& th : pool) th.join();
+                    for (size_t i = 0; i < wins.size(); ++i) {
+                        for (int t = 0; t < threads; ++t) {
+                            auto& v = local[static_cast<size_t>(t)][i];
+                            cbucket[i].insert(cbucket[i].end(), v.begin(), v.end());
+                        }
+                        std::sort(cbucket[i].begin(), cbucket[i].end());
+                        cbucket[i].erase(std::unique(cbucket[i].begin(), cbucket[i].end()), cbucket[i].end());
+                    }
+                }
+                std::atomic<size_t> next{0};
+                auto calWorker = [&](int) {
+                    Local loc;
+                    gapthread::Counts words;
+                    std::string path;
+                    for (;;) {
+                        const size_t i = next.fetch_add(1);
+                        if (i >= wins.size()) break;
+                        if (vlen[i] < 0) continue;
+                        const std::vector<uint32_t>& pool = cbucket[i];
+                        if (pool.size() < 4 || pool.size() > kMaxRecruits) continue;
+                        const size_t G = static_cast<size_t>(vlen[i]);
+                        const std::string L = wins[i].substr(0, fl), T = wins[i].substr(fl, G), R = wins[i].substr(fl + G, fl);
+                        bool ok = false;
+                        const Kmer seed = stringToKmer(L.substr(L.size() - static_cast<size_t>(k)), k, ok);
+                        if (!ok) continue;
+                        const Kmer target = stringToKmer(R.substr(0, static_cast<size_t>(k)), k, ok);
+                        if (!ok) continue;
+                        gapthread::ControlGap& c = ctl[i];
+                        c.usable = true;
+                        c.gapLen = static_cast<int>(G);
+                        countPool(pool, k, loc.counts);
+                        c.flankDepth = flankDepthOf(loc, L, R, threadW, cIndex);
+                        if (threadW > 0) countWords(pool, threadW, words);
+                        // The true path: every k-mer that touches the virtual gap or a junction.
+                        {
+                            const std::string seg = wins[i].substr(fl - static_cast<size_t>(k) + 1, G + 2 * static_cast<size_t>(k) - 1);
+                            uint16_t weakest = UINT16_MAX;
+                            Kmer fwd = 0;
+                            int valid = 0;
+                            for (const char ch : seg) {
+                                const int b = baseCode(ch);
+                                if (b < 0) { weakest = 0; break; }
+                                fwd = pushBack(fwd, b, k);
+                                if (++valid < k) continue;
+                                weakest = std::min(weakest, loc.at(fwd, k));
+                            }
+                            c.trueWeakest = weakest == UINT16_MAX ? 0 : weakest;
+                            c.trueWeakestWord = threadW > 0 ? gapthread::weakestWord(words, threadW, k, L, T, R) : 0;
+                        }
+                        Walker w{loc, k, target, static_cast<uint32_t>(k),
+                                 static_cast<uint32_t>(G) + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(k),
+                                 static_cast<uint16_t>(2), 0, {}};
+                        path.clear();
+                        w.walk(seed, path, kCountCeil);
+                        for (const Solution& sol : w.solutions) {
+                            if (sol.seq == T) { c.truePathFound = true; continue; }
+                            c.falseWeakest.push_back(sol.weakest);
+                            c.falseWeakestWord.push_back(
+                                threadW > 0 ? gapthread::weakestWord(words, threadW, k, L, sol.seq, R) : static_cast<uint16_t>(0));
+                        }
+                    }
+                };
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<size_t>(threads));
+                for (int t = 0; t < threads; ++t) pool.emplace_back(calWorker, t);
+                for (auto& th : pool) th.join();
+            }
+            threadCal = gapthread::calibrate(ctl);
+            int trueFound = 0;
+            for (const gapthread::ControlGap& c : ctl) trueFound += c.usable && c.truePathFound ? 1 : 0;
+            std::fprintf(stderr,
+                "[gapfill-thread-cal] thread=%d domcal=%d W=%d medianReadLen=%d assemblyK=%d controls=%d usable=%d "
+                "truePathFound=%d falsePaths=%d falseThreaded=%d q=%.4f fW=%u basis=%s trueThreadless=%d "
+                "trueWeakestWMedian=%.0f r99=%.2f n99=%.0f flankDepth=%.1f flankLogSd=%.3f flankControls=%d alpha=%g "
+                "minControls=%d\n",
+                threadMode, domCal ? 1 : 0, threadW, medianLen, threadCtx ? threadCtx->assemblyK : 0, threadCal.controls,
+                threadCal.usable, trueFound, threadCal.falsePaths, threadCal.falseThreaded, threadCal.q,
+                static_cast<unsigned>(threadCal.wordFloor), threadCal.prior ? "prior" : "controls", threadCal.trueThreadless,
+                threadCal.trueWordMedian, threadCal.r99, threadCal.n99,
+                threadCal.flankControls > 0 ? std::exp(threadCal.flankLogMean) : 0.0, threadCal.flankLogSd, threadCal.flankControls,
+                gapthread::kAlpha, gapthread::kMinControls);
+        }
+        // GT, gap by gap in gap order.
+        size_t nThreadClosed = 0, nThreadWould = 0;
+        for (size_t g : gtGaps) {
+            const Gap& gp = gaps[g];
+            const std::string& s = contigs[gp.contig];
+            ThreadRow row;
+            row.gap = g;
+            row.floor = relOf[g].floor;
+            if (threadW > 0) {
+                const size_t ls = gp.start > static_cast<uint32_t>(flank) ? gp.start - static_cast<uint32_t>(flank) : 0;
+                const std::string left = s.substr(ls, gp.start - ls);
+                const std::string right = s.substr(gp.start + gp.len, static_cast<size_t>(flank));
+                Local loc;
+                gapthread::Counts words;
+                countPool(bucket[g], k, loc.counts);
+                countWords(bucket[g], threadW, words);
+                const uint32_t maxLen = gp.len + static_cast<uint32_t>(kSlackBases) + static_cast<uint32_t>(k);
+                const gapthread::Search atFloor = gapthread::threadWalk(loc.counts, words, k, threadW, left, right, maxLen,
+                                                                        row.floor, threadCal.wordFloor, kMaxExpansions, kMaxSolutions);
+                // The single-read search runs at the lowest k-mer floor a path can be walked at:
+                // the ladder's floor is a share of the pool's depth, and in a pool of several
+                // copies it prunes a thinly covered true path before it can be a runner-up.
+                const uint16_t floorOne = std::min(row.floor, gapthread::kSingleReadFloor);
+                const gapthread::Search atOne = gapthread::threadWalk(loc.counts, words, k, threadW, left, right, maxLen,
+                                                                      floorOne, 1, kMaxExpansions, kMaxSolutions);
+                row.v = gapthread::decide(atFloor, atOne);
+                // The second stage: are the flanks this locus's alone, and could the true path be hidden?
+                row.flankDepth = flankDepthOf(loc, left, right, threadW, flankIndex);
+                gapthread::certify(row.v, threadCal, row.flankDepth);
+                row.expansions = atFloor.expansions;
+                row.expansionsAtOne = atOne.expansions;
+                row.truncated = !atFloor.complete();
+                row.truncatedAtOne = !atOne.complete();
+            } else {
+                row.v.reason = "no_thread_word";
+            }
+            const bool would = row.v.kind == gapthread::Verdict::WouldClose;
+            if (would) ++nThreadWould;
+            // A closure that would claim bases a neighbouring closure of the ladder (a back-off
+            // closure replaces flank bases too) already holds is dropped: GT never undoes a
+            // closure the release made. The test is cancelBackoffClashes()'s, against the nearest
+            // closed gap on either side.
+            if (would && threadMode == 1) {
+                for (size_t p = g; p-- > 0 && gaps[p].contig == gp.contig;) {
+                    if (!closed[p]) continue;
+                    row.clash = static_cast<uint64_t>(gp.start) < static_cast<uint64_t>(repStart[p]) + repLen[p] + static_cast<uint64_t>(k);
+                    break;
+                }
+                for (size_t q = g + 1; !row.clash && q < gaps.size() && gaps[q].contig == gp.contig; ++q) {
+                    if (!closed[q]) continue;
+                    row.clash = static_cast<uint64_t>(repStart[q]) < static_cast<uint64_t>(gp.start) + gp.len + static_cast<uint64_t>(k);
+                    break;
+                }
+                if (row.clash) row.v.reason = "clashes_with_neighbouring_closure";
+            }
+            if (would && threadMode == 1 && !row.clash) {
+                fill[g] = row.v.fill;
+                closed[g] = 1;
+                repStart[g] = gp.start;
+                repLen[g] = gp.len;
+                backedOff[g] = 0;
+                nAmbiguous.fetch_sub(1);   // the release counted this gap as ambiguous
+                if (ledgerOn) gapAudit[g].why = "closed_by_thread_word";
+                row.applied = true;
+                ++nThreadClosed;
+            }
+            std::fprintf(stderr,
+                "[gapfill-thread] gap=%u:%u+%u release=%s floor=%u W=%d fW=%u solutions=%zu solutionsAt1=%zu expansions=%d "
+                "expansionsAt1=%d incomplete=%d incompleteAt1=%d weakest31=%u weakestW=%u runnerUpW=%u fill=%zu reads=%zu "
+                "flankDepth=%.0f pShared=%.5f pHidden=%.5f risk=%.5f verdict=%s reason=%s mode=%s\n",
+                gp.contig, gp.start, gp.len, relOf[g].why, static_cast<unsigned>(row.floor), threadW,
+                static_cast<unsigned>(threadCal.wordFloor), row.v.solutions, row.v.solutionsAtOne, row.expansions,
+                row.expansionsAtOne, row.truncated ? 1 : 0, row.truncatedAtOne ? 1 : 0, static_cast<unsigned>(row.v.weakest),
+                static_cast<unsigned>(row.v.weakestWord), static_cast<unsigned>(row.v.runnerUpWord), row.v.fill.size(),
+                bucket[g].size(), row.flankDepth, row.v.pShared, row.v.pHidden, row.v.risk, row.v.name(), row.v.reason,
+                threadMode == 1 ? "decide" : "audit");
+            threadRows.push_back(std::move(row));
+        }
+        if (threadMode != 0)
+            std::fprintf(stderr, "[gapfill-thread-result] mode=%d W=%d fW=%u basis=%s triggered=%zu wouldClose=%zu closed=%zu\n",
+                         threadMode, threadW, static_cast<unsigned>(threadCal.wordFloor), threadCal.prior ? "prior" : "controls",
+                         gtGaps.size(), nThreadWould, nThreadClosed);
+        // DC: audit only.
+        for (size_t g : dcGaps) {
+            const LadderResult& r = relOf[g];
+            DomRow row;
+            row.gap = g;
+            row.best = r.bestWeakest;
+            row.runnerUp = r.runnerUpWeakest;
+            row.releaseClosed = r.closed;
+            row.calibratedClosed = gapthread::calibratedDominant(row.best, row.runnerUp, threadCal);
+            std::fprintf(stderr,
+                "[gapfill-domcal] gap=%u:%u+%u solutions=%zu floor=%u best=%.0f runnerUp=%.0f ratio=%.2f r99=%.2f n99=%.0f "
+                "basis=%s release=%s releaseReason=%s calibrated=%s\n",
+                gaps[g].contig, gaps[g].start, gaps[g].len, r.solutions, static_cast<unsigned>(r.floor), row.best, row.runnerUp,
+                row.runnerUp > 0 ? row.best / row.runnerUp : 0.0, threadCal.r99, threadCal.n99,
+                threadCal.prior ? "prior" : "controls", row.releaseClosed ? "closed" : "ambiguous", r.why,
+                row.calibratedClosed ? "closed" : "ambiguous");
+            domRows.push_back(row);
+        }
+        if (domCal) {
+            size_t differ = 0;
+            for (const DomRow& d : domRows) differ += d.releaseClosed != d.calibratedClosed ? 1 : 0;
+            std::fprintf(stderr, "[gapfill-domcal-result] gaps=%zu differ=%zu r99=%.2f n99=%.0f basis=%s\n", domRows.size(), differ,
+                         threadCal.r99, threadCal.n99, threadCal.prior ? "prior" : "controls");
+        }
+    }
+    // ---- end R2 ----------------------------------------------------------------------------
     // A back-off closure replaces flank bases as well as Ns, so two gaps a few dozen bases
     // apart could claim the same bases. A dropped closure is counted as the release attempt
     // left that gap.
@@ -1433,6 +1818,44 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     return o;
                 });
             }
+        }
+        // R2: one row per gap GT re-examined and per gap DC audited, after the gap rows.
+        auto gapKey = [&](size_t gi) -> uint64_t {
+            const std::string& cs = contigs[gaps[gi].contig];
+            const size_t kk = static_cast<size_t>(k);
+            const size_t gs = gaps[gi].start, ge = static_cast<size_t>(gaps[gi].start) + gaps[gi].len;
+            const std::string_view lk = gs >= kk && gs <= cs.size() ? std::string_view(cs).substr(gs - kk, kk) : std::string_view();
+            const std::string_view rk = ge <= cs.size() ? std::string_view(cs).substr(ge, kk) : std::string_view();
+            return (!lk.empty() && !rk.empty()) ? ledger::key::flanks(lk, rk, k) : 0;
+        };
+        for (const ThreadRow& tr : threadRows) {
+            const size_t gi = tr.gap;
+            char detail[256], why[160];
+            std::snprintf(detail, sizeof detail, "gap=%u+%u;fill=%zu;floor=%u;W=%d;fW=%u;solutions=%zu;solutionsAt1=%zu;"
+                          "expansions=%d;weakest31=%u;weakestW=%u;runnerUpW=%u",
+                          gaps[gi].start, gaps[gi].len, tr.v.fill.size(), static_cast<unsigned>(tr.floor), threadW,
+                          static_cast<unsigned>(threadCal.wordFloor), tr.v.solutions, tr.v.solutionsAtOne, tr.expansions,
+                          static_cast<unsigned>(tr.v.weakest), static_cast<unsigned>(tr.v.weakestWord),
+                          static_cast<unsigned>(tr.v.runnerUpWord));
+            std::snprintf(why, sizeof why, "gapfill_thread:%s;verdict=%s;mode=%s;basis=%s", tr.v.reason, tr.v.name(),
+                          threadMode == 1 ? "decide" : "audit", threadCal.prior ? "prior" : "controls");
+            const bool would = tr.v.kind == gapthread::Verdict::WouldClose;
+            ledger::join(k, "gapfill_thread", gaps[gi].contig, -1, gaps[gi].contig, -1,
+                         tr.v.weakestWord > 0 ? static_cast<double>(tr.v.weakestWord) : ledger::kNA, ledger::kNA, -1,
+                         tr.v.solutionsAtOne > 0 || tr.v.solutions > 1 ? static_cast<double>(tr.v.runnerUpWord) : ledger::kNA,
+                         static_cast<long long>(bucket[gi].size()), detail,
+                         tr.applied ? "close" : would ? "would_close" : "refuse", why, gapKey(gi));
+        }
+        for (const DomRow& dr : domRows) {
+            const size_t gi = dr.gap;
+            char detail[192], why[128];
+            std::snprintf(detail, sizeof detail, "gap=%u+%u;best=%.0f;runnerUp=%.0f;ratio=%.2f;r99=%.2f;n99=%.0f",
+                          gaps[gi].start, gaps[gi].len, dr.best, dr.runnerUp, dr.runnerUp > 0 ? dr.best / dr.runnerUp : 0.0,
+                          threadCal.r99, threadCal.n99);
+            std::snprintf(why, sizeof why, "gapfill_domcal:release=%s;calibrated=%s;basis=%s", dr.releaseClosed ? "closed" : "ambiguous",
+                          dr.calibratedClosed ? "closed" : "ambiguous", threadCal.prior ? "prior" : "controls");
+            ledger::join(k, "gapfill_domcal", gaps[gi].contig, -1, gaps[gi].contig, -1, dr.best, ledger::kNA, -1, dr.runnerUp,
+                         static_cast<long long>(bucket[gi].size()), detail, "audit", why, gapKey(gi));
         }
     }
     stats.kmersSkippedInputN = nKmersSkippedInputN.load();

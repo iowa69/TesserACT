@@ -23,6 +23,8 @@
 
 namespace ts {
 
+struct GapFillThreadContext;   // src/gapfill_thread.h
+
 struct GapFillStats {
     size_t gapsSeen = 0;
     size_t gapsClosed = 0;         // replaced with real sequence
@@ -84,6 +86,16 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                        int threads, int k, int flank,
                        const std::vector<uint8_t>* inputAmbiguousReads,
                        const std::vector<uint8_t>* allow, size_t* blocked);
+
+// R2 (TESSERACT_GAPFILL_THREAD_WORD, TESSERACT_GAPFILL_DOMINANCE_CAL; src/gapfill_thread.h): the
+// same, with the assembly's k and its single-copy control windows, which calibrate the thread
+// word floor and the dominance audit. With both flags unset `threadCtx` is never read, and
+// with it null the two rules run on their priors.
+GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& reads,
+                       int threads, int k, int flank,
+                       const std::vector<uint8_t>* inputAmbiguousReads,
+                       const std::vector<uint8_t>* allow, size_t* blocked,
+                       const GapFillThreadContext* threadCtx);
 
 // One entry per read, nonzero where the read has any ambiguous position. Called right after
 // loading and before read correction, the ambiguity bits are exactly the input Ns: the

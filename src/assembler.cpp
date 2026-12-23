@@ -5,11 +5,14 @@
 #include "polish_quality.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <ctime>
+#include <system_error>
 #include <thread>
 #include <cstring>
 #include <unordered_map>
@@ -27,6 +30,7 @@
 #include "envflags.h"
 #include "evaluate.h"
 #include "gapfill.h"
+#include "gapfill_thread.h"
 #include "gap_evidence.h"
 #include "mappolish.h"
 #include "om2_clonal.h"
@@ -45,6 +49,7 @@
 #include "polish.h"
 #include "resolve.h"
 #include "selfcal.h"
+#include "tandem_cert.h"
 #include "read_coverage.h"
 #include "report_graph.h"
 #include "util.h"
@@ -262,6 +267,353 @@ size_t Assembler::rescueLadderContigs(const std::vector<std::string>& reserve,
     return added;
 }
 
+namespace {
+
+// ---- A1 (performance batch A): the gap-close nominator's probe index and read scan -----------
+//
+// nominateGapJoins tests every read pair against a k-mer index of the tip neighbourhoods, at
+// every rung. Until A1 that was one thread, a multiword Kmer rebuilt at every read position and
+// a std::unordered_map<Kmer, ...>: 219 s of a 563 s assembly on a 300x E. coli library, 35.6% of
+// the wall time of the eight-library panel. The three types below make it cheap without changing
+// one nomination or counter (tests/test_gap_nominator_diff.cpp holds the v1.8.0b1 function and
+// compares the two); each says why it is exact.
+
+// A probe k-mer and its reverse complement rolled in one 64-bit word each, for 1 <= k <= 32.
+//
+// Exact against the Kmer statements it replaces (kmer.h). For k <= 32 every Kmer the nominator
+// builds lives in w[0] with w[1..3] == 0: pushBack shifts left by two, ORs the code into w[0]
+// and maskToK clears every bit from 2k up (for k == 32 it leaves w[0] whole and zeroes w[1]);
+// pushFrontRc shifts right by two and ORs the complement at bit 2(k-1) <= 62, which is in w[0].
+// `fwd` and `rc` here are those two w[0] words, updated by the same arithmetic. Kmer::operator<
+// compares w[3], w[2], w[1] first -- all equal, all zero -- and then w[0], and operator== compares
+// the four words, so `fwd == rc`, `rc < fwd` and `fwd < rc ? fwd : rc` give the same answers on
+// the words as on the Kmers, and two canonical Kmers are equal exactly when their words are.
+struct GapProbeRoll64 {
+    using Key = uint64_t;
+    uint64_t fwd = 0, rc = 0;
+    uint64_t mask;
+    int shift;
+    explicit GapProbeRoll64(int k)
+        : mask(k >= 32 ? ~uint64_t{0} : (uint64_t{1} << (2 * k)) - 1), shift(2 * (k - 1)) {}
+    void reset() { fwd = 0; rc = 0; }
+    void push(int c) {
+        fwd = ((fwd << 2) | static_cast<uint64_t>(c & 3)) & mask;
+        rc = (rc >> 2) | (static_cast<uint64_t>(3 - (c & 3)) << shift);
+    }
+    bool palindrome() const { return fwd == rc; }
+    bool rcSmaller() const { return rc < fwd; }
+    Key canonical() const { return fwd < rc ? fwd : rc; }
+    static uint64_t hash(Key x) { return mix64(x); }
+};
+
+// The same window on the multiword Kmer, with the statements the nominator always used. Any
+// probe k outside [1, 32] takes this one, degenerate values included, so they behave as before.
+struct GapProbeRollKmer {
+    using Key = Kmer;
+    Kmer fwd = 0, rc = 0;
+    int k;
+    explicit GapProbeRollKmer(int probeK) : k(probeK) {}
+    void reset() { fwd = 0; rc = 0; }
+    void push(int c) {
+        fwd = pushBack(fwd, c, k);
+        rc = pushFrontRc(rc, c, k);
+    }
+    bool palindrome() const { return fwd == rc; }
+    bool rcSmaller() const { return rc < fwd; }
+    Key canonical() const { return fwd < rc ? fwd : rc; }
+    static uint64_t hash(const Key& x) { return kmerHash(x); }
+};
+
+// An open-addressing map from a probe k-mer to a 64-bit value, with the three operations the
+// nominator used on its std::unordered_map: emplace (insert unless the key is present), find and
+// size. It is never iterated, so nothing depends on where a key lands. It doubles when a new key
+// would take it past half full and has no upper bound. A slot is free while its value is kFree,
+// which the nominator never stores: its values are a tip or a placement, (unitig << 1) | bit with
+// a 32-bit unitig id, or its "ambiguous" marker UINT64_MAX - 1.
+//
+// In front of the table is a one-bit-per-bucket filter, addressed by the high bits of the hash
+// the table addresses by its low bits. emplace sets the bit of every key it stores and seal()
+// rebuilds the filter from the table, so at every moment each key in the table has its bit set:
+// a clear bit proves the key absent and a set bit only sends the lookup on to the table. The
+// filter cannot change an answer, in any order of emplace, seal and find. Until seal() it is 64
+// one-bits, so every lookup goes to the table. seal() sizes it to at least eight buckets per key,
+// which is what keeps a read that lies outside every tip neighbourhood, the common case, out of
+// a table larger than the cache.
+template <class Roll>
+class GapProbeIndex {
+public:
+    using Key = typename Roll::Key;
+    static constexpr uint64_t kFree = UINT64_MAX;
+
+    GapProbeIndex() : slots_(1024, Slot{Key(), kFree}), filter_(1, ~uint64_t{0}), filterShift_(58) {}
+
+    size_t size() const { return size_; }
+
+    // The value held under `key`, after storing `val` there if the key was absent.
+    uint64_t& emplace(const Key& key, uint64_t val, bool& inserted) {
+        const uint64_t h = Roll::hash(key);
+        size_t i = probe(key, h);
+        inserted = slots_[i].val == kFree;
+        if (inserted) {
+            // Only a new key needs room: a key that is already present never grows the table.
+            if ((size_ + 1) * 2 > slots_.size()) {
+                grow();
+                i = probe(key, h);
+            }
+            slots_[i].key = key;
+            slots_[i].val = val;
+            ++size_;
+            const uint64_t f = h >> filterShift_;
+            filter_[f >> 6] |= uint64_t{1} << (f & 63);
+        }
+        return slots_[i].val;
+    }
+
+    // Sizes the filter for the keys now in the table: call it once the table is filled. Lookups
+    // are right without it, and after a later emplace too, because emplace keeps the filter
+    // complete; they are only slower.
+    void seal() {
+        int bits = 10;
+        while (bits < 62 && (size_t{1} << bits) < size_ * 8) ++bits;
+        const int shift = 64 - bits;
+        std::vector<uint64_t> filter((size_t{1} << bits) / 64, 0);
+        for (const Slot& s : slots_) {
+            if (s.val == kFree) continue;
+            const uint64_t f = Roll::hash(s.key) >> shift;
+            filter[f >> 6] |= uint64_t{1} << (f & 63);
+        }
+        filter_.swap(filter);
+        filterShift_ = shift;
+    }
+
+    const uint64_t* find(const Key& key) const {
+        const uint64_t h = Roll::hash(key);
+        const uint64_t f = h >> filterShift_;
+        if (!((filter_[f >> 6] >> (f & 63)) & 1)) return nullptr;
+        const size_t mask = slots_.size() - 1;
+        for (size_t i = static_cast<size_t>(h) & mask;; i = (i + 1) & mask) {
+            if (slots_[i].val == kFree) return nullptr;
+            if (slots_[i].key == key) return &slots_[i].val;
+        }
+    }
+
+private:
+    struct Slot {
+        Key key;
+        uint64_t val;
+    };
+
+    // The slot holding `key` (whose hash is `h`), or the free slot where it belongs. The table
+    // is never more than half full, so the walk ends.
+    size_t probe(const Key& key, uint64_t h) const {
+        const size_t mask = slots_.size() - 1;
+        size_t i = static_cast<size_t>(h) & mask;
+        while (slots_[i].val != kFree && !(slots_[i].key == key)) i = (i + 1) & mask;
+        return i;
+    }
+
+    void grow() {
+        std::vector<Slot> old(slots_.size() * 2, Slot{Key(), kFree});
+        old.swap(slots_);
+        for (const Slot& s : old) {
+            if (s.val != kFree) slots_[probe(s.key, Roll::hash(s.key))] = s;
+        }
+    }
+
+    std::vector<Slot> slots_;        // a power of two
+    size_t size_ = 0;
+    std::vector<uint64_t> filter_;   // one bit per bucket; holds the bit of every key in slots_
+    int filterShift_;
+};
+
+// The index over the tip neighbourhoods and the scan of every read pair against it: the second
+// half of nominateGapJoins, on either window type.
+//
+// The index is built on one thread, in the order it always was. With the fix the result depends
+// only on the set of placements of each k-mer; without it the first writer wins, in tipOf's
+// iteration order, and that order is the unordered_map's own -- so that loop is left as it was.
+//
+// The scan is parallel. What one pair contributes -- one vote for one end-pair, or one strand
+// reject, or nothing -- is a function of that pair's two reads and of `idx` and `tipOf`, which no
+// thread writes during the scan. Every pair is taken by exactly one worker (the shared cursor
+// hands out disjoint blocks). Each worker counts into its own map and its own reject counter, and
+// the totals are sums of those: unsigned addition, modulo 2^32 for a vote count exactly as the
+// serial `++votes[...]` was, so the std::map the nominations are read from holds the same keys
+// and the same counts whatever the thread count and whichever worker took which block.
+template <class Roll>
+std::set<std::pair<uint64_t, uint64_t>> nominateOverTipIndex(
+    const UnitigGraph& g, const SequenceStore& reads,
+    const std::unordered_map<uint64_t, uint64_t>& tipOf, int nomFix, int probeK, uint32_t minVotes,
+    size_t* votedOut, GapNominatorStats& ns, int threads) {
+    std::set<std::pair<uint64_t, uint64_t>> out;
+
+    // A k-mer index over the tip neighbourhood only. A read that lands anywhere else is
+    // invisible, which is how SPAdes restricts attention without a filtering pass.
+    GapProbeIndex<Roll> idx;
+    // Fix: the value is a placement (node << 1) | canonical-is-reverse, indexed over the
+    // neighbourhood nodes in node order; a k-mer seen at two placements is ambiguous.
+    constexpr uint64_t kAmbiguous = UINT64_MAX - 1;
+    if (nomFix) {
+        std::vector<uint32_t> nodesSorted;
+        nodesSorted.reserve(tipOf.size());
+        for (const auto& kv : tipOf) nodesSorted.push_back(static_cast<uint32_t>(kv.first >> 1));
+        std::sort(nodesSorted.begin(), nodesSorted.end());
+        nodesSorted.erase(std::unique(nodesSorted.begin(), nodesSorted.end()), nodesSorted.end());
+        for (uint32_t u : nodesSorted) {
+            const std::string& seq = g.nodes[u].seq;
+            if (static_cast<int>(seq.size()) < probeK) continue;
+            Roll w(probeK);
+            int valid = 0;
+            for (size_t p = 0; p < seq.size(); ++p) {
+                const int c = baseCode(seq[p]);
+                if (c < 0) { valid = 0; w.reset(); continue; }
+                w.push(c);
+                if (++valid < probeK || w.palindrome()) continue;
+                const uint64_t val = (static_cast<uint64_t>(u) << 1) | (w.rcSmaller() ? 1u : 0u);
+                bool inserted = false;
+                uint64_t& held = idx.emplace(w.canonical(), val, inserted);
+                if (!inserted && held != val && held != kAmbiguous) {
+                    held = kAmbiguous;
+                    ++ns.ambiguousKmers;
+                }
+            }
+        }
+    } else
+    for (const auto& kv : tipOf) {
+        const uint32_t u = static_cast<uint32_t>(kv.first >> 1);
+        const std::string& seq = g.nodes[u].seq;
+        if (static_cast<int>(seq.size()) < probeK) continue;
+        Roll w(probeK);
+        int valid = 0;
+        for (size_t p = 0; p < seq.size(); ++p) {
+            const int c = baseCode(seq[p]);
+            if (c < 0) { valid = 0; w.reset(); continue; }
+            w.push(c);
+            if (++valid < probeK) continue;
+            bool inserted = false;
+            idx.emplace(w.canonical(), kv.second, inserted);   // first writer wins
+        }
+    }
+    ns.indexedKmers = idx.size();
+    if (idx.size() == 0) return out;
+    idx.seal();
+
+    auto tipForRead = [&](size_t r, size_t& strandRejects) -> uint64_t {
+        const uint32_t len = reads.length(r);
+        if (static_cast<int>(len) < probeK) return UINT64_MAX;
+        Roll w(probeK);
+        int valid = 0;
+        for (uint32_t p = 0; p < len; ++p) {
+            const int c = reads.baseAt(r, p);
+            if (c < 0) { valid = 0; w.reset(); continue; }
+            w.push(c);
+            if (++valid < probeK) continue;
+            const uint64_t* hit = idx.find(w.canonical());
+            if (!hit) continue;
+            if (!nomFix) return *hit;
+            if (*hit == kAmbiguous) continue;
+            // The read runs toward the node's 3' end when it agrees with the stored strand;
+            // it may vote only for a tip that end faces.
+            const uint32_t node = static_cast<uint32_t>(*hit >> 1);
+            const bool readReverse = (w.rcSmaller() ? 1u : 0u) != (*hit & 1);
+            auto t = tipOf.find((static_cast<uint64_t>(node) << 1) | (readReverse ? 0u : 1u));
+            if (t == tipOf.end()) { ++strandRejects; return UINT64_MAX; }
+            return t->second;
+        }
+        return UINT64_MAX;
+    };
+
+    using VoteMap = std::map<std::pair<uint64_t, uint64_t>, uint32_t>;
+    const size_t pairs = reads.pairCount();
+    size_t nt = threads > 0 ? static_cast<size_t>(threads) : 1;
+    // Blocks small enough that every worker gets several, on a handful of pairs too.
+    const size_t block = std::min<size_t>(4096, std::max<size_t>(1, pairs / (nt * 16)));
+    const size_t blocks = pairs / block + (pairs % block ? 1 : 0);
+    if (nt > blocks) nt = blocks;
+    if (nt < 1) nt = 1;
+    std::vector<VoteMap> workerVotes(nt);
+    std::vector<size_t> workerRejects(nt, 0);
+    std::vector<std::exception_ptr> workerError(nt);
+    std::atomic<size_t> next{0};
+    auto scan = [&](size_t t) {
+        VoteMap votes;
+        size_t strandRejects = 0;
+        for (;;) {
+            const size_t begin = next.fetch_add(block, std::memory_order_relaxed);
+            if (begin >= pairs) break;
+            const size_t end = std::min(begin + block, pairs);
+            for (size_t p = begin; p < end; ++p) {
+                const uint64_t a = tipForRead(p * 2, strandRejects);
+                if (a == UINT64_MAX) continue;
+                const uint64_t b = tipForRead(p * 2 + 1, strandRejects);
+                if (b == UINT64_MAX || b == a) continue;
+                if ((a >> 1) == (b >> 1)) continue;            // same unitig
+                ++votes[{std::min(a, b), std::max(a, b)}];
+            }
+        }
+        workerVotes[t].swap(votes);
+        workerRejects[t] = strandRejects;
+    };
+    // An exception in a worker (std::bad_alloc from a vote-map node) reaches the caller as it
+    // did when the scan was one loop: the worker keeps it, every thread is joined, and it is
+    // rethrown below. abandon() moves the cursor to the end, which stops the other workers at
+    // their next block. It can only skip blocks, and it is called only on a path that ends in a
+    // throw, so a scan with skipped blocks never returns a result.
+    auto abandon = [&]() noexcept { next.store(pairs, std::memory_order_relaxed); };
+    auto worker = [&](size_t t) noexcept {
+        try {
+            scan(t);
+        } catch (...) {
+            workerError[t] = std::current_exception();
+            if (!workerError[t]) std::terminate();   // nothing to rethrow: not a C++ exception
+            abandon();
+        }
+    };
+    {
+        // The calling thread is worker 0. A thread that cannot be started is not needed: the
+        // workers that did start take every block. The threads are joined on every way out of
+        // this scope, so no exception can leave it past a running thread.
+        std::vector<std::thread> pool;
+        pool.reserve(nt - 1);
+        struct JoinOnExit {
+            std::vector<std::thread>& started;
+            ~JoinOnExit() {
+                for (std::thread& th : started) th.join();
+            }
+        } joinOnExit{pool};
+        for (size_t t = 1; t < nt; ++t) {
+            try {
+                pool.emplace_back(worker, t);
+            } catch (const std::system_error&) {
+                break;
+            } catch (...) {
+                abandon();
+                throw;
+            }
+        }
+        worker(0);
+    }
+    for (const std::exception_ptr& e : workerError) {
+        if (e) std::rethrow_exception(e);
+    }
+
+    VoteMap votes;
+    votes.swap(workerVotes[0]);
+    size_t strandRejects = workerRejects[0];
+    for (size_t t = 1; t < nt; ++t) {
+        for (const auto& kv : workerVotes[t]) votes[kv.first] += kv.second;
+        strandRejects += workerRejects[t];
+    }
+    for (const auto& kv : votes) {
+        if (kv.second >= minVotes) out.insert(kv.first);
+    }
+    if (votedOut) *votedOut = votes.size();
+    ns.strandRejects = strandRejects;
+    return out;
+}
+
+}  // namespace
+
 // Paired-read nomination for gap closing.
 //
 // SPAdes will not bridge two dead ends on sequence alone. Every join must also be
@@ -288,11 +640,14 @@ size_t Assembler::rescueLadderContigs(const std::vector<std::string>& reserve,
 // l.toEnd (as in SPAdes' OutTipMap and nominateOrientedGapJoins), and a read hit selects
 // the tip its strand points to; a k-mer placed at two node/strand positions is ambiguous.
 // With the flag unset the legacy statements run unchanged.
+//
+// A1: `threads` workers scan the read pairs (nominateOverTipIndex above). The nominations, the
+// voted count and every GapNominatorStats field are the same for every thread count.
 std::set<std::pair<uint64_t, uint64_t>> nominateGapJoins(const UnitigGraph& g,
                                                          const SequenceStore& reads,
                                                          size_t maxDistToTip, int probeK,
                                                          uint32_t minVotes, size_t* votedOut,
-                                                         GapNominatorStats* statsOut) {
+                                                         GapNominatorStats* statsOut, int threads) {
     const int nomFix = fixflags::fixLevel("TESSERACT_FIX_GAP_NOMINATOR");
     GapNominatorStats localStats;
     GapNominatorStats& ns = statsOut ? *statsOut : localStats;
@@ -347,99 +702,15 @@ std::set<std::pair<uint64_t, uint64_t>> nominateGapJoins(const UnitigGraph& g,
     ns.walked = tipOf.size();
     if (tipOf.size() < 2) return out;
 
-    // A k-mer index over the tip neighbourhood only. A read that lands anywhere else is
-    // invisible, which is how SPAdes restricts attention without a filtering pass.
-    std::unordered_map<Kmer, uint64_t, KmerHasher> idx;
-    // Fix: the value is a placement (node << 1) | canonical-is-reverse, indexed over the
-    // neighbourhood nodes in node order; a k-mer seen at two placements is ambiguous.
-    constexpr uint64_t kAmbiguous = UINT64_MAX - 1;
-    if (nomFix) {
-        std::vector<uint32_t> nodesSorted;
-        nodesSorted.reserve(tipOf.size());
-        for (const auto& kv : tipOf) nodesSorted.push_back(static_cast<uint32_t>(kv.first >> 1));
-        std::sort(nodesSorted.begin(), nodesSorted.end());
-        nodesSorted.erase(std::unique(nodesSorted.begin(), nodesSorted.end()), nodesSorted.end());
-        for (uint32_t u : nodesSorted) {
-            const std::string& seq = g.nodes[u].seq;
-            if (static_cast<int>(seq.size()) < probeK) continue;
-            Kmer fwd = 0, rc = 0;
-            int valid = 0;
-            for (size_t p = 0; p < seq.size(); ++p) {
-                const int c = baseCode(seq[p]);
-                if (c < 0) { valid = 0; fwd = 0; rc = 0; continue; }
-                fwd = pushBack(fwd, c, probeK);
-                rc = pushFrontRc(rc, c, probeK);
-                if (++valid < probeK || fwd == rc) continue;
-                const uint64_t val = (static_cast<uint64_t>(u) << 1) | (rc < fwd ? 1u : 0u);
-                auto ins = idx.emplace(fwd < rc ? fwd : rc, val);
-                if (!ins.second && ins.first->second != val && ins.first->second != kAmbiguous) {
-                    ins.first->second = kAmbiguous;
-                    ++ns.ambiguousKmers;
-                }
-            }
-        }
-    } else
-    for (const auto& kv : tipOf) {
-        const uint32_t u = static_cast<uint32_t>(kv.first >> 1);
-        const std::string& seq = g.nodes[u].seq;
-        if (static_cast<int>(seq.size()) < probeK) continue;
-        Kmer fwd = 0, rc = 0;
-        int valid = 0;
-        for (size_t p = 0; p < seq.size(); ++p) {
-            const int c = baseCode(seq[p]);
-            if (c < 0) { valid = 0; fwd = 0; rc = 0; continue; }
-            fwd = pushBack(fwd, c, probeK);
-            rc = pushFrontRc(rc, c, probeK);
-            if (++valid < probeK) continue;
-            idx.emplace(fwd < rc ? fwd : rc, kv.second);   // first writer wins
-        }
+    // A1: the index over these neighbourhoods and the scan of the read pairs against it are in
+    // nominateOverTipIndex. A probe k that fits one 64-bit word (31 at both call sites) rolls
+    // there; any other value keeps the multiword Kmer.
+    if (probeK >= 1 && probeK <= 32) {
+        return nominateOverTipIndex<GapProbeRoll64>(g, reads, tipOf, nomFix, probeK, minVotes,
+                                                    votedOut, ns, threads);
     }
-    ns.indexedKmers = idx.size();
-    if (idx.empty()) return out;
-
-    size_t strandRejects = 0;
-    auto tipForRead = [&](size_t r) -> uint64_t {
-        const uint32_t len = reads.length(r);
-        if (static_cast<int>(len) < probeK) return UINT64_MAX;
-        Kmer fwd = 0, rc = 0;
-        int valid = 0;
-        for (uint32_t p = 0; p < len; ++p) {
-            const int c = reads.baseAt(r, p);
-            if (c < 0) { valid = 0; fwd = 0; rc = 0; continue; }
-            fwd = pushBack(fwd, c, probeK);
-            rc = pushFrontRc(rc, c, probeK);
-            if (++valid < probeK) continue;
-            auto it = idx.find(fwd < rc ? fwd : rc);
-            if (it == idx.end()) continue;
-            if (!nomFix) return it->second;
-            if (it->second == kAmbiguous) continue;
-            // The read runs toward the node's 3' end when it agrees with the stored strand;
-            // it may vote only for a tip that end faces.
-            const uint32_t node = static_cast<uint32_t>(it->second >> 1);
-            const bool readReverse = ((rc < fwd) ? 1u : 0u) != (it->second & 1);
-            auto t = tipOf.find((static_cast<uint64_t>(node) << 1) | (readReverse ? 0u : 1u));
-            if (t == tipOf.end()) { ++strandRejects; return UINT64_MAX; }
-            return t->second;
-        }
-        return UINT64_MAX;
-    };
-
-    std::map<std::pair<uint64_t, uint64_t>, uint32_t> votes;
-    const size_t pairs = reads.pairCount();
-    for (size_t p = 0; p < pairs; ++p) {
-        const uint64_t a = tipForRead(p * 2);
-        if (a == UINT64_MAX) continue;
-        const uint64_t b = tipForRead(p * 2 + 1);
-        if (b == UINT64_MAX || b == a) continue;
-        if ((a >> 1) == (b >> 1)) continue;            // same unitig
-        ++votes[{std::min(a, b), std::max(a, b)}];
-    }
-    for (const auto& kv : votes) {
-        if (kv.second >= minVotes) out.insert(kv.first);
-    }
-    if (votedOut) *votedOut = votes.size();
-    ns.strandRejects = strandRejects;
-    return out;
+    return nominateOverTipIndex<GapProbeRollKmer>(g, reads, tipOf, nomFix, probeK, minVotes,
+                                                  votedOut, ns, threads);
 }
 
 namespace {
@@ -924,7 +1195,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
             GapNominatorStats nomStats;
             nomStats.fix = fixflags::fixLevel("TESSERACT_FIX_GAP_NOMINATOR");
             const std::set<std::pair<uint64_t, uint64_t>> nom =
-                nominateGapJoins(graph, reads_, 5000, 31, votes, &voted, &nomStats);
+                nominateGapJoins(graph, reads_, 5000, 31, votes, &voted, &nomStats, opt_.threads);
             const size_t closed = graph.closeGapsByOverlap(
                 minInt, &nom, &tested, env::on("TESSERACT_GAP_SEQUENCE_COMPETITION", false),
                 0 /* exact overlaps only: every error tip of a raw graph is a stub */,
@@ -996,7 +1267,8 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
         nomStats.fix = fixflags::fixLevel("TESSERACT_FIX_GAP_NOMINATOR");
         if (kGapCloseVotes > 0) {
             const std::set<std::pair<uint64_t, uint64_t>> nom =
-                nominateGapJoins(graph, reads_, 5000, 31, kGapCloseVotes, &voted, &nomStats);
+                nominateGapJoins(graph, reads_, 5000, 31, kGapCloseVotes, &voted, &nomStats,
+                                 opt_.threads);
             nominated = nom.size();
             closed = graph.closeGapsByOverlap(kGapCloseMinInt, &nom, &tested, gapSequenceCompetition,
                                               kGapCloseStub, kGapCloseStubMin, &stubClosed);
@@ -1880,7 +2152,32 @@ bool Assembler::run(std::string& error) {
         std::vector<uint8_t> om2Allow;
         size_t om2Blocked = 0;
         const bool om2Mask = om2seam && om2seam->beforeCloseGaps(seqs, om2Allow);
-        const GapFillStats gs = om2Mask
+        // R2 (TESSERACT_GAPFILL_THREAD_WORD, TESSERACT_GAPFILL_DOMINANCE_CAL; src/gapfill_thread.h):
+        // the gap filler gets the graph's k and the library's control windows -- single-copy
+        // unitig sequence by depth alone (within 0.5-1.5 of the single-copy depth), spread
+        // evenly as tandem::controlSlots() does. Not the tandem certificate's own slots: that
+        // filter also asks for anchorable(), so its look-through and repeat guards do not
+        // apply here. Built only when one of the two flags is set.
+        GapFillThreadContext gapThreadCtx;
+        const bool gapThreadOn = env::integer("TESSERACT_GAPFILL_THREAD_WORD", 0) != 0 ||
+                                 env::integer("TESSERACT_GAPFILL_DOMINANCE_CAL", 0) != 0;
+        if (gapThreadOn) {
+            gapThreadCtx.assemblyK = graph.k();
+            const double single = report_.resolveRun && report_.resolve.theta > 0 ? report_.resolve.theta : graph.medianCoverage();
+            const size_t window = 2 * 300 + static_cast<size_t>(gapthread::kMaxVirtualGap);
+            std::vector<uint8_t> singleCopy(graph.nodes.size(), 0);
+            if (single > 0)
+                for (size_t u = 0; u < graph.nodes.size(); ++u)
+                    singleCopy[u] = !graph.nodes[u].deleted && graph.nodes[u].coverage >= 0.5 * single &&
+                                    graph.nodes[u].coverage <= 1.5 * single;
+            for (const auto& slot : tandem::controlSlots(graph, singleCopy, window, gapthread::kControlSlots))
+                gapThreadCtx.controls.push_back(graph.nodes[slot.first].seq.substr(slot.second, window));
+        }
+        const GapFillStats gs = gapThreadOn
+            ? closeGaps(seqs, reads_, opt_.threads, 31, 300,
+                        inputAmbiguousReads.empty() ? nullptr : &inputAmbiguousReads,
+                        om2Mask ? &om2Allow : nullptr, om2Mask ? &om2Blocked : nullptr, &gapThreadCtx)
+            : om2Mask
             ? closeGaps(seqs, reads_, opt_.threads, 31, 300,
                         inputAmbiguousReads.empty() ? nullptr : &inputAmbiguousReads, &om2Allow, &om2Blocked)
             : closeGaps(seqs, reads_, opt_.threads, 31, 300,
