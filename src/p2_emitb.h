@@ -78,6 +78,7 @@ struct EmitBRecords {
     std::string outDir;
     const std::vector<std::string>* seqs = nullptr;    // contigs.fasta records, final
     const std::vector<std::string>* names = nullptr;
+    std::vector<std::string> shortPieces;               // graph pieces written behind them (short_pieces.h)
     std::vector<double> covs;
     const SequenceStore* reads = nullptr;
     InsertModel insert;

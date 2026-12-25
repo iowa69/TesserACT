@@ -89,7 +89,7 @@ for e in "TESSERACT_MIN_FALLBACK_DEST=1e9" "TESSERACT_MIN_FALLBACK_DEST=abc" \
          "TESSERACT_SPADES_RR_SUPPORT_RATIO=1.5" "TESSERACT_EC_ALL_LINKS=yes" "TESSERACT_LEDGER=2" \
          "TESSERACT_EVALUATE=true" "TESSERACT_LINKAGE_VETO=2" "TESSERACT_ARM_CORE=yes" \
          "TESSERACT_SELFCAL=2" "TESSERACT_STRAND_BUBBLES=yes" "TESSERACT_STRAND_FLOOR=1.5" "TESSERACT_STRAND_CAP=abc" \
-         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes" "TESSERACT_ONE_PLACE=3" "TESSERACT_ONE_PLACE=on" "TESSERACT_SHORT_PIECES=2" "TESSERACT_THIN_ORGANISM=2" \
+         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes" "TESSERACT_ONE_PLACE=3" "TESSERACT_ONE_PLACE=on" "TESSERACT_END_SOLVER=3" "TESSERACT_END_SOLVER=on" "TESSERACT_SHORT_PIECES=2" "TESSERACT_THIN_ORGANISM=2" "TESSERACT_LABEL_READS_ONLY=2" "TESSERACT_REPLICON_TRUE_DEPTH=on" \
          "TESSERACT_ROUTE_SOLVER=3" "TESSERACT_ROUTE_SOLVER=on" "TESSERACT_ROUTE_LADDER=3"; do
   d="$TMP/e$(printf '%s' "$e" | tr -c 'A-Za-z0-9' '_')"; mkdir -p "$d"
   env "$e" "$BIN" -1 "$R1" -2 "$R2" -o "$d" -t 4 > "$d.log" 2>&1; rc=$?
@@ -97,6 +97,21 @@ for e in "TESSERACT_MIN_FALLBACK_DEST=1e9" "TESSERACT_MIN_FALLBACK_DEST=abc" \
   elif grep -q "^error: ${e%%=*}='" "$d.log"; then ok "reject env $e"
   else bad "reject env $e" "exit 2 without naming the flag"; fi
 done
+# The solver for contig ends, one of the alpha rules: unset is the same run as 1. 0 says nothing; 2 writes to the log alone and
+# leaves every sequence, table and graph as 0 has it; 1 says what it wrote.
+for v in none 0 2 1; do
+  mkdir -p "$TMP/ends$v"
+  if [ "$v" = none ]; then "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/ends$v" -t 4 > "$TMP/ends$v.log" 2>&1
+  else TESSERACT_END_SOLVER=$v "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/ends$v" -t 4 > "$TMP/ends$v.log" 2>&1; fi
+done
+if [ -s "$TMP/ends0/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/ends0" "$TMP/ends2" \
+   && ! grep -q "^\[end-solver\]" "$TMP/ends0.log" && grep -q "^\[end-solver\] mode=2 contigs=" "$TMP/ends2.log"; then
+  ok "TESSERACT_END_SOLVER: 0 is silent, 2 only logs"
+else bad "TESSERACT_END_SOLVER" "2 changed a file, or the log is not as it should be"; fi
+if [ -s "$TMP/ends1/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/endsnone" "$TMP/ends1" \
+   && grep -q "^\[end-solver\] mode=1 contigs=" "$TMP/endsnone.log" && grep -q "^\[end-solver\] written joins=" "$TMP/ends1.log"; then
+  ok "TESSERACT_END_SOLVER: 1 acts, and is what a run without the switch does"
+else bad "TESSERACT_END_SOLVER" "1 failed, did not say what it wrote, or differs from the default"; fi
 # ...and a valid configuration (the K2 arm) is accepted and recorded with parsed values.
 # 1.4.0: FIXES, PREFIX_MIN_BODY and DROPOUT_BRIDGE are on by default, so the K2 arm now also
 # names their 1.3.0 values (RELEASE_PLAN 1.4.0 step 4d).

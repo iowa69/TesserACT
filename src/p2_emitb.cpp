@@ -92,6 +92,7 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
     if (o.selfQa) {
         sqa.reset(new SelfQa);
         sqa->prepare(*in.seqs, *in.names, {std::string(kPhiX174)});
+        sqa->alsoWritten(in.shortPieces);
         sinks.sampled = &sqa->table();
         sinks.sampleS = kSqaSample;
     }

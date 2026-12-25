@@ -9,6 +9,7 @@
 #include "test_v3_resolve_util.h"
 #include "test_env.h"
 #include "one_place.h"
+#include "record_book.h"
 
 #include <algorithm>
 #include <set>
@@ -16,6 +17,7 @@
 using namespace v3r;
 using namespace ts;
 using oneplace::Join;
+using book::Book;
 
 namespace {
 
@@ -55,58 +57,6 @@ void sequence(Reads& r, const std::string& genome, double depth, unsigned seed, 
 bool inside(const std::string& s, const std::string& genome) {
     return genome.find(s) != std::string::npos || genome.find(rc(s)) != std::string::npos;
 }
-
-// One scaffold per contig, as the assembler would hold them.
-struct Book {
-    std::vector<EmitPiece> pieces;
-    std::vector<std::string> scaffolds, tags, judged;
-    std::vector<double> covs;
-    std::vector<GfaPath> paths;
-    std::vector<size_t> blocks;
-    std::vector<int> phases;
-    std::vector<certainty::Site> uncertain;
-    p2::RecordStageResult stage;
-    oneplace::Records rec;
-    explicit Book(std::vector<std::string> s) : scaffolds(std::move(s)) {
-        tags.assign(scaffolds.size(), "_chr");
-        covs.assign(scaffolds.size(), 30);
-        paths.resize(scaffolds.size());
-        blocks.assign(scaffolds.size(), 0);
-        phases.assign(scaffolds.size(), 1);
-        judged = scaffolds;
-        pieces = splitAtGaps(scaffolds, tags, covs);
-        for (size_t i = 0; i < pieces.size(); ++i) { p2::RecordRow r; r.piece = i; r.lenBefore = r.lenAfter = pieces[i].seq.size(); stage.rows.push_back(r); }
-        rec.pieces = &pieces; rec.scaffolds = &scaffolds; rec.tags = &tags; rec.covs = &covs; rec.paths = &paths;
-        rec.blocks = &blocks; rec.phases = &phases; rec.recordStage = &stage; rec.uncertain = &uncertain; rec.judged = &judged;
-    }
-    std::vector<std::string> texts() const { std::vector<std::string> t; for (const EmitPiece& p : pieces) if (!p.drop) t.push_back(p.seq); return t; }
-    // Every table must speak of the same bases.
-    bool sound(std::string* why = nullptr) const {
-        auto no = [&](const std::string& w) { if (why) *why = w; return false; };
-        const size_t n = scaffolds.size();
-        if (tags.size() != n || covs.size() != n || paths.size() != n || blocks.size() != n || phases.size() != n || judged.size() != n) return no("sizes");
-        size_t last = 0, end = 0, ordinal = 0, written = 0;
-        for (size_t i = 0; i < pieces.size(); ++i) {
-            const EmitPiece& p = pieces[i];
-            if (p.scaffold >= n || p.scaffold < last || (i == 0 && p.scaffold != 0) || p.scaffold > last + 1) return no("order of pieces");
-            if (p.scaffold != last) { if (end != scaffolds[last].size()) return no("end of scaffold"); end = 0; ordinal = 0; }
-            last = p.scaffold;
-            if (p.ordinal != ordinal++) return no("ordinal");
-            const std::string whole = p.cutFrontSeq + p.seq + p.cutBackSeq;
-            if (p.objBegin < end || p.objEnd != p.objBegin + whole.size() || p.objEnd > scaffolds[last].size()) return no("interval");
-            if (scaffolds[last].compare(p.objBegin, whole.size(), whole) != 0) return no("bases of a piece");
-            for (size_t b = end; b < p.objBegin; ++b) if (scaffolds[last][b] != 'N') return no("gap");
-            end = p.objEnd;
-            if (p.tag != tags[last]) return no("tag");
-            written += !p.drop;
-        }
-        if (last + 1 != n || end != scaffolds[last].size()) return no("last scaffold");
-        if (stage.rows.size() != written) return no("rows");
-        for (const p2::RecordRow& r : stage.rows) if (r.piece >= pieces.size() || pieces[r.piece].drop || r.lenAfter != pieces[r.piece].seq.size()) return no("row");
-        for (size_t s = 0; s + 1 < n; ++s) if (blocks[s] > blocks[s + 1]) return no("order of blocks");
-        return true;
-    }
-};
 
 struct Case { size_t made = 0, wrong = 0, contigs = 0; std::vector<Join> joins; std::string idle; std::vector<std::string> out; };
 
@@ -466,6 +416,28 @@ void reviewed() {
         for (int i = 3; i < 40; i += 6) wrong[i] = other(wrong[i]);
         expect(look(wrong, first, t, rows, same) == 1 && same, "a stretch with many wrong bases: the join is refused, the tables stay" + how);
     }
+    // a join of the solver for ends: the letters it leaves open itself are no reason to refuse it, letters that the reads contradict are
+    auto weighed = [&](std::string middle, const std::string& open, oneplace::Road road, std::string& written) {
+        Book k({a, rc(b)});
+        Join j = join(0, 3, 40, middle);
+        for (size_t i = 0; i < 40; ++i) if (open[i] == 'N') j.junction[static_cast<size_t>(j.cut) + i] = 'N';
+        j.road = road;
+        const oneplace::Applied w = oneplace::apply({j}, k.rec);
+        std::vector<certainty::Site> fresh;
+        certainty::run(k.scaffolds, lib, 2, 1, fresh);
+        oneplace::Review v;
+        const size_t refused = oneplace::review(w, k.rec, fresh, 500, 1e-4, v).size();
+        written = k.pieces[0].seq;
+        certainty::applyMask(written, "x", k.judged, k.uncertain, 0, 0, nullptr);
+        return refused;
+    };
+    std::string open(40, 'A'), t, want = g, wrong = right;
+    for (const size_t i : {5u, 17u, 18u, 30u}) { open[i] = 'N'; want[15000 + i] = 'N'; }
+    expect(weighed(right, open, oneplace::Road::Ends, t) == 0 && (t == want || t == rc(want)), "the solver's join with four open letters is written, and they are N");
+    expect(weighed(right, open, oneplace::Road::Read, t) == 1, "the same from a read is refused");
+    for (int i = 3; i < 40; i += 6) wrong[static_cast<size_t>(i)] = other(wrong[static_cast<size_t>(i)]);
+    expect(weighed(wrong, std::string(40, 'A'), oneplace::Road::Ends, t) == 1, "the solver's join with a text that the reads contradict is refused");
+
     // the whole stage: with the judgement and without, right joins are the same; without it nothing is listed
     const auto all = [&](const char* judge) {
         setenv("TESSERACT_BASE_CERTAINTY", judge, 1);

@@ -13,6 +13,8 @@
 
 namespace ts {
 
+class LabelDepth;
+
 // One resolved contig expressed as a walk over oriented unitigs.
 struct GfaPath {
     std::string name;
@@ -21,9 +23,10 @@ struct GfaPath {
 };
 
 // Writes `path` in GFA1. Returns false and fills `error` on I/O failure.
-// `segmentCount` and `linkCount` receive what was emitted.
+// `segmentCount` and `linkCount` receive what was emitted. `label` turns the depth of a node into the one
+// that dp:f: shows (label_depth.h); without it the node's own is written.
 bool writeGfa(const std::string& path, const UnitigGraph& g,
               const std::vector<GfaPath>& paths, size_t& segmentCount, size_t& linkCount,
-              std::string& error);
+              std::string& error, const LabelDepth* label = nullptr);
 
 }  // namespace ts

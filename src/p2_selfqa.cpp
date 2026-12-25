@@ -37,9 +37,10 @@ void SelfQa::prepare(const std::vector<std::string>& records, const std::vector<
                      const std::vector<std::string>& spike) {
     recs_.clear();
     names_.clear();
+    short_.clear();
     asmPos_ = asmBases_ = 0;
     for (size_t i = 0; i < records.size(); ++i) {
-        if (records[i].size() < kSqaMinRecord) continue;
+        if (records[i].size() < kSqaMinRecord) { addShort(records[i]); continue; }
         recs_.push_back(&records[i]);
         names_.push_back(i < names.size() ? names[i] : std::string("record_") + std::to_string(i + 1));
         asmBases_ += records[i].size();
@@ -56,6 +57,16 @@ void SelfQa::prepare(const std::vector<std::string>& records, const std::vector<
         });
     std::sort(spike_.begin(), spike_.end());
     spike_.erase(std::unique(spike_.begin(), spike_.end()), spike_.end());
+}
+
+void SelfQa::addShort(const std::string& s) {
+    forEachCanon31(s.data(), s.size(), [&](size_t, uint64_t c) { if (sqaSampled(c, kSqaSample)) short_.push_back(c); });
+}
+
+void SelfQa::alsoWritten(const std::vector<std::string>& pieces) {
+    for (const std::string& s : pieces) addShort(s);
+    std::sort(short_.begin(), short_.end());
+    short_.erase(std::unique(short_.begin(), short_.end()), short_.end());
 }
 
 SelfQaResult SelfQa::finish(uint64_t reads, uint64_t readBases) const {
@@ -102,8 +113,10 @@ SelfQaResult SelfQa::finish(uint64_t reads, uint64_t readBases) const {
             while (!(x >= kEdges[b] && x < kEdges[b + 1])) ++b;
             ++r.solid;
             ++r.solidBin[b];
-            if (!a && x >= 3) r.missingHi.push_back({key, c});
-            if (a) ++r.solidFound; else ++r.missBin[b];
+            const bool held = a || std::binary_search(short_.begin(), short_.end(), key);
+            if (!held && x >= 3) r.missingHi.push_back({key, c});
+            if (held) ++r.solidFound; else ++r.missBin[b];
+            if (held && !a && b == kSqaBins - 1) ++r.shortHi;
         }
     });
     r.completeness = r.solid ? static_cast<double>(r.solidFound) / static_cast<double>(r.solid) : 0;
@@ -184,6 +197,7 @@ std::string selfQaSummaryTsv(const SelfQaResult& r) {
     }
     kv("asm_bases_ge_minlen", u(r.asmBases));
     kv("lost_replicon_alarm", r.alarm ? "1" : "0");
+    kv("short_only_bp_est_gt10x", u(r.shortOnlyBpEst()));
     return o;
 }
 
@@ -250,6 +264,7 @@ std::string selfQaJson(const SelfQaResult& r) {
         JsonObj a;
         a.str("rule", "missing_bp_est_gt10x >= 1000 (EVAL_PLAN_P2 L-SQA-b, kqa flag A)");
         a.u("missing_bp_est_gt10x", r.missingBpEst(kSqaBins - 1));
+        a.u("short_only_bp_est_gt10x", r.shortOnlyBpEst());
         a.u("missing_bp_est_3_10x", r.missingBpEst(kSqaBins - 2));
         a.b("fired", r.alarm);
         o.raw("lost_replicon_alarm", a.done());

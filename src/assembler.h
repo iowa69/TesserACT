@@ -7,6 +7,7 @@
 #include "ladder_learn.h"
 #include "defaults.h"
 #include "graph.h"
+#include "label_depth.h"
 #include "libqc.h"
 #include "mappolish.h"
 #include "organism_join.h"
@@ -202,6 +203,7 @@ private:
     weakk::ErrorRates weakErrorRates_;   // per base, from the uncorrected reads (weak_kmer.h)
     int baseK_ = 0;
     int finalK_ = 0;   // largest k in the ladder, set before the loop
+    LabelDepth labelDepth_;   // the depth to print beside a sequence (label_depth.h); no step of the assembly reads it, but the launcher reads the log
     std::vector<knots::Road> roads_;     // TESSERACT_ROUTE_LADDER: walks agreed on at earlier steps (route_knots.h)
     knots::Result askKnots(const UnitigGraph& graph) const;
     // ---- v1.8 WP-G ----

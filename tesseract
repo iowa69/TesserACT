@@ -17,7 +17,7 @@
 #                 that has a model, the summary says so -- it never applies the model by itself.
 set -uo pipefail
 
-VERSION="1.9.0b1"
+VERSION="1.9.1b1"
 # Where this script really lives, following symlinks without GNU readlink -f (macOS).
 src="${BASH_SOURCE[0]}"
 while [ -h "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case "$src" in /*) ;; *) src="$d/$src" ;; esac; done
@@ -556,11 +556,14 @@ check_dir() {   # $1 = assembly dir, $2 = label, $3 = assembler exit status
     printf '%s' "$js" | grep -q '"version"' || pf FAIL "report.json" "unreadable"
     local ncirc nlin spike q="$d/p2_self_qa.tsv"
     if [ -s "$q" ]; then
-        local comp qv alarm lost
+        local comp qv alarm lost crumbs
         comp=$(awk -F'\t' '$1=="completeness"{print $2}' "$q"); qv=$(awk -F'\t' '$1=="qv_read0"{print $2}' "$q")
         alarm=$(awk -F'\t' '$1=="lost_replicon_alarm"{print $2}' "$q"); lost=$(awk -F'\t' '$1=="missing_bp_est_gt10x"{print $2}' "$q")
+        crumbs=$(awk -F'\t' '$1=="short_only_bp_est_gt10x"{print $2}' "$q")
         if [ "$alarm" = 1 ]; then
             pf WARN "self-check" "k-mer completeness ${comp}, QV ${qv}; about $(awk -v b="${lost:-0}" 'BEGIN{printf "%.1f", b/1000}') kb of sequence seen in the reads at >10x genome depth is not in the assembly (a small high-copy plasmid, rRNA or IS copies); see p2_self_qa.missing_hi.tsv"
+        elif [ "${crumbs:-0}" -ge 1000 ]; then
+            pf WARN "self-check" "k-mer completeness ${comp}, QV ${qv}; nothing is missing, but about $(awk -v b="$crumbs" 'BEGIN{printf "%.1f", b/1000}') kb of sequence at >10x genome depth stands only in pieces under 500 bases: copies of a repeat, or a small plasmid that did not assemble"
         else
             pf OK "self-check" "k-mer completeness ${comp}, QV ${qv}; no high-copy sequence lost"
         fi

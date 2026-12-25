@@ -1,4 +1,5 @@
 #include "gfa.h"
+#include "label_depth.h"
 
 #include <cstdio>
 #include <string>
@@ -17,7 +18,7 @@ inline char entrySign(int toEnd) { return toEnd == 0 ? '+' : '-'; }
 
 bool writeGfa(const std::string& path, const UnitigGraph& g,
               const std::vector<GfaPath>& paths, size_t& segmentCount, size_t& linkCount,
-              std::string& error) {
+              std::string& error, const LabelDepth* label) {
     segmentCount = 0;
     linkCount = 0;
 
@@ -35,7 +36,7 @@ bool writeGfa(const std::string& path, const UnitigGraph& g,
         live[u] = 1;
         const Unitig& n = g.nodes[u];
         std::fprintf(f, "S\t%u\t%s\tLN:i:%zu\tdp:f:%.4f\n",
-                     u, n.seq.c_str(), n.seq.size(), n.coverage);
+                     u, n.seq.c_str(), n.seq.size(), label ? (*label)(n.seq, n.coverage) : n.coverage);
         ++segmentCount;
     }
 

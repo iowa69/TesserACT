@@ -16,6 +16,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -30,7 +31,7 @@ namespace oneplace {
 int mode() { return static_cast<int>(env::integer("TESSERACT_ONE_PLACE", 0)); }
 
 const char* roadName(Road r) {
-    return r == Road::Graph ? "graph" : r == Road::Scrap ? "graph*" : r == Road::Overlap ? "overlap" : "read";
+    return r == Road::Graph ? "graph" : r == Road::Scrap ? "graph*" : r == Road::Overlap ? "overlap" : r == Road::Ends ? "ends" : "read";
 }
 
 Graph fromUnitigs(const UnitigGraph& g) {
@@ -1783,6 +1784,20 @@ private:
     std::unique_ptr<ReadFile> a_, b_;
 };
 
+}  // namespace
+
+PairSource readPairs(const std::vector<certainty::Library>& libraries) {
+    const auto files = std::make_shared<PairFiles>(libraries);
+    if (!files->any()) return {};
+    return [files](Pair& p) {
+        if (files->next(p)) return true;
+        if (files->bad) throw std::runtime_error("a read file could not be read");
+        return false;
+    };
+}
+
+namespace {
+
 std::vector<uint64_t> turnedWalk(std::vector<uint64_t> w) {
     std::reverse(w.begin(), w.end());
     for (uint64_t& u : w) u ^= 1;
@@ -1812,7 +1827,7 @@ std::vector<uint64_t> follow(std::vector<uint64_t> walk, size_t at, const std::s
     return walk;
 }
 
-struct Seam { const Join* j; bool turned; size_t at; };       // junction[cut, cut + |gap|) stands at `at` of the record
+struct Seam { const Join* j; bool turned; size_t at; };       // junction[cut, cut + bases()) stands at `at` of the record
 struct Member { size_t piece; int sign; long shift, from, to; };   // its bases [from, to) stand at sign * base + shift
 struct Element {                                              // one contig after joining, or a piece that is not written
     EmitPiece rec;
@@ -1828,7 +1843,7 @@ void turnElement(Element& e) {
     e.rec.cutBackSeq = turned(e.rec.cutBackSeq);
     e.rec.walk = turnedWalk(std::move(e.rec.walk));
     for (Seam& s : e.seams) {
-        s.at = static_cast<size_t>(L) - s.at - static_cast<size_t>(std::abs(s.j->gap));
+        s.at = static_cast<size_t>(L) - s.at - static_cast<size_t>(s.j->bases());
         s.turned = !s.turned;
     }
     for (Member& m : e.members) { m.sign = -m.sign; m.shift = L - 1 - m.shift; }
@@ -1844,16 +1859,16 @@ std::string spell(const std::vector<int>& chain, const std::vector<int>& via, co
     for (size_t i = 1; i < chain.size(); ++i) {
         const Join& j = joins[via[chain[i - 1]]];
         const bool flip = j.x != chain[i - 1];
-        const size_t ov = static_cast<size_t>(std::max(0, -j.gap));
-        std::string m = (plain ? j.plain : j.junction).substr(j.cut, std::abs(j.gap));
+        const size_t left = static_cast<size_t>(flip ? j.fromY() : j.fromX()), right = static_cast<size_t>(flip ? j.fromX() : j.fromY());
+        std::string m = (plain ? j.plain : j.junction).substr(j.cut, j.bases());
         if (flip) m = turned(m);
         const std::string t = text(chain[i]);
-        if (plain) for (size_t b = 0; b < ov; ++b) if (m[b] == 'N') m[b] = q[q.size() - ov + b];
-        q.resize(q.size() - ov);
+        if (plain && left == m.size()) for (size_t b = 0; b < left; ++b) if (m[b] == 'N') m[b] = q[q.size() - left + b];
+        q.resize(q.size() - left);
         if (seams) seams->push_back({&j, flip, q.size()});
         q += m;
-        if (starts) starts->push_back(static_cast<long>(q.size()) - static_cast<long>(ov));
-        q.append(t, ov, std::string::npos);
+        if (starts) starts->push_back(static_cast<long>(q.size()) - static_cast<long>(right));
+        q.append(t, right, std::string::npos);
     }
     return q;
 }
@@ -1975,8 +1990,9 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
         for (size_t i = 0; i < c.size(); ++i) {
             const size_t p = live[c[i] >> 1];
             const long l = static_cast<long>(P[p].seq.size());
-            const long from = i ? std::max(0, -joins[via[c[i - 1]]].gap) : 0;
-            const long to = i + 1 < c.size() ? l - std::max(0, -joins[via[c[i]]].gap) : l;
+            const Join *before = i ? &joins[via[c[i - 1]]] : nullptr, *behind = i + 1 < c.size() ? &joins[via[c[i]]] : nullptr;
+            const long from = before ? (before->y == c[i] ? before->fromY() : before->fromX()) : 0;
+            const long to = behind ? l - (behind->x == c[i] ? behind->fromX() : behind->fromY()) : l;
             if (c[i] & 1) e.members.push_back({p, -1, starts[i] + l - 1, l - to, l - from});
             else e.members.push_back({p, 1, starts[i], from, to});
             bases += static_cast<double>(l);
@@ -2244,7 +2260,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
         for (const auto& x : joined) {
             const EmitPiece& p = pieces[x.first];
             for (const Seam& m : x.second->seams) {
-                std::string t = m.j->junction.substr(m.j->cut, std::abs(m.j->gap));
+                std::string t = m.j->junction.substr(m.j->cut, m.j->bases());
                 if (m.turned) t = turned(t);
                 for (size_t b = 0; b < t.size(); ++b) {
                     if (t[b] != 'N') continue;
@@ -2319,12 +2335,14 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
     }
     for (const auto& x : joined)
         for (const Seam& m : x.second->seams) {
-            const size_t l = static_cast<size_t>(std::abs(m.j->gap));
-            out.spots.push_back({x.first, m.at, l, static_cast<size_t>(m.j - joins.data())});
+            const size_t l = static_cast<size_t>(m.j->bases());
+            out.spots.push_back({x.first, m.at, l, static_cast<size_t>(m.j - joins.data()), m.j->road == Road::Ends});
             out.editPieces.push_back(x.first);
-            out.editRows.push_back(std::string("OP\tjoin:") + roadName(m.j->road) + ":gap=" + std::to_string(m.j->gap) + ":reads=" +
-                                   std::to_string(m.j->reads) + ":pairs=" + std::to_string(m.j->pairs) + "\t" + std::to_string(m.at) + "\t" +
-                                   std::to_string(m.at + l) + "\t" + std::to_string(l));
+            char sure[32];
+            std::snprintf(sure, sizeof(sure), ":p=%.4f", m.j->p);
+            out.editRows.push_back(std::string("OP\tjoin:") + roadName(m.j->road) + ":gap=" + std::to_string(m.j->gap) +
+                                   (m.j->road == Road::Ends ? std::string(sure) : ":reads=" + std::to_string(m.j->reads) + ":pairs=" + std::to_string(m.j->pairs)) +
+                                   "\t" + std::to_string(m.at) + "\t" + std::to_string(m.at + l) + "\t" + std::to_string(l));
         }
     P.swap(pieces);
     r.scaffolds->swap(scaffolds);
@@ -2395,18 +2413,26 @@ std::vector<size_t> review(const Applied& done, Records& r, const std::vector<ce
         const EmitPiece& p = (*r.pieces)[t.piece];
         const size_t base = p.objBegin + p.cutFrontSeq.size(), a = base + t.at, b = a + t.length, w = static_cast<size_t>(near);
         zones[p.scaffold].push_back({a - std::min(w, t.at), std::min(b + w, base + p.seq.size())});
-        std::set<size_t> open;                                // of the bases between the two contigs
+        std::set<size_t> open, own;                           // of the bases between the two contigs; those the join itself leaves open
         bool blank = false;
-        for (auto y = from(p.scaffold, fresh); y != fresh.end() && y->record == p.scaffold; ++y)
-            if (y->position >= a && y->position < b && doubted(*y)) { open.insert(y->position); blank |= y->action == certainty::Action::Unseen; }
         for (auto y = from(p.scaffold, *r.uncertain); y != r.uncertain->end() && y->record == p.scaffold; ++y)
-            if (y->position >= a && y->position < b && y->best == 'N' && doubted(*y)) open.insert(y->position);
+            if (y->position >= a && y->position < b && y->best == 'N' && doubted(*y)) (t.weighed ? own : open).insert(y->position);
+        for (auto y = from(p.scaffold, fresh); y != fresh.end() && y->record == p.scaffold; ++y) {
+            if (y->position < a || y->position >= b || !doubted(*y) || own.count(y->position)) continue;
+            blank |= y->action == certainty::Action::Unseen;
+            if (!t.weighed || y->action != certainty::Action::Doubt) open.insert(y->position);
+        }
         const double mean = usual * static_cast<double>(t.length);
         double below = 0;                                     // chance of fewer doubts than these
         for (size_t k = 0; k < open.size(); ++k) below += std::exp(-mean + static_cast<double>(k) * std::log(mean) - std::lgamma(static_cast<double>(k) + 1));
         if (blank || (open.size() >= 2 && 1 - below < 1 / kLossRatio)) refused.push_back(t.join);
     }
     if (!refused.empty()) return refused;
+    for (const Applied::Letter& t : done.changed) {
+        const EmitPiece& p = (*r.pieces)[t.piece];
+        const size_t at = p.objBegin + p.cutFrontSeq.size() + t.at;
+        zones[p.scaffold].push_back({at, at + 1});
+    }
     auto inZone = [&](const certainty::Site& y) {
         const auto z = zones.find(y.record);
         if (z != zones.end()) for (const Zone& q : z->second) if (y.position >= q.from && y.position < q.to) return true;
@@ -2430,66 +2456,72 @@ std::vector<size_t> review(const Applied& done, Records& r, const std::vector<ce
     return refused;
 }
 
-Applied run(Records& r, const std::vector<certainty::Library>& libraries, int threads, int mode) {
-    util::Timer time;
-    Applied out;
-    std::vector<std::string> texts;                           // the contigs as they would be written now
-    std::vector<char> finished;
-    std::vector<double> depths;
-    for (size_t i = 0; i < r.pieces->size(); ++i) {
-        const EmitPiece& p = (*r.pieces)[i];
+Written written(const Records& r) {
+    Written w;
+    for (const EmitPiece& p : *r.pieces) {
         if (p.drop) continue;
-        depths.push_back(p.cov);
-        texts.push_back(p.seq);
+        w.depths.push_back(p.cov);
+        w.texts.push_back(p.seq);
         if (r.uncertain && !r.uncertain->empty())
-            certainty::applyMask(texts.back(), "", *r.judged, *r.uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), nullptr);
-        finished.push_back(p.tag.find("_circular") != std::string::npos || p.tag.find("_spikein") != std::string::npos);
+            certainty::applyMask(w.texts.back(), "", *r.judged, *r.uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), nullptr);
+        w.finished.push_back(p.tag.find("_circular") != std::string::npos || p.tag.find("_spikein") != std::string::npos);
     }
+    return w;
+}
+
+Answer ask(const Records& r, const Written& now, const std::vector<certainty::Library>& libraries, int threads) {
     PairFiles files(libraries);
     Answer a;
-    if (!files.any()) a.idle = "no read pairs";
-    else {
-        try {
-            a = solve(texts, finished, r.graph ? fromUnitigs(*r.graph) : Graph(), [&](Pair& p) { return files.next(p); }, threads, depths);
-        } catch (const std::bad_alloc&) {
-            a = Answer();
-            a.idle = "not enough memory";
-        }
-        if (files.bad) { a.joins.clear(); a.idle = "a read file could not be read to its end"; }
+    if (!files.any()) { a.idle = "no read pairs"; return a; }
+    try {
+        a = solve(now.texts, now.finished, r.graph ? fromUnitigs(*r.graph) : Graph(), [&](Pair& p) { return files.next(p); }, threads, now.depths);
+    } catch (const std::bad_alloc&) {
+        a = Answer();
+        a.idle = "not enough memory";
     }
+    if (files.bad) { a.joins.clear(); a.idle = "a read file could not be read to its end"; }
+    return a;
+}
+
+// Every base written now, and those within one molecule of it, get the judgement every other base had, on the joined text. A join whose
+// own bases fail it goes back to being a link.
+Applied carry(std::vector<Join>& joins, Records& r, const std::vector<certainty::Library>& libraries, int threads, int reach, Review& v,
+              const std::function<void(Applied&)>& edit) {
+    Applied out;
+    size_t made = 0, links = 0;
+    for (const Join& j : joins) { made += j.made(); links += j.link; }
+    if (made + links == 0) return out;
+    const bool judge = made > 0 && r.uncertain && r.judged && certainty::mode() == 1;
+    std::unique_ptr<Saved> before(judge ? new Saved(r) : nullptr);
+    const double usual = judge ? usualDoubt(r, reach) : 0;
+    for (;;) {
+        out = oneplace::apply(joins, r);
+        if (edit && out.joins > 0) edit(out);
+        if (!judge || out.joins == 0) break;
+        std::vector<certainty::Site> fresh;
+        const certainty::Stats st = certainty::run(*r.scaffolds, libraries, threads, 1, fresh);
+        ++v.rounds;
+        if (!st.idle.empty()) { v.idle = st.idle; break; }
+        const std::vector<size_t> refused = review(out, r, fresh, reach, usual, v);
+        if (refused.empty()) break;
+        for (const size_t k : refused) {
+            Join& j = joins[k];
+            j.open = "bases in doubt";
+            j.link = j.reads + j.pairs > 0 || j.road == Road::Ends;
+            j.distance = j.gap;
+            ++v.refused;
+        }
+        before->restore(r);
+    }
+    std::fprintf(stderr, "[one-place] base_check rounds=%d usual_doubt=%.2e near=%d refused=%zu sites=%zu written_n=%zu%s%s\n", v.rounds, usual, reach,
+                 v.refused, v.sites, v.masked, v.idle.empty() ? "" : " idle=", v.idle.c_str());
+    return out;
+}
+
+void log(const Answer& a, const Written& now, const Applied& out, int mode, double seconds) {
     // Contigs by their number before joining, as contigs.fasta would have named them.
     auto name = [&](int o) { return std::to_string((o >> 1) + 1) + ((o & 1) ? "-" : "+"); };
-    size_t made = 0, neighbour = 0, links = 0;
-    for (const Join& j : a.joins) { made += j.made(); links += j.link; }
-    Review checked;
-    if (mode == 1 && made + links > 0) {
-        // Every base written now, and those within one molecule of it, get the judgement every other base had, on the
-        // joined text. A join whose own bases fail it goes back to being a link.
-        const bool judge = made > 0 && r.uncertain && r.judged && certainty::mode() == 1;
-        std::unique_ptr<Saved> before(judge ? new Saved(r) : nullptr);
-        const double usual = judge ? usualDoubt(r, a.rates.reach) : 0;
-        for (;;) {
-            out = oneplace::apply(a.joins, r);
-            if (!judge || out.joins == 0) break;
-            std::vector<certainty::Site> fresh;
-            const certainty::Stats st = certainty::run(*r.scaffolds, libraries, threads, 1, fresh);
-            ++checked.rounds;
-            if (!st.idle.empty()) { checked.idle = st.idle; break; }
-            const std::vector<size_t> refused = review(out, r, fresh, a.rates.reach, usual, checked);
-            if (refused.empty()) break;
-            for (const size_t k : refused) {
-                Join& j = a.joins[k];
-                j.open = "bases in doubt";
-                j.link = j.reads + j.pairs > 0;
-                j.distance = j.gap;
-                ++checked.refused;
-            }
-            before->restore(r);
-        }
-        std::fprintf(stderr, "[one-place] base_check rounds=%d usual_doubt=%.2e near=%d refused=%zu sites=%zu written_n=%zu%s%s\n", checked.rounds, usual,
-                     a.rates.reach, checked.refused, checked.sites, checked.masked, checked.idle.empty() ? "" : " idle=", checked.idle.c_str());
-    }
-    made = 0;
+    size_t made = 0, neighbour = 0;
     for (const Join& j : a.joins) {
         made += j.made();
         const bool proven = j.odds >= kLossRatio && (j.x >> 1) != (j.y >> 1);
@@ -2497,8 +2529,8 @@ Applied run(Records& r, const std::vector<certainty::Library>& libraries, int th
         if (!proven && j.odds < 1) continue;
         std::fprintf(stderr, "[one-place] %s x=%s y=%s lengths=%d,%d gap=%d road=%s reads=%d pairs=%d expected=%.1f contrary=%d dead_ends=%d "
                              "unsure=%d odds=%.3g length_odds=%.3g words=%d/%d copy_versions=%d copy_odds=%.1f",
-                     j.made() ? "join" : j.link ? "link" : "open", name(j.x).c_str(), name(j.y).c_str(), static_cast<int>(texts[j.x >> 1].size()),
-                     static_cast<int>(texts[j.y >> 1].size()), j.gap, roadName(j.road), j.reads, j.pairs, j.expected, j.contrary,
+                     j.made() ? "join" : j.link ? "link" : "open", name(j.x).c_str(), name(j.y).c_str(), static_cast<int>(now.texts[j.x >> 1].size()),
+                     static_cast<int>(now.texts[j.y >> 1].size()), j.gap, roadName(j.road), j.reads, j.pairs, j.expected, j.contrary,
                      j.deadEnds ? 1 : 0, j.unsure, j.odds, j.lengthOdds, j.proof.seen, j.proof.words, j.proof.rivals, std::min(999.0, j.proof.copyOdds));
         if (j.link) std::fprintf(stderr, " distance=%d anchored_pairs=%d", j.distance, j.bridges);
         std::fprintf(stderr, "%s%s\n", j.made() ? "" : " why=", j.open.c_str());
@@ -2510,8 +2542,18 @@ Applied run(Records& r, const std::vector<certainty::Library>& libraries, int th
                  t.seen, t.twin, t.twinShort, t.twoWays, t.shape, t.thin, t.foreign);
     std::fprintf(stderr, "[one-place] mode=%d contigs=%zu candidates=%zu proven=%zu only_neighbour_proven=%zu written=%zu links=%zu links_left=%zu joined_contigs=%zu "
                          "left_open_circles=%zu gaps_closed=%zu gaps_cut=%zu with_walk=%zu seconds=%.1f%s%s\n",
-                 mode, texts.size(), a.joins.size(), made, neighbour, out.joins, out.links, out.linksLeft, out.records, out.closing, out.gapsClosed, out.gapsCut, out.walks,
-                 time.elapsed(), a.idle.empty() ? "" : " idle=", a.idle.c_str());
+                 mode, now.texts.size(), a.joins.size(), made, neighbour, out.joins, out.links, out.linksLeft, out.records, out.closing, out.gapsClosed, out.gapsCut, out.walks,
+                 seconds, a.idle.empty() ? "" : " idle=", a.idle.c_str());
+}
+
+Applied run(Records& r, const std::vector<certainty::Library>& libraries, int threads, int mode) {
+    util::Timer time;
+    const Written now = written(r);
+    Answer a = ask(r, now, libraries, threads);
+    Applied out;
+    Review checked;
+    if (mode == 1) out = carry(a.joins, r, libraries, threads, a.rates.reach, checked);
+    log(a, now, out, mode, time.elapsed());
     return out;
 }
 

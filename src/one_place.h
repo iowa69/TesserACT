@@ -51,9 +51,13 @@ Graph fromUnitigs(const UnitigGraph& g);
 
 struct Pair { std::string seq[2], qual[2]; };       // qualities with offset 33; empty = none
 using PairSource = std::function<bool(Pair&)>;      // false at the end; never called by two threads at once
+// The pairs of all libraries, one library after the other, as sequenced. Single reads have no part in this. Throws std::runtime_error
+// when a file cannot be read. No pairs at all: an empty function.
+PairSource readPairs(const std::vector<certainty::Library>& libraries);
 
 // Where the sequence of a candidate comes from. The order breaks ties.
-enum class Road : uint8_t { Graph, Scrap, Overlap, Read };   // Scrap: through a graph segment that also lies in a left-over contig
+// Scrap: through a graph segment that also lies in a left-over contig. Ends: from the solver for contig ends (end_stage.h).
+enum class Road : uint8_t { Graph, Scrap, Overlap, Read, Ends };
 const char* roadName(Road r);
 
 struct Proof {                              // of the text between two ends
@@ -69,7 +73,8 @@ struct Join {
     int gap = 0;                            // bases between them; negative: they overlap by that much
     std::string junction;                   // the bases around the join; N where the reads do not settle a base
     std::string plain;                      // the same with the better guess instead of N
-    int cut = 0;                            // junction[cut, cut + |gap|) stands between (or in place of) the two ends
+    int cut = 0;                            // junction[cut, cut + bases()) stands between (or in place of) the two ends
+    int lostX = -1, lostY = -1;             // bases of each end that it stands in place of; -1: their overlap
     Road road = Road::Read;
     int reads = 0, pairs = 0;               // molecules across: inside one read, or by their two mates
     int contrary = 0;                       // reads that leave an end and show something else
@@ -84,7 +89,11 @@ struct Join {
     int bridges = 0, distance = 0;          // pairs with a mate fixed on each side; how far apart the ends are by their lengths
     Proof proof;
     double copyX = 1, copyY = 1;            // depth of the two contigs, in units of the usual
+    double p = 0;                           // Road::Ends: how sure
     bool made() const { return open.empty(); }
+    int fromX() const { return lostX >= 0 ? lostX : gap < 0 ? -gap : 0; }
+    int fromY() const { return lostY >= 0 ? lostY : gap < 0 ? -gap : 0; }
+    int bases() const { return gap + fromX() + fromY(); }
 };
 
 struct Rates {                              // of this library
@@ -125,6 +134,14 @@ struct Records {
     const UnitigGraph* graph = nullptr;
 };
 
+// The contigs as they would be written now, by their number; bases in doubt are N.
+struct Written {
+    std::vector<std::string> texts;
+    std::vector<char> finished;             // whole molecules: a circle, the spike-in
+    std::vector<double> depths;
+};
+Written written(const Records& r);
+
 struct Applied {
     size_t joins = 0, records = 0;          // joins written; contigs that hold them
     size_t closing = 0;                     // joins left out because they would close a circle
@@ -133,8 +150,10 @@ struct Applied {
     std::vector<std::string> editRows;      // for p2_edits.tsv, without the record name
     std::vector<size_t> editPieces;         // the piece each row belongs to
     size_t links = 0, linksLeft = 0;        // ends tied with N in a scaffold; those a scaffold or a join speaks for already
-    struct Spot { size_t piece, at, length, join; };
+    struct Spot { size_t piece, at, length, join; bool weighed; };   // weighed: Road::Ends, its text has a probability of its own
     std::vector<Spot> spots;                // where the bases of each join stand in its contig
+    struct Letter { size_t piece, at; };
+    std::vector<Letter> changed;            // letters written anew after joining
 };
 // Writes the made joins into the records, and the links as N between two contigs of one scaffold. `joins` count the written pieces (drop == 0) in order. Nothing is touched
 // without a made join.
@@ -143,10 +162,20 @@ Applied apply(const std::vector<Join>& joins, Records& r);
 // The bases near the joins, judged once more on the joined text by base_certainty: `fresh` replaces what was known
 // within `near` of every join. Returns the joins whose own bases fail: one that no read covers, or two and more in doubt
 // where the usual share of doubt near contig ends gives as many less than once in kLossRatio. Then nothing is changed.
+// The solver for ends has weighed its text with the number of its molecules, and says itself which letters are open: against its joins
+// count the letters alone that the reads contradict (Action::Mask) or that no read covers.
 struct Review { int rounds = 0; size_t refused = 0, sites = 0, masked = 0; std::string idle; };
 std::vector<size_t> review(const Applied& done, Records& r, const std::vector<certainty::Site>& fresh, int near, double usual, Review& v);
 
-// The whole stage: reads the pairs of `libraries` as sequenced, asks, logs, and in mode 1 writes the joins.
+// The parts of the stage. ask: the pairs of `libraries` as sequenced, and what they say about the contigs. carry: writes the joins,
+// and judges the joined text (review) until none is refused; a join that fails becomes a link. `reach`: length of a molecule. `edit` may
+// change letters of the joined contigs before they are judged, and lists them in `changed`.
+Answer ask(const Records& r, const Written& now, const std::vector<certainty::Library>& libraries, int threads);
+Applied carry(std::vector<Join>& joins, Records& r, const std::vector<certainty::Library>& libraries, int threads, int reach, Review& v,
+              const std::function<void(Applied&)>& edit = {});
+void log(const Answer& a, const Written& now, const Applied& done, int mode, double seconds);
+
+// The whole stage: asks, logs, and in mode 1 writes the joins.
 Applied run(Records& r, const std::vector<certainty::Library>& libraries, int threads, int mode);
 
 }  // namespace oneplace

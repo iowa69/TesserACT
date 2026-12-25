@@ -232,9 +232,10 @@ void testSelfQa() {
     sample(plasmid, 600);
     std::string phix(kPhiX174);
     sample(phix, 30);
-    auto runSqa = [&](const std::vector<std::string>& recs) {
+    auto runSqa = [&](const std::vector<std::string>& recs, const std::vector<std::string>& pieces = {}) {
         SelfQa q;
         q.prepare(recs, {}, {phix});
+        q.alsoWritten(pieces);
         ReadPassSinks s;
         s.sampled = &q.table();
         ReadPassStats st;
@@ -276,6 +277,22 @@ void testSelfQa() {
     std::string bad = chrom;
     for (size_t p = 1000; p < 60000; p += 997) bad[p] = bad[p] == 'A' ? 'C' : 'A';
     const SelfQaResult c = runSqa({bad});
+    // The plasmid is in the file, but in pieces shorter than the check reads: it is not missing.
+    {
+        std::vector<std::string> recs = {chrom}, pieces;
+        for (size_t i = 0; i < plasmid.size(); i += 370) (i < 1800 ? recs : pieces).push_back(plasmid.substr(i, 400));
+        const SelfQaResult half = runSqa(recs), all = runSqa(recs, pieces);
+        check(half.missingHi.size() < a.missingHi.size() && half.alarm, "self-QA: short records count as held, the rest is still missing");
+        check(!all.alarm && all.missingBpEst(kSqaBins - 1) < 100, "self-QA: no alarm when short records and short pieces hold the plasmid (" +
+              std::to_string(all.missingBpEst(kSqaBins - 1)) + " bp)");
+        check(all.asmRecords == a.asmRecords && all.asmBases == a.asmBases && all.asmPos == a.asmPos && all.qvRead0 == a.qvRead0,
+              "self-QA: short pieces change neither the records counted nor the QV");
+        check(all.completeness > a.completeness, "self-QA: completeness counts what the file holds");
+        check(all.shortOnlyBpEst() + 300 > a.missingBpEst(kSqaBins - 1) && all.shortOnlyBpEst() >= 1000, "self-QA: a plasmid in crumbs is reported as such (" +
+              std::to_string(all.shortOnlyBpEst()) + " bp)");
+        check(selfQaSummaryTsv(all).find("short_only_bp_est_gt10x\t" + std::to_string(all.shortOnlyBpEst()) + "\n") != std::string::npos, "self-QA: the summary has it");
+        check(a.shortOnlyBpEst() == 0 && b.shortOnlyBpEst() == 0, "self-QA: nothing of the kind without short records");
+    }
     check(c.qvRead0 < 60 && c.asmRead0 > 0, "self-QA: substitutions lower the QV (" + std::to_string(c.qvRead0) + ")");
     check(sqaQv(0, 100) == 99.0 && sqaQv(1, 0) == 99.0, "QV cap");
     const std::string tsv = selfQaSummaryTsv(a);

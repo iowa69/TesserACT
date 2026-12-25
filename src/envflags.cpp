@@ -354,7 +354,12 @@ const Spec kTable[] = {
     // ---- one molecule, one place (one_place.{h,cpp}, assembler.cpp) ----
     I("TESSERACT_ONE_PLACE", 0, 2),                          // the last joining step, on the finished contigs: reads, overlaps and graph roads weighed together, every end has one neighbour; 0 = off (default), 1 = act, 2 = log only
     // ---- end one place ----
+    // ---- the solver for contig ends (end_solver.{h,cpp}, end_bridge.{h,cpp}, end_state.{h,cpp}, end_stage.{h,cpp}, assembler.cpp) ----
+    I("TESSERACT_END_SOLVER", 0, 2),                         // asked just before one_place: what follows every contig end, by the ways of the graph and by the molecules alone; 0 = off, 1 = act (one of the alpha rules), 2 = log only
+    // ---- end contig ends ----
     I("TESSERACT_SHORT_PIECES", 0, 1),                       // graph pieces too short for a contig that hold a base no contig shows, written behind the contigs (short_pieces.h)
+    I("TESSERACT_LABEL_READS_ONLY", 0, 1),                   // the depth in names, dp:f: and report counts reads alone, without the constant of the carried contigs (label_depth.h)
+    I("TESSERACT_REPLICON_TRUE_DEPTH", 0, 1),                // the plasmid call sees the depth of all reads, those DEEP_NORM left out included (label_depth.h)
     I("TESSERACT_THIN_ORGANISM", 0, 1),                      // the pieces of a second organism, proven and at under a fifth of the depth, go to thin_contigs.fasta (thin_organism.h)
     // ---- OV: overlapping dead ends that disagree (tip_overlap.{h,cpp}, assembler.cpp) ----
     I("TESSERACT_TIP_OVERLAP", 0, 2),                        // OV: two dead ends whose tips overlap with a few differing bases, joined on spanning fragments; 0 = off (default), 1 = decide, 2 = audit only

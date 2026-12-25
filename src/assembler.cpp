@@ -29,6 +29,7 @@
 #include "tip_overlap.h"
 #include "counter.h"
 #include "ec_fit.h"
+#include "end_stage.h"
 #include "envflags.h"
 #include "fill_check.h"
 #include "evaluate.h"
@@ -1046,6 +1047,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     const bool kCarryWeighted = !env::on("TESSERACT_TRUSTED_CARRY", false);
     if (kCarryWeighted) {
         counter.count(reads_, carryOver, carryWeight);
+        if (env::integer("TESSERACT_LABEL_READS_ONLY", 0) == 1) labelDepth_.setCarried(carryOver, k, carryWeight);
     } else {
         counter.count(reads_, {}, 0);
     }
@@ -1652,9 +1654,15 @@ bool Assembler::run(std::string& error) {
         {
             const DeepNormConfig dn = deepNormConfigFromEnv();
             const DeepNormStats dns = deepNormApply(reads_, trusted, kc, opt_.threads,
-                                                    cc.stats().peakCoverage, dn,
-                                                    deepVisible == 1 ? &thinned : nullptr);
-            deepHold.hide(reads_, thinned);
+                                                    cc.stats().peakCoverage, dn, &thinned);
+            // They were sequenced, so the depth that is printed counts them (label_depth.h).
+            labelDepth_.addLeftOut(reads_, thinned, trusted, kc, cc.stats().peakCoverage, opt_.threads);
+            if (deepVisible == 1) {
+                deepHold.hide(reads_, thinned);
+            } else {
+                for (const uint32_t r : thinned) reads_.maskRange(r, 0, reads_.length(r));
+                std::vector<uint32_t>().swap(thinned);
+            }
             thinnedPairs = dns.thinnedPairs;
             if (dn.enabled() && opt_.verbose) {
                 // The line of the dn7 and b3b6d41 binaries, unchanged.
@@ -2529,7 +2537,12 @@ bool Assembler::run(std::string& error) {
                 deepHold.hide(reads_, thinned);
             }
         }
-        replicons = assignReplicons(seqs, covs, layoutMembers, organismModel_,
+        // TESSERACT_REPLICON_TRUE_DEPTH: the plasmid call asks how many copies there are, so it gets the
+        // printed depth too. On the graph's depth a thinned plasmid stands just above its bar, or under it.
+        std::vector<double> asked = covs;
+        if (env::integer("TESSERACT_REPLICON_TRUE_DEPTH", 0) == 1)
+            for (size_t i = 0; i < seqs.size(); ++i) asked[i] = labelDepth_(seqs[i], covs[i]);
+        replicons = assignReplicons(seqs, asked, layoutMembers, organismModel_,
                                     links ? links.get() : nullptr, opt_.verbose, allLinks.get());
     }
 
@@ -2704,7 +2717,8 @@ bool Assembler::run(std::string& error) {
                 const size_t end = std::min(seqs[i].find_first_of("Nn", at), seqs[i].size());
                 if (end - at >= minLen) {
                     char nm[96];
-                    std::snprintf(nm, sizeof(nm), "THIN_%zu_length_%zu_cov_%.4f", thinNames.size() + 1, end - at, covs[i]);
+                    std::snprintf(nm, sizeof(nm), "THIN_%zu_length_%zu_cov_%.4f", thinNames.size() + 1, end - at,
+                                  labelDepth_(seqs[i].substr(at, end - at), covs[i]));
                     thinNames.emplace_back(nm);
                     thinSeqs.push_back(seqs[i].substr(at, end - at));
                 }
@@ -2736,15 +2750,16 @@ bool Assembler::run(std::string& error) {
         char name[224];
         // Numbered by what is actually written, not by position in `order`: a dropped
         // contained contig must not leave a hole in the NODE numbering.
+        const double printedDepth = labelDepth_(seqs[i], covs[i]);
         std::snprintf(name, sizeof(name), "NODE_%zu_length_%zu_cov_%.4f%s",
-                      outNames.size() + 1, seqs[i].size(), covs[i], tag);
+                      outNames.size() + 1, seqs[i].size(), printedDepth, tag);
         outNames.emplace_back(name);
         outTags.emplace_back(tag);
         outCovs.push_back(covs[i]);
 
         ContigRecord rec;
         rec.length = seqs[i].size();
-        rec.coverage = covs[i];
+        rec.coverage = printedDepth;
         size_t gc = 0, ns = 0;
         for (char c : seqs[i]) {
             if (c == 'G' || c == 'C') ++gc;
@@ -2907,8 +2922,8 @@ bool Assembler::run(std::string& error) {
         }
         return true;
     };
-    const int onePlace = oneplace::mode();
-    const bool scaffoldsLater = p2cfg.recordStage() || onePlace == 1;   // both edit records
+    const int onePlace = oneplace::mode(), endSolver = endstage::mode();
+    const bool scaffoldsLater = p2cfg.recordStage() || onePlace == 1 || endSolver == 1;   // all three edit records
     if (gapBasesTotal > 0 && !scaffoldsLater) {
         if (!writeScaffoldFiles()) return false;
     }
@@ -2994,8 +3009,9 @@ bool Assembler::run(std::string& error) {
         for (size_t j = 0; j < live.size(); ++j) splitSeqs[j] = pieces[live[j]].seq;
         for (size_t sc : p2res.scaffoldsChanged) {
             char name[224];
+            const double printedDepth = labelDepth_(outSeqs[sc], outCovs[sc]);
             std::snprintf(name, sizeof(name), "NODE_%zu_length_%zu_cov_%.4f%s", sc + 1, outSeqs[sc].size(),
-                          outCovs[sc], outTags[sc].c_str());
+                          printedDepth, outTags[sc].c_str());
             outNames[sc] = name;
             if (sc < report_.contigs.size()) {
                 ContigRecord& rec = report_.contigs[sc];
@@ -3005,6 +3021,7 @@ bool Assembler::run(std::string& error) {
                     else if (c == 'N') ++ns;
                 }
                 rec.length = outSeqs[sc].size();
+                rec.coverage = printedDepth;
                 const size_t called = rec.length - ns;
                 rec.gcPercent = called ? 100.0 * static_cast<double>(gc) / static_cast<double>(called) : 0;
                 rec.gapBases = ns;
@@ -3023,12 +3040,13 @@ bool Assembler::run(std::string& error) {
     std::fprintf(stderr, "%s\n", p2::formatCircCounters(p2cfg, p2res.st).c_str());
     std::fprintf(stderr, "%s\n", p2::formatSpikeinCounters(p2cfg, p2res.st).c_str());
 
-    // TESSERACT_ONE_PLACE (one_place.h): the last joining step, on the contigs as they would be written now. Every
-    // table below is made from the records it leaves.
+    // TESSERACT_END_SOLVER (end_stage.h) and TESSERACT_ONE_PLACE (one_place.h): the last joining steps, on the contigs as
+    // they would be written now. Every table below is made from the records they leave.
     oneplace::Applied placed;
-    if (onePlace != 0 && !splitSeqs.empty()) {
+    if ((onePlace != 0 || endSolver != 0) && !splitSeqs.empty()) {
         if (report_.resolve.libGuard.fired) {                  // no call from the pairs of such a library
-            std::fprintf(stderr, "[one-place] mode=%d idle=library guard\n", onePlace);
+            if (endSolver != 0) std::fprintf(stderr, "[end-solver] mode=%d idle=library guard\n", endSolver);
+            if (onePlace != 0) std::fprintf(stderr, "[one-place] mode=%d idle=library guard\n", onePlace);
         } else {
             std::vector<certainty::Library> files;
             for (const Library& lib : opt_.libraries) files.push_back({lib.r1, lib.r2, lib.interleaved});
@@ -3045,7 +3063,7 @@ bool Assembler::run(std::string& error) {
             rec.uncertain = &uncertain;
             rec.judged = &judgedSeqs;
             rec.graph = &graph;
-            placed = oneplace::run(rec, files, opt_.threads, onePlace);
+            placed = endSolver ? endstage::run(rec, files, opt_.threads, endSolver, onePlace) : oneplace::run(rec, files, opt_.threads, onePlace);
         }
     }
     if (placed.joins + placed.links > 0) {
@@ -3058,11 +3076,12 @@ bool Assembler::run(std::string& error) {
         gapBasesTotal = 0;
         for (size_t s = 0; s < outSeqs.size(); ++s) {
             char name[224];
-            std::snprintf(name, sizeof(name), "NODE_%zu_length_%zu_cov_%.4f%s", s + 1, outSeqs[s].size(), outCovs[s], outTags[s].c_str());
+            const double printedDepth = labelDepth_(outSeqs[s], outCovs[s]);
+            std::snprintf(name, sizeof(name), "NODE_%zu_length_%zu_cov_%.4f%s", s + 1, outSeqs[s].size(), printedDepth, outTags[s].c_str());
             outNames.emplace_back(name);
             ContigRecord rec;
             rec.length = outSeqs[s].size();
-            rec.coverage = outCovs[s];
+            rec.coverage = printedDepth;
             size_t gc = 0, ns = 0;
             for (char c : outSeqs[s]) {
                 if (c == 'G' || c == 'C') ++gc;
@@ -3090,13 +3109,45 @@ bool Assembler::run(std::string& error) {
         EmitPiece& p = pieces[live[j]];
         char nm[256];
         std::snprintf(nm, sizeof(nm), "NODE_%zu_length_%zu_cov_%.4f%s",
-                      j + 1, p.seq.size(), p.cov, p.tag.c_str());
+                      j + 1, p.seq.size(), labelDepth_(p.seq, p.cov), p.tag.c_str());
         p.name = nm;
         splitNames.emplace_back(nm);
     }
     // fix 17: the contig statistics describe the records contigs.fasta holds.
     computeContigStats(splitSeqs, outSeqs, report_);
 
+    // Bases that only the graph shows: short pieces of repeats behind the contigs (short_pieces.h). They are records of
+    // contigs.fasta alone; the scaffolds, the tables and the contig statistics describe the contigs before them. Chosen
+    // here because the self-check has to know what the file holds. With --min-contig the user has said how short a
+    // record may be, so nothing shorter is written.
+    std::vector<std::string> shortSeqs;
+    std::vector<double> shortCov;
+    std::vector<size_t> pick;
+    if (env::integer("TESSERACT_SHORT_PIECES", 0) == 1 && opt_.minContigLen == 0) {
+        std::vector<char> walked(graph.nodes.size(), 0);
+        for (const GfaPath& w : outPathOf)
+            for (const uint64_t o : w.oriented) if ((o >> 1) < walked.size()) walked[o >> 1] = 1;
+        std::vector<char> inWalk;
+        for (size_t u = 0; u < graph.nodes.size(); ++u) {
+            const Unitig& n = graph.nodes[u];
+            if (n.deleted || n.seq.size() >= minLen) continue;
+            if (u < thinDna.foreign.size() && thinDna.foreign[u]) continue;   // the thin organism's
+            shortSeqs.push_back(n.seq);
+            shortCov.push_back(n.coverage);
+            inWalk.push_back(walked[u]);
+        }
+        // The solver for ends leaves a letter open where the reads hold two versions of a repeat. The file shows N there:
+        // a piece that holds one of them is not shown by the letter that stands under the N.
+        std::vector<std::string> shown;
+        if (endSolver == 1) {
+            shown = splitSeqs;
+            for (size_t j = 0; j < live.size(); ++j) {
+                const EmitPiece& p = pieces[live[j]];
+                certainty::applyMask(shown[j], splitNames[j], judgedSeqs, uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), nullptr);
+            }
+        }
+        pick = shortpieces::missing(endSolver == 1 ? shown : splitSeqs, shortSeqs, inWalk);
+    }
     // Phase 2 emit-B (default off): ends.tsv and lower-case unsupported tips, k-mer self-QA and the
     // detection report, from one pass over the raw read files. Runs on the records exactly as they
     // are written; with TESSERACT_P2_TIPS_LOWERCASE only the bytes written to contigs.fasta change
@@ -3108,6 +3159,7 @@ bool Assembler::run(std::string& error) {
         pr.outDir = opt_.outDir;
         pr.seqs = &splitSeqs;
         pr.names = &splitNames;
+        for (const size_t i : pick) pr.shortPieces.push_back(shortSeqs[i]);
         for (size_t j : live) pr.covs.push_back(pieces[j].cov);
         pr.reads = &reads_;
         pr.insert = report_.resolve.insert;
@@ -3174,39 +3226,19 @@ bool Assembler::run(std::string& error) {
     const std::string contigPath = opt_.outDir + "/contigs.fasta";
     if (!writeFasta(contigPath, p2Replaced ? p2Written : splitSeqs, splitNames, 80, error)) return false;
     if (!thinSeqs.empty() && !writeFasta(opt_.outDir + "/thin_contigs.fasta", thinSeqs, thinNames, 80, error)) return false;
-    // Bases that only the graph shows: short pieces of repeats behind the contigs (short_pieces.h). They are records of
-    // this file alone; the scaffolds, the tables and the contig statistics describe the contigs before them.
-    // With --min-contig the user has said how short a record may be, so nothing shorter is written.
-    if (env::integer("TESSERACT_SHORT_PIECES", 0) == 1 && opt_.minContigLen == 0) {
-        std::vector<char> walked(graph.nodes.size(), 0);
-        for (const GfaPath& w : outPathOf)
-            for (const uint64_t o : w.oriented) if ((o >> 1) < walked.size()) walked[o >> 1] = 1;
-        std::vector<std::string> shortSeqs;
-        std::vector<double> shortCov;
-        std::vector<char> inWalk;
-        for (size_t u = 0; u < graph.nodes.size(); ++u) {
-            const Unitig& n = graph.nodes[u];
-            if (n.deleted || n.seq.size() >= minLen) continue;
-            if (u < thinDna.foreign.size() && thinDna.foreign[u]) continue;   // the thin organism's
-            shortSeqs.push_back(n.seq);
-            shortCov.push_back(n.coverage);
-            inWalk.push_back(walked[u]);
+    if (!pick.empty()) {
+        std::FILE* f = std::fopen(contigPath.c_str(), "ab");
+        if (!f) { error = "cannot write " + contigPath; return false; }
+        size_t bases = 0;
+        bool fine = true;
+        for (size_t i = 0; i < pick.size(); ++i) {
+            const std::string& q = shortSeqs[pick[i]];
+            bases += q.size();
+            fine = std::fprintf(f, ">NODE_%zu_length_%zu_cov_%.4f_short\n", splitNames.size() + i + 1, q.size(), labelDepth_(q, shortCov[pick[i]])) > 0 && fine;
+            for (size_t at = 0; at < q.size(); at += 80) fine = std::fprintf(f, "%s\n", q.substr(at, 80).c_str()) > 0 && fine;
         }
-        const std::vector<size_t> pick = shortpieces::missing(splitSeqs, shortSeqs, inWalk);
-        if (!pick.empty()) {
-            std::FILE* f = std::fopen(contigPath.c_str(), "ab");
-            if (!f) { error = "cannot write " + contigPath; return false; }
-            size_t bases = 0;
-            bool fine = true;
-            for (size_t i = 0; i < pick.size(); ++i) {
-                const std::string& q = shortSeqs[pick[i]];
-                bases += q.size();
-                fine = std::fprintf(f, ">NODE_%zu_length_%zu_cov_%.4f_short\n", splitNames.size() + i + 1, q.size(), shortCov[pick[i]]) > 0 && fine;
-                for (size_t at = 0; at < q.size(); at += 80) fine = std::fprintf(f, "%s\n", q.substr(at, 80).c_str()) > 0 && fine;
-            }
-            if (std::fclose(f) != 0 || !fine) { error = "cannot write " + contigPath; return false; }
-            std::fprintf(stderr, "[short-pieces] considered=%zu written=%zu bases=%zu\n", shortSeqs.size(), pick.size(), bases);
-        }
+        if (std::fclose(f) != 0 || !fine) { error = "cannot write " + contigPath; return false; }
+        std::fprintf(stderr, "[short-pieces] considered=%zu written=%zu bases=%zu\n", shortSeqs.size(), pick.size(), bases);
     }
     for (const std::string& line : p2::formatCircleLr(p2res, pieces)) std::fprintf(stderr, "%s\n", line.c_str());
     if (p2cfg.recordStage()) {
@@ -3240,7 +3272,7 @@ bool Assembler::run(std::string& error) {
         for (size_t i = 0; i < us.size(); ++i) {
             char nm[160];
             std::snprintf(nm, sizeof(nm), "UNITIG_%zu_length_%zu_cov_%.4f",
-                          i + 1, us[i].size(), ucov[i]);
+                          i + 1, us[i].size(), labelDepth_(us[i], ucov[i]));
             un.emplace_back(nm);
         }
         const std::string up = opt_.outDir + "/unitigs.fasta";
@@ -3272,7 +3304,7 @@ bool Assembler::run(std::string& error) {
         // gap steps the gap filler had since closed.
         const std::vector<GfaPath> pathsV2 =
             agpGfaV2 ? contigPathsV2(outSeqs, outPathOf, graph, pieces, agpStats) : std::vector<GfaPath>();
-        if (!writeGfa(gp, graph, agpGfaV2 ? pathsV2 : outPaths, report_.gfaSegments, report_.gfaLinks, error)) {
+        if (!writeGfa(gp, graph, agpGfaV2 ? pathsV2 : outPaths, report_.gfaSegments, report_.gfaLinks, error, &labelDepth_)) {
             return false;
         }
         gfaWritten = gp;

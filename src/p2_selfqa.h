@@ -56,6 +56,8 @@ struct SelfQaResult {
     uint64_t solidBin[kSqaBins] = {0, 0, 0, 0, 0, 0};
     uint64_t missBin[kSqaBins] = {0, 0, 0, 0, 0, 0};
     uint64_t missingBpEst(int b) const { return missBin[b] * kSqaSample; }
+    uint64_t shortHi = 0;             // solid, >10x, held by short records or pieces alone: repeat copies, or a plasmid in crumbs
+    uint64_t shortOnlyBpEst() const { return shortHi * kSqaSample; }
     bool alarm = false;
     std::vector<SqaContig> contigs;
     std::vector<std::pair<uint64_t, uint32_t>> missingHi;    // solid, absent, count/peak >= 3 (sorted)
@@ -71,6 +73,9 @@ public:
     // reference sequences (PhiX174 by default).
     void prepare(const std::vector<std::string>& records, const std::vector<std::string>& names,
                  const std::vector<std::string>& spike);
+    // Sequence that contigs.fasta holds in records the check does not read: those under kSqaMinRecord (prepare() adds
+    // them itself) and the short graph pieces behind the contigs. Their words are not missing; nothing else counts them.
+    void alsoWritten(const std::vector<std::string>& pieces);
     ShardedCountTable& table() { return table_; }
     // Everything after the read pass. `reads`/`readBases` come from the pass statistics.
     SelfQaResult finish(uint64_t reads, uint64_t readBases) const;
@@ -80,6 +85,8 @@ private:
     std::vector<const std::string*> recs_;
     std::vector<std::string> names_;
     std::vector<uint64_t> spike_;
+    std::vector<uint64_t> short_;     // sorted before finish() asks
+    void addShort(const std::string& s);
     uint64_t asmPos_ = 0, asmBases_ = 0;
 };
 
