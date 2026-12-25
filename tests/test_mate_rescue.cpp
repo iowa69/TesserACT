@@ -1,4 +1,4 @@
-// Standalone targeted regression test; see work/agent_extension.md for build.
+// Standalone targeted regression test.
 #include "correct.h"
 #include "test_env.h"
 #include "seqio.h"

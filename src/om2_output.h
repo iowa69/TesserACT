@@ -42,7 +42,7 @@ namespace om2 {
 class ClonalSurface;   // om2_clonal.h (C4)
 
 // RepeatVariant (one row of genome/repeat_variants.tsv) is declared in om2_types.h since the
-// integration (build_om2): C2 produces the rows, the writer renders them.
+// integration (model code): C2 produces the rows, the writer renders them.
 
 struct SurfaceInput {
     std::string outDir;
@@ -56,7 +56,7 @@ struct SurfaceInput {
     bool modelRan = false;                                // a model joined or laid out contigs
     std::string modelPath, modelName;
     std::vector<std::pair<std::string, std::string>> sidecars;   // label -> path, hashed into report.json
-    // Integration (build_om2), both optional:
+    // Integration (model code), both optional:
     //   runOwner       per record of `seqs`, per N-run in order: the ledger row C1 located there
     //                  (SeamContext::runOwners). Used before the exact-flank match, which remains the
     //                  rule for runs it leaves unowned (C2's own rows, runs C1 could not place).

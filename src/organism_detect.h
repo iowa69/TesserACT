@@ -1,17 +1,17 @@
 // Organism Model 2.0, component C3: which organism are these reads? (DESIGN.md C3 "Detection")
 //
 // Default OFF. Nothing here runs unless `--organism auto` is given or TESSERACT_OM2_DETECT is
-// warn or gate. Port of the om2/diverge/tools/detect_org2.cpp prototype: a model's core markers
+// warn or gate. Port of the detect_org2.cpp prototype: a model's core markers
 // are its sampled 31-mers that are single-copy on >= 90% of its panel chromosomes and never on
 // a plasmid set; the score of a model is the fraction of its core markers seen >= 2 times in
 // the reads. Every read of every input file is scanned (a file prefix misjudges sorted runs;
-// om2/diverge/product.md), with the same splitmix64 1/512 sampling the model builder used.
+// product.md), with the same splitmix64 1/512 sampling the model builder used.
 //
 // The sketch holds only the core marker hashes of each model (about 18 k k-mers for the seven
 // ESKAPEE models, < 200 KB), and records the md5 of every .tsm it was built from and its hold
 // list, so a sketch built from other models than the ones a run loads is detected.
 //
-// Decision (thresholds from om2/diverge/detect/analysis.txt, MEASURED on 329 held-out isolates
+// Decision (thresholds from analysis.txt, MEASURED on 329 held-out isolates
 // and 142 isolates of 30 other species):
 //   score >= 0.85 accepts a model; second-best >= 0.10 prints a mixture warning;
 //   --organism auto picks the best model when it is accepted, else runs without a model;

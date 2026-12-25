@@ -1,5 +1,5 @@
-// G-emit gap-filler fixes: T09 (truncated search accepted as unique), T11 (no anchor back-off),
-// T27 (input N read as 'A'), T38 (floor-2 walk run twice).
+// emission gap-filler fixes: fix 9 (truncated search accepted as unique), fix 11 (no anchor back-off),
+// fix 27 (input N read as 'A'), fix 38 (floor-2 walk run twice).
 //
 // Every fixture is run with the switches unset -- where the RELEASE outcome is asserted, so
 // the flag-off path is pinned to release -- and with the switch on, where the fixed outcome is
@@ -19,7 +19,7 @@
 #include "gapfill.h"
 #include "kmer.h"
 #include "seqio.h"
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 namespace {
 int checks = 0, failures = 0;
@@ -119,7 +119,7 @@ Run close(const std::vector<std::string>& contigs, const ts::SequenceStore& read
 }
 
 // ---------------------------------------------------------------------------------------
-// T09: seed -A(50x)-> target, seed -B(20x)-> target, and a dead-end side branch leaving A
+// fix 9: seed -A(50x)-> target, seed -B(20x)-> target, and a dead-end side branch leaving A
 // halfway made of NB SNP bubbles (2^NB paths that never reach the target). Strongest-first
 // DFS finds A, then spends the whole budget in the side branch and never sees B.
 struct T09Case { std::string contig, withA, withB; ts::SequenceStore reads; };
@@ -147,7 +147,7 @@ T09Case t09(bool sideBranch, int NB) {
     return {L + std::string(100, 'N') + R, L + a1 + R, L + b1 + R, loadSingle(reads)};
 }
 
-// T11 paralog fixture (the efaecium GCF900634805v1 shape): the contig's left flank ends in a
+// fix 11 paralog fixture (the shape seen in one E. faecium genome): the contig's left flank ends in a
 // 10-bp tip = 5 bases of a paralog's continuation + 5 error bases, spelled by 2 reads. The
 // first supported k-mer stepping left is on the paralog branch; the true locus branches off
 // 5 bases further back.
@@ -178,41 +178,41 @@ int main() {
     testenv::clearTesseractEnv();
     clearEnv();
 
-    // ================================ T09 ==============================================
+    // ================================ fix 9 ==============================================
     {
         const T09Case ctl = t09(false, 14), tr = t09(true, 14), small = t09(true, 8);
         clearEnv();
         Run c = close({ctl.contig}, ctl.reads, 1);
-        check(c.st.gapsClosed == 0 && c.st.gapsAmbiguous == 1, "T09 off control: complete search -> ambiguous");
+        check(c.st.gapsClosed == 0 && c.st.gapsAmbiguous == 1, "fix 9 off control: complete search -> ambiguous");
         Run t = close({tr.contig}, tr.reads, 1);
         check(t.st.gapsClosed == 1 && t.c[0] == tr.withA,
-              "T09 off: truncated search closes with A (release behaviour)");
+              "fix 9 off: truncated search closes with A (release behaviour)");
 #ifndef T_RELEASE_API
         check(t.st.gapsTruncated == 1 && t.st.gapsTruncatedAccepted == 1 && t.st.gapsTruncatedRefused == 0 &&
-                  !t.st.strictBudget, "T09 off: counters truncated=1 truncAccepted=1");
+                  !t.st.strictBudget, "fix 9 off: counters truncated=1 truncAccepted=1");
 #endif
         Run s = close({small.contig}, small.reads, 1);
-        check(s.st.gapsClosed == 0 && s.st.gapsAmbiguous == 1, "T09 off NB=8: search completes -> ambiguous");
+        check(s.st.gapsClosed == 0 && s.st.gapsAmbiguous == 1, "fix 9 off NB=8: search completes -> ambiguous");
 
         setenv("TESSERACT_FIX_GAPFILL_STRICT_BUDGET", "1", 1);
         Run t2 = close({tr.contig}, tr.reads, 1);
         check(t2.st.gapsClosed == 0 && t2.c[0] == tr.contig && t2.st.gapsAmbiguous == 1,
-              "T09 on: truncated 'unique' closure refused, Ns kept, counted ambiguous");
+              "fix 9 on: truncated 'unique' closure refused, Ns kept, counted ambiguous");
 #ifndef T_RELEASE_API
         check(t2.st.strictBudget && t2.st.gapsTruncatedRefused == 1 && t2.st.gapsTruncatedAccepted == 0,
-              "T09 on: counters strict=1 truncRefused=1");
+              "fix 9 on: counters strict=1 truncRefused=1");
 #endif
         Run c2 = close({ctl.contig}, ctl.reads, 1);
         Run s2 = close({small.contig}, small.reads, 1);
         check(c2.st.gapsAmbiguous == 1 && s2.st.gapsAmbiguous == 1 && c2.c[0] == ctl.contig,
-              "T09 on: complete searches unchanged");
+              "fix 9 on: complete searches unchanged");
 #ifndef T_RELEASE_API
-        check(c2.st.gapsTruncated == 0 && s2.st.gapsTruncated == 0, "T09 on: complete searches not truncated");
+        check(c2.st.gapsTruncated == 0 && s2.st.gapsTruncated == 0, "fix 9 on: complete searches not truncated");
 #endif
         clearEnv();
     }
 
-    // ================================ T38 ==============================================
+    // ================================ fix 38 ==============================================
 #ifndef T_RELEASE_API
     {
         // Low depth (floor 2) and nothing spans the gap: the ladder must run floor 2 once.
@@ -224,8 +224,8 @@ int main() {
         const std::string contig = G.substr(0, 500) + std::string(60, 'N') + G.substr(560);
         Run r = close({contig}, st, 1);
         check(r.st.gapsClosed == 0 && r.st.gapsNoPath == 1 && r.st.meanFloor == 2.0,
-              "T38: floor-2 gap with no path stays open");
-        check(r.st.searches == 1, "T38: floor 2 walked once (release: twice)");
+              "fix 38: floor-2 gap with no path stays open");
+        check(r.st.searches == 1, "fix 38: floor 2 walked once (release: twice)");
         // A floor-3 gap still runs {3,2}.
         std::vector<std::string> deep;
         for (int i = 0; i < 60; ++i) deep.push_back(G.substr(350 + (i % 3), 150));
@@ -233,11 +233,11 @@ int main() {
         const ts::SequenceStore st3 = loadSingle(deep);
         Run r3 = close({contig}, st3, 1);
         check(r3.st.gapsNoPath == 1 && r3.st.meanFloor >= 3.0 && r3.st.searches == 2,
-              "T38: floor-3 gap still walks floors 3 then 2");
+              "fix 38: floor-3 gap still walks floors 3 then 2");
     }
 #endif
 
-    // ================================ T11 ==============================================
+    // ================================ fix 11 ==============================================
     {
         const std::string G = dna(5000, 7);
         // S1: error tip (substitution 15 bp before the Ns) spelled by 2 reads.
@@ -271,45 +271,45 @@ int main() {
         clearEnv();
         Run a1 = close({s1}, r1), a5 = close({s5}, r5), a3 = close({s3}, r3), a4 = close({s4}, r4);
         Run ap = close({pc.contig}, pc.reads);
-        check(a1.st.gapsClosed == 0 && a1.st.seedBelowFloor == 1, "T11 off S1: error tip blocks closure (release)");
-        check(a5.st.gapsClosed == 0 && a5.st.targetBelowFloor == 1, "T11 off S5: target-side error tip blocks closure");
-        check(a3.st.gapsClosed == 1 && a3.c[0] == G.substr(0, 4000), "T11 off S3: correct thin tip closes");
-        check(a4.st.gapsClosed == 1 && a4.c[0] == Gerr.substr(0, 4000), "T11 off S4: closes keeping the tip error");
-        check(ap.st.gapsClosed == 0 && ap.st.seedBelowFloor == 1, "T11 off paralog: gap stays open (release)");
+        check(a1.st.gapsClosed == 0 && a1.st.seedBelowFloor == 1, "fix 11 off S1: error tip blocks closure (release)");
+        check(a5.st.gapsClosed == 0 && a5.st.targetBelowFloor == 1, "fix 11 off S5: target-side error tip blocks closure");
+        check(a3.st.gapsClosed == 1 && a3.c[0] == G.substr(0, 4000), "fix 11 off S3: correct thin tip closes");
+        check(a4.st.gapsClosed == 1 && a4.c[0] == Gerr.substr(0, 4000), "fix 11 off S4: closes keeping the tip error");
+        check(ap.st.gapsClosed == 0 && ap.st.seedBelowFloor == 1, "fix 11 off paralog: gap stays open (release)");
 
         setenv("TESSERACT_FIX_GAPFILL_BACKOFF", "60", 1);
         Run b1 = close({s1}, r1), b5 = close({s5}, r5), b3 = close({s3}, r3), b4 = close({s4}, r4);
         Run bp = close({pc.contig}, pc.reads);
-        check(b1.st.gapsClosed == 1 && b1.c[0] == G.substr(0, 4000), "T11 on S1: closed and equals the truth");
-        check(b5.st.gapsClosed == 1 && b5.c[0] == G.substr(0, 4000), "T11 on S5: closed and equals the truth");
-        check(b3.c == a3.c && b4.c == a4.c, "T11 on: release closures (S3, S4) byte-identical");
+        check(b1.st.gapsClosed == 1 && b1.c[0] == G.substr(0, 4000), "fix 11 on S1: closed and equals the truth");
+        check(b5.st.gapsClosed == 1 && b5.c[0] == G.substr(0, 4000), "fix 11 on S5: closed and equals the truth");
+        check(b3.c == a3.c && b4.c == a4.c, "fix 11 on: release closures (S3, S4) byte-identical");
         check(bp.st.gapsClosed == 1 && bp.c[0] == pc.truthClosed,
-              "T11 on paralog: closed through the branch point to the true locus");
+              "fix 11 on paralog: closed through the branch point to the true locus");
 #ifndef T_RELEASE_API
         check(b1.st.backoff == 60 && b1.st.closedAfterBackoff == 1 && b1.st.trimmedBp == 15 &&
-                  b1.st.seedBackedOff == 1, "T11 on S1: counters closedAfterBackoff=1 trimmedBp=15");
+                  b1.st.seedBackedOff == 1, "fix 11 on S1: counters closedAfterBackoff=1 trimmedBp=15");
         check(b5.st.closedAfterBackoff == 1 && b5.st.targetBackedOff == 1 && b5.st.trimmedBp == 16,
-              "T11 on S5: counters targetBackedOff=1 trimmedBp=16");
+              "fix 11 on S5: counters targetBackedOff=1 trimmedBp=16");
         check(b3.st.closedAfterBackoff == 0 && b4.st.closedAfterBackoff == 0 && b3.st.backoffAttempts == 0,
-              "T11 on: no back-off where release closed");
+              "fix 11 on: no back-off where release closed");
         check(bp.st.closedAfterBackoff == 1 && bp.st.trimmedBp == 10 && bp.st.backoffAttempts >= 2,
-              "T11 on paralog: the paralog-branch anchor fails first, trimmedBp=10");
+              "fix 11 on paralog: the paralog-branch anchor fails first, trimmedBp=10");
 #endif
         // "1" means the default budget; the umbrella turns it on too.
         setenv("TESSERACT_FIX_GAPFILL_BACKOFF", "1", 1);
         Run d1 = close({s1}, r1);
-        check(d1.c[0] == G.substr(0, 4000), "T11 BACKOFF=1 (default budget) closes S1");
+        check(d1.c[0] == G.substr(0, 4000), "fix 11 BACKOFF=1 (default budget) closes S1");
         clearEnv();
         setenv("TESSERACT_FIXES", "1", 1);
         Run u1 = close({s1}, r1);
-        check(u1.c[0] == G.substr(0, 4000), "T11 umbrella closes S1");
+        check(u1.c[0] == G.substr(0, 4000), "fix 11 umbrella closes S1");
         setenv("TESSERACT_FIX_GAPFILL_BACKOFF", "0", 1);
         Run z1 = close({s1}, r1);
-        check(z1.c[0] == s1, "T11 umbrella with BACKOFF=0: release behaviour");
+        check(z1.c[0] == s1, "fix 11 umbrella with BACKOFF=0: release behaviour");
         clearEnv();
     }
 
-    // ================================ T27 ==============================================
+    // ================================ fix 27 ==============================================
     {
         std::mt19937 rng(27027);
         std::string G(1200, 'A');
@@ -331,7 +331,7 @@ int main() {
 #ifndef T_RELEASE_API
         const auto pa = ts::readsWithInputAmbiguity(sa, 2), pb = ts::readsWithInputAmbiguity(sb, 2);
         const auto pcv = ts::readsWithInputAmbiguity(sc, 2), pk = ts::readsWithInputAmbiguity(sk, 2);
-        check(pa.size() == 4 && pa[0] && pa[1] && !pa[2] && !pa[3], "T27 provenance flags exactly the N reads");
+        check(pa.size() == 4 && pa[0] && pa[1] && !pa[2] && !pa[3], "fix 27 provenance flags exactly the N reads");
         const auto *ppa = &pa, *ppb = &pb, *ppc = &pcv, *ppk = &pk;
 #else
         const std::vector<uint8_t> *ppa = nullptr, *ppb = nullptr, *ppc = nullptr, *ppk = nullptr;
@@ -340,25 +340,25 @@ int main() {
         clearEnv();
         Run a = close({scaffold}, sa, 1, ppa), b = close({scaffold}, sb, 1, ppb), c = close({scaffold}, sc, 1, ppc);
         Run k = close({scaffold}, sk, 1, ppk);
-        check(base(a) == 'A', "T27 off A: closed with 'A' where every covering read has N (release)");
-        check(base(b) == 'A', "T27 off B: closed with 'A' although the only observation is 'C' (release)");
-        check(c.st.gapsClosed == 0 && c.st.gapsAmbiguous == 1, "T27 off C: phantom 'A' makes it ambiguous (release)");
-        check(base(k) == 'C', "T27 off control: closed with 'C'");
+        check(base(a) == 'A', "fix 27 off A: closed with 'A' where every covering read has N (release)");
+        check(base(b) == 'A', "fix 27 off B: closed with 'A' although the only observation is 'C' (release)");
+        check(c.st.gapsClosed == 0 && c.st.gapsAmbiguous == 1, "fix 27 off C: phantom 'A' makes it ambiguous (release)");
+        check(base(k) == 'C', "fix 27 off control: closed with 'C'");
 
         setenv("TESSERACT_FIX_GAPFILL_SKIP_INPUT_N", "1", 1);
         Run a2 = close({scaffold}, sa, 1, ppa), b2 = close({scaffold}, sb, 1, ppb), c2 = close({scaffold}, sc, 1, ppc);
         Run k2 = close({scaffold}, sk, 1, ppk);
-        check(a2.st.gapsClosed == 0, "T27 on A: gap stays open");
-        check(b2.st.gapsClosed == 0, "T27 on B: gap stays open");
-        check(base(c2) == 'C' && c2.c[0] == G, "T27 on C: closed with the observed 'C', equals the truth");
-        check(k2.c == k.c, "T27 on control: unchanged");
+        check(a2.st.gapsClosed == 0, "fix 27 on A: gap stays open");
+        check(b2.st.gapsClosed == 0, "fix 27 on B: gap stays open");
+        check(base(c2) == 'C' && c2.c[0] == G, "fix 27 on C: closed with the observed 'C', equals the truth");
+        check(k2.c == k.c, "fix 27 on control: unchanged");
 #ifndef T_RELEASE_API
         check(a2.st.skipInputN && a2.st.inputNProvenance && a2.st.readsInputN == 2 &&
                   a2.st.recruitedInputN == 2 && a2.st.kmersSkippedInputN == 2 * 31,
-              "T27 on A: counters reads_input_n=2 kmers_skipped_input_n=62");
+              "fix 27 on A: counters reads_input_n=2 kmers_skipped_input_n=62");
         Run np = close({scaffold}, sa, 1, nullptr);
         check(base(np) == 'A' && np.st.skipInputN && !np.st.inputNProvenance,
-              "T27 on without provenance: release reading, provenance=0 reported");
+              "fix 27 on without provenance: release reading, provenance=0 reported");
 #endif
         clearEnv();
     }

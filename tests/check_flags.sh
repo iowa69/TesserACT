@@ -55,6 +55,21 @@ do
   if run "$d" $spec && [ -s "$d/contigs.fasta" ]; then ok "$spec"; else bad "$spec" "run failed"; fi
 done
 
+# --- 1b. a flag that cannot act says so --------------------------------------
+# The one-fragment bridge extends the dropout bridge and its two-fragment floor.
+# SINGLE_GUARD is one of the alpha rules and gives the same warning in its own name, so it is off here.
+for spec in "TESSERACT_DROPOUT_BRIDGE=0" "TESSERACT_DROPOUT_BRIDGE_MIN_READS=3" "TESSERACT_DROPOUT_BRIDGE_MIN_READS=2"; do
+  d="$TMP/single${spec##*_}"; mkdir -p "$d"
+  env TESSERACT_SINGLE_GUARD=0 TESSERACT_DROPOUT_SINGLE=1 "$spec" "$BIN" -1 "$R1" -2 "$R2" -o "$d" -t 4 > "$d.log" 2>&1
+  cat "$d/assembly.log" >> "$d.log" 2>/dev/null
+  n=$(grep -c 'TESSERACT_DROPOUT_SINGLE has no effect' "$d.log"); acts=$(grep -c 'dropout-single-cal' "$d.log")
+  if [ "$spec" = "TESSERACT_DROPOUT_BRIDGE_MIN_READS=2" ]; then
+    if [ "$n" -eq 0 ] && [ "$acts" -gt 0 ]; then ok "DROPOUT_SINGLE acts with $spec"; else bad "DROPOUT_SINGLE with $spec" "warnings=$n calibrations=$acts"; fi
+  else
+    if [ "$n" -gt 0 ] && [ "$acts" -eq 0 ]; then ok "DROPOUT_SINGLE warns with $spec"; else bad "DROPOUT_SINGLE with $spec" "warnings=$n calibrations=$acts"; fi
+  fi
+done
+
 # --- 2. flags that must be rejected ----------------------------------------
 for spec in "-k 4" "-k 200" "--mode nonsense" "--map-polish nonsense" "--nosuchflag" \
             "--tie-ratio 0" "--min-link -5" "-t 0" "--simplify-rounds 0" \
@@ -74,7 +89,7 @@ for e in "TESSERACT_MIN_FALLBACK_DEST=1e9" "TESSERACT_MIN_FALLBACK_DEST=abc" \
          "TESSERACT_SPADES_RR_SUPPORT_RATIO=1.5" "TESSERACT_EC_ALL_LINKS=yes" "TESSERACT_LEDGER=2" \
          "TESSERACT_EVALUATE=true" "TESSERACT_LINKAGE_VETO=2" "TESSERACT_ARM_CORE=yes" \
          "TESSERACT_SELFCAL=2" "TESSERACT_STRAND_BUBBLES=yes" "TESSERACT_STRAND_FLOOR=1.5" "TESSERACT_STRAND_CAP=abc" \
-         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes"; do
+         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes" "TESSERACT_ONE_PLACE=3" "TESSERACT_ONE_PLACE=on" "TESSERACT_SHORT_PIECES=2" "TESSERACT_THIN_ORGANISM=2"; do
   d="$TMP/e$(printf '%s' "$e" | tr -c 'A-Za-z0-9' '_')"; mkdir -p "$d"
   env "$e" "$BIN" -1 "$R1" -2 "$R2" -o "$d" -t 4 > "$d.log" 2>&1; rc=$?
   if [ "$rc" -ne 2 ]; then bad "reject env $e" "exit $rc, expected 2"

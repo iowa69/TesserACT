@@ -1,4 +1,4 @@
-// The decision-matrix rule engine (v1.8, review/v18/patterns/DECISION_MATRIX.md sections 2-5).
+// The decision-matrix rule engine (v1.8, DECISION_MATRIX.md sections 2-5).
 //
 // One engine, seven decision classes (TIP, BULGE, CON, ISO, REP, JOIN, GAP). A decision is
 //     feature vector -> first matching row of the class matrix (priority order) -> verdict

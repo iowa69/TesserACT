@@ -1,8 +1,8 @@
-// T36 (build_v3, G-graph): joinDeadEnds in simplify() -- skipped when it cannot join.
+// fix 36 (1.4-dev, graph): joinDeadEnds in simplify() -- skipped when it cannot join.
 //
 // joinDeadEnds forces its overlap to exactly k-1, and build() already links every exact
 // (k-1) overlap between solid k-mers, so on a graph from build() it never joins anything,
-// yet simplify() called it every round and it copied every dead-end unitig. build_v3 runs
+// yet simplify() called it every round and it copied every dead-end unitig. 1.4-dev runs
 // it only when a cheap exact count of (k-1) tail/head pairs finds a candidate, and prints
 //   k=<k> [joindeadends] requested= effective= roundsSkipped= pairsFound= calls= joined=
 // on every simplify() call.

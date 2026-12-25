@@ -4,12 +4,12 @@
 // off (TESSERACT_FIXES=0; since 1.4.0 the umbrella is on when unset) each function reproduces
 // the release 1.3.0 behaviour exactly.
 //
-// G-emit fixes in here (combo3, 2026-09-25):
-//   T37  dedup prefilter (output-neutral, unconditional)
-//   T10  TESSERACT_FIX_BOUNDARY_SAFE_TRIM  -- one victim per physical overlap; keep k-1
-//   T22  TESSERACT_FIX_TRIM_COPY_GUARD     -- copy-number-aware victim choice with evidence
-//   T25  TESSERACT_FIX_SPLIT_POSTPROCESS   -- per-piece coverage/tag, 2k floor, dedup
-//   T26  TESSERACT_FIX_AGP_GFA_V2          -- AGP/P-lines describe the written contigs
+// emission fixes in here (the 1.4 defect list, 2026-09-25):
+//   fix 37  dedup prefilter (output-neutral, unconditional)
+//   fix 10  TESSERACT_FIX_BOUNDARY_SAFE_TRIM  -- one victim per physical overlap; keep k-1
+//   fix 22  TESSERACT_FIX_TRIM_COPY_GUARD     -- copy-number-aware victim choice with evidence
+//   fix 25  TESSERACT_FIX_SPLIT_POSTPROCESS   -- per-piece coverage/tag, 2k floor, dedup
+//   fix 26  TESSERACT_FIX_AGP_GFA_V2          -- AGP/P-lines describe the written contigs
 #pragma once
 
 #include <cstddef>
@@ -37,7 +37,7 @@ struct Dovetail {
 std::vector<Dovetail> findTerminalDovetails(const std::vector<std::string>& seqs,
                                             size_t minOverlap, size_t window);
 
-// ---- T37: exact containment with an exact negative prefilter -------------------------------
+// ---- fix 37: exact containment with an exact negative prefilter -------------------------------
 struct DedupStats {
     size_t queried = 0;          // sequences tested against the kept text
     size_t exactSearches = 0;    // std::string::find calls actually made
@@ -64,8 +64,9 @@ struct EmitPiece {
     std::string tag;
     double cov = 0;
     std::string cutFrontSeq, cutBackSeq;   // bases the terminal trim removed, in piece orientation
-    uint8_t drop = 0;             // 0 written; 1 below the length floor, 2 exact duplicate (T25)
+    uint8_t drop = 0;             // 0 written; 1 below the length floor, 2 exact duplicate (fix 25)
     std::string name;             // final contigs.fasta name, once assigned
+    std::vector<uint64_t> walk;   // its own walk, when the scaffold has none (one_place.h)
 };
 
 // Release split: maximal non-N runs of every scaffold ('N' and 'n' both split).
@@ -88,7 +89,7 @@ std::vector<size_t> mapSegmentsToPieces(const std::string& scaffold,
                                         const std::vector<PathSegment>& segs,
                                         const UnitigGraph& g);
 
-// ---- T25 ------------------------------------------------------------------------------------
+// ---- fix 25 ------------------------------------------------------------------------------------
 struct SplitPostStats {
     bool enabled = false;
     size_t pieces = 0, multiPieceScaffolds = 0;
@@ -104,8 +105,8 @@ void splitPostprocess(std::vector<EmitPiece>& pieces, const std::vector<std::str
                       SplitPostStats& st);
 void logSplitPost(const SplitPostStats& st);
 
-// ---- T10 / T22: the terminal dovetail trim -------------------------------------------------
-// Evidence about one contig end holding a terminal segment (T22 stage 2).
+// ---- fix 10 / fix 22: the terminal dovetail trim -------------------------------------------------
+// Evidence about one contig end holding a terminal segment (fix 22 stage 2).
 struct EndEvidence {
     size_t consistent = 0;     // pairs anchored in the unique flank whose mate lies in the segment where predicted
     size_t inconsistent = 0;   // pairs predicted wholly inside the contig whose mate is not found there
@@ -123,14 +124,14 @@ using EndEvidenceFn = std::function<std::vector<EndEvidence>(const std::vector<E
 struct TrimConfig {
     size_t minOverlap = 0;       // release: max(--trim-overlap, finalK)
     int k = 0;                   // final k
-    bool boundarySafe = false;   // T10
-    bool copyGuard = false;      // T22
+    bool boundarySafe = false;   // fix 10
+    bool copyGuard = false;      // fix 22
 };
 struct TrimStats {
     size_t trimmed = 0, trimmedBases = 0;
-    // T10
+    // fix 10
     size_t boundaryBpKept = 0, equalLenFlips = 0, skippedByBoundary = 0;
-    // T22
+    // fix 22
     size_t components = 0, nonBipartite = 0, guardDiffers = 0, guardApplied = 0;
     size_t evidenceSwitched = 0, evidenceRefused = 0, endsRescued = 0, releaseCutsAvoided = 0;
 };
@@ -142,13 +143,13 @@ TrimStats trimTerminalOverlaps(std::vector<std::string>& seqs, const TrimConfig&
                                const EndEvidenceFn* evidence);
 void logTrimCounters(const TrimConfig& cfg, const TrimStats& st);
 
-// Read-pair evidence for the copy guard (T22 stage 2): one pass over the reads.
+// Read-pair evidence for the copy guard (fix 22 stage 2): one pass over the reads.
 std::vector<EndEvidence> gatherEndEvidence(const std::vector<std::string>& seqs,
                                            const std::vector<EndQuery>& queries,
                                            const SequenceStore& reads, const InsertModel& insert,
                                            int threads);
 
-// ---- T26: AGP and GFA paths that describe contigs.fasta ------------------------------------
+// ---- fix 26: AGP and GFA paths that describe contigs.fasta ------------------------------------
 struct AgpGfaStats {
     bool enabled = false;
     size_t w = 0, wPartner = 0, wUnlisted = 0, nPaired = 0, nUnspecified = 0;
@@ -160,13 +161,14 @@ struct AgpGfaStats {
 bool writeAgpV2(const std::string& path, const std::vector<std::string>& scaffolds,
                 const std::vector<std::string>& scaffoldNames, const std::vector<EmitPiece>& pieces,
                 const std::string& gapEvidence, AgpGfaStats& st, std::string& error);
-// One P-line per written contig whose own walk spells it exactly; the rest are dropped.
+// One P-line per written contig whose own walk spells it exactly; the rest are dropped. A scaffold without a walk
+// may hold pieces with one of their own.
 std::vector<GfaPath> contigPathsV2(const std::vector<std::string>& scaffolds,
                                    const std::vector<GfaPath>& paths, const UnitigGraph& g,
                                    const std::vector<EmitPiece>& pieces, AgpGfaStats& st);
 void logAgpGfa(const AgpGfaStats& st);
 
-// ---- T17 -------------------------------------------------------------------------------------
+// ---- fix 17 -------------------------------------------------------------------------------------
 // Fills rep.contigPieces/contigTotal/contigLargest/contigN50 from the records contigs.fasta
 // holds, and rep.scaffoldGaps with the number of N-runs of any length in the scaffolds.
 void computeContigStats(const std::vector<std::string>& records,

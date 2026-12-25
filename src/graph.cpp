@@ -499,7 +499,7 @@ bool UnitigGraph::mergeInto(uint32_t u, int ue) {
         if (fl.to == v) {
             // Only a hairpin (v.vFar -> v.vFar) reaches here: a link from v's far end to its
             // attaching end ve would have made ve a branch point, refused above. v's far end
-            // is now u's end ue, so that is where the hairpin belongs (T28).
+            // is now u's end ue, so that is where the hairpin belongs (fix 28).
             if (keepHairpins_ && fl.toEnd == vFar) {
                 addLink(u, ue, u, ue);
                 ++hairpinsKept_;
@@ -1208,7 +1208,7 @@ bool lowComplexity(const std::string& s) {
 
 namespace {
 
-// T36: the number of ordered pairs of live dead ends, on different unitigs, where the
+// fix 36: the number of ordered pairs of live dead ends, on different unitigs, where the
 // (k-1)-mer leaving one equals the (k-1)-mer entering the other. That is a superset of
 // what joinDeadEnds can join (it additionally refuses low-complexity overlaps and uses
 // each end once), so when this is 0 a joinDeadEnds call joins nothing and changes
@@ -1596,7 +1596,7 @@ void UnitigGraph::simplify(double meanCoverage, int readLength, bool verbose,
 // locally-weak removal and no dead-end join, two passes always and then until a pass removes
 // nothing, ten at most. It shares this body so that the two cannot drift apart.
 //
-// The v1.8 graph flags (src/v18_flags.h; review/v18/spades/PORT_SPEC.md 5.1-5.8) are read once,
+// The v1.8 graph flags (src/v18_flags.h; the port specification 5.1-5.8) are read once,
 // here. With all of them off, and cleanupPass false, every statement below computes what it
 // computed in 1.7.0.
 void UnitigGraph::simplifyRun(double meanCoverage, int readLength, bool verbose,
@@ -1615,7 +1615,7 @@ void UnitigGraph::simplifyRun(double meanCoverage, int readLength, bool verbose,
     const double kTipLenMult = [] {
         // Swept against SPAdes' tc_lb 3.5 on low-coverage strains. TesserACT's legacy
         // ceiling of max(2k, readLength) is ~1.7x shorter than SPAdes', and the LENGTH
-        // bound -- not the coverage ratio -- is what dominates: on ERR11578724 the ratio
+        // bound -- not the coverage ratio -- is what dominates: on one thin library the ratio
         // change alone gave 24,171 while ratio+length gave 353,308 against a legacy
         // 8,989, a 39x gain, with genome fraction RISING 95.48 -> 95.78.
         return env::real("TESSERACT_TIP_LEN_MULT", 3.5);
@@ -1644,7 +1644,7 @@ void UnitigGraph::simplifyRun(double meanCoverage, int readLength, bool verbose,
     }
     const size_t bubbleLen = static_cast<size_t>(std::max(3 * k_, 2 * readLength));
 
-    // T29 / T36 counters and the T29 flag, read on every call.
+    // fix 29 / fix 36 counters and the fix 29 flag, read on every call.
     const bool countAll = fixflags::fixLevel("TESSERACT_FIX_SIMPLIFY_COUNT_ALL") > 0;
     size_t hiddenStops = 0, roundsRun = 0;
     double stoppedAtRamp = 0.0;
@@ -1861,7 +1861,7 @@ void UnitigGraph::simplifyRun(double meanCoverage, int readLength, bool verbose,
         // rule can supply, because there was no edge to decide between. Default it on at
         // a conservative overlap; set 0 to restore the old behaviour.
         const size_t joinOverlap = static_cast<size_t>(env::integer("TESSERACT_JOIN_DEADENDS", 31));
-        // T36 (build_v3, output-neutral): joinDeadEnds forces its overlap to exactly k-1,
+        // fix 36 (1.4-dev, output-neutral): joinDeadEnds forces its overlap to exactly k-1,
         // and build() has already linked every exact (k-1) overlap, so on this path it has
         // never joined anything (0 over 36 panel graphs and 1,516 randomised rounds) while
         // copying every dead-end unitig each round. It now runs only when the cheap exact
@@ -1891,7 +1891,7 @@ void UnitigGraph::simplifyRun(double meanCoverage, int readLength, bool verbose,
         st.totalLength = totalLength();
         size_t changes = st.tipsRemoved + st.bubblesPopped +
                          st.chimerasRemoved + st.isolatedRemoved;
-        // T29 (build_v3, TESSERACT_FIX_SIMPLIFY_COUNT_ALL=1, default off): a round whose only
+        // fix 29 (1.4-dev, TESSERACT_FIX_SIMPLIFY_COUNT_ALL=1, default off): a round whose only
         // deletions were locally-weak unitigs (or whose only edits were dead-end joins) still
         // changed the graph, and the tips and connectors it exposed deserve the next,
         // stronger-ramped round. The legacy rule stopped there.

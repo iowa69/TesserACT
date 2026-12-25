@@ -1,6 +1,6 @@
-// T08 (build_v3, G-graph): the legacy gap-close nominator and TESSERACT_FIX_GAP_NOMINATOR.
+// fix 8 (1.4-dev, graph): the legacy gap-close nominator and TESSERACT_FIX_GAP_NOMINATOR.
 //
-// Ported from the T08 verification probe (combo3/verify/T08). The legacy walk continues
+// Ported from the fix 8 verification probe (its own test case). The legacy walk continues
 // from the tip's end after a link that flips stored orientation, tests non-branching on
 // the far end, and indexes k-mers strand-blind, first writer wins -- so which read pairs
 // vote for a tip depends on how the unitigs happen to be STORED.

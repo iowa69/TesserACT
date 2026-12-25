@@ -1,4 +1,4 @@
-// v1.8 PORT 5.5: TESSERACT_SPADES_SCHEDULE (review/v18/spades/PORT_SPEC.md; the round loop of
+// v1.8 PORT 5.5: TESSERACT_SPADES_SCHEDULE (the port specification; the round loop of
 // UnitigGraph::simplifyRun, src/graph.cpp).
 //
 // SPAdes' schedule: ten iterations of tips, bubbles, connections that all run whatever they
@@ -7,7 +7,7 @@
 // nothing, ten more at most. The release loop ramps every rule from 0.4 and stops at the first
 // quiet round, wherever the ramp then stands.
 //
-//   1. PORT_SPEC's case: a connection that only becomes removable at iteration 9 while
+//   1. the port specification's case: a connection that only becomes removable at iteration 9 while
 //      iterations 2-8 remove nothing. With the flag it is removed; without it the loop ends at
 //      the first quiet round and the connection stays.
 //   2. All ten ramped iterations run on a graph with nothing to remove, plus the one quiet

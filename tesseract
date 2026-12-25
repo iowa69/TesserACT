@@ -17,7 +17,7 @@
 #                 that has a model, the summary says so -- it never applies the model by itself.
 set -uo pipefail
 
-VERSION="1.8.0b2"
+VERSION="1.9.0a0"
 # Where this script really lives, following symlinks without GNU readlink -f (macOS).
 src="${BASH_SOURCE[0]}"
 while [ -h "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case "$src" in /*) ;; *) src="$d/$src" ;; esac; done
@@ -113,7 +113,8 @@ RUN CONTROL
   --keep-going         with --force, ignore failed output checks in the exit status
 
 OUTPUT (in OUTDIR)
-  contigs.fasta        the assembly
+  contigs.fasta        the assembly; records marked _short behind the contigs are graph pieces that no contig holds
+  thin_contigs.fasta   only when a second, thin organism is certain: its contigs, kept apart from the assembly
   scaffolds.fasta      contigs joined across gaps of estimated size (only when gaps remain)
   SUMMARY.txt          what was checked, every warning, and what to do about it
   report.html          the run in a browser; report.json for scripts
@@ -513,12 +514,17 @@ check_dir() {   # $1 = assembly dir, $2 = label, $3 = assembler exit status
         || pf OK "scaffolds.fasta" "not written: every scaffold join was closed with sequence, contigs.fasta is complete"
     [ -s "$d/contigs.fasta" ] || return
     local st
+    # Records marked _short are pieces of the graph written behind the contigs: checked like every record, but
+    # counted apart, so that the numbers here are those of report.json.
     st=$(LC_ALL=C awk '
-        /^>/ { if (name != "") { if (len == 0) empty++; print len > "/dev/stderr"; tot += len; n++ }
-               name = substr($1, 2); if (seen[name]++) dup++; len = 0; next }
+        function done() { if (name == "") return
+               if (len == 0) empty++
+               if (name ~ /_short$/) { sn++; sb += len; return }
+               print len > "/dev/stderr"; tot += len; n++ }
+        /^>/ { done(); name = substr($1, 2); if (seen[name]++) dup++; len = 0; next }
         { if ($0 ~ /[^ACGTNacgtn]/) badch++; len += length($0) }
-        END { if (name != "") { if (len == 0) empty++; print len > "/dev/stderr"; tot += len; n++ }
-              printf "%d %d %d %d %d\n", n, tot, dup + 0, empty + 0, badch + 0 }' "$d/contigs.fasta" 2> "$d/.lens")
+        END { done(); printf "%d %d %d %d %d %d %d\n", n, tot, dup + 0, empty + 0, badch + 0, sn + 0, sb + 0 }' "$d/contigs.fasta" 2> "$d/.lens")
+    local shortn shortbp; read -r shortn shortbp < <(printf '%s\n' "$st" | cut -d' ' -f6,7)
     # N50/N90 and L50/L90 over every contig written (no length filter).
     local big n50 n90 l50 l90
     read -r big n50 n90 l50 l90 < <(sort -rn "$d/.lens" | awk -v t="$(printf '%s' "$st" | cut -d' ' -f2)" '
@@ -530,9 +536,15 @@ check_dir() {   # $1 = assembly dir, $2 = label, $3 = assembler exit status
     rm -f "$d/.lens"
     st="$(printf '%s' "$st" | awk -v b="${big:-0}" -v m="${n50:-0}" '{ print $1, $2, b, m, $3, $4, $5 }')"
     read -r n tot big n50 dup empty badch <<< "$st"
-    [ "$dup$empty$badch" = "000" ] && pf OK "contigs.fasta" "$n contigs, $tot bp; largest $big; N50 $n50 (L50 $l50); N90 $n90 (L90 $l90)" \
+    [ "$dup$empty$badch" = "000" ] && pf OK "contigs.fasta" "$n contigs, $tot bp; largest $big; N50 $n50 (L50 $l50); N90 $n90 (L90 $l90)$( [ "${shortn:-0}" -gt 0 ] && printf '; behind them %d short graph pieces marked _short (%d bp), not counted' "$shortn" "$shortbp")" \
         || pf FAIL "contigs.fasta" "malformed: $dup duplicate names, $empty empty records, $badch lines with non-ACGTN characters"
     STATS=("contigs	$n" "total_bp	$tot" "largest	$big" "N50	$n50" "L50	$l50" "N90	$n90" "L90	$l90")
+    [ "${shortn:-0}" -gt 0 ] && STATS+=("short_pieces	$shortn" "short_pieces_bp	$shortbp")
+    local thin; thin=$(grep -m1 '^\[thin-organism\] certain=1 ' "$d/assembly.log" 2>/dev/null)
+    if [ -n "$thin" ] && [ -s "$d/thin_contigs.fasta" ]; then
+        pf WARN "second organism" "$(printf '%s' "$thin" | awk -v n="$(grep -c '^>' "$d/thin_contigs.fasta")" '{ for (i = 2; i <= NF; i++) { split($i, a, "="); v[a[1]] = a[2] }
+            printf "%d contigs (%.0f kb) at about %.0fx beside %.0fx are another organism, probably contamination: written to thin_contigs.fasta, not to contigs.fasta", n, v["thin_bases"] / 1000, v["thin_depth"], v["main_depth"] }')"
+    fi
     local gexp="${GSIZE:-}"
     [ -z "$gexp" ] && [ -n "${detected:-}" ] && gexp="$(genome_mb_for "$detected")"
     if [ -n "$gexp" ] && [ "$tot" -gt 0 ]; then

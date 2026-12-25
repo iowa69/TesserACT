@@ -11,7 +11,7 @@
 //      opens it; a strand-skewed, a single-strand, a LOCUS-skewed (long unitigs balanced, short ones
 //      one-strand) and a shallow library close it, and a closed gate still lets a REAL call protect an
 //      arm while it pops nothing the release would not; a q05 of 0.2 to 0.3 is the flat fallback.
-//      Also: the classifier in the regime fitted on 64 (kappa 93, eps 0.01): a leaky arm is undecided.
+//      Also: the classifier in the regime fitted on E. coli library 2 (kappa 93, eps 0.01): a leaky arm is undecided.
 //   4. popBubbles: a REAL arm (balanced) at ratio 0.25 is never popped (release pops it at 0.3); an ERROR
 //      arm (one strand) at 0.45 is popped (release keeps it); an UNDECIDED arm is popped at 0.167 and
 //      kept at 0.25; the floor pops any class at 0.04; switches off (no Rung, or the switch off) = release.
@@ -172,7 +172,7 @@ void bayesFactor() {
     selfcal::Model loose = m;
     loose.kappa = 4;
     expect(loose.logBF(12, 1) > m.logBF(12, 1), "2: a loose prior makes the same arm look more real");
-    // the regime fitted on 64 (kappa 93, eps 0.01): the two-hypothesis BF alone calls a 14 % leak REAL
+    // the regime fitted on E. coli library 2 (kappa 93, eps 0.01): the two-hypothesis BF alone calls a 14 % leak REAL
     selfcal::Model f64;
     f64.fitted = true;
     f64.kappa = 93;

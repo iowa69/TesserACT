@@ -18,11 +18,14 @@
 
 #include "dm_audit.h"
 #include "emit_fixflags.h"
+#include "fill_check.h"
+#include "gapfill_copy.h"
 #include "gapfill_thread.h"
 #include "kmer.h"
 #include "ledger.h"
 #include "util.h"
 #include "v18_flags.h"
+#include "weak_kmer.h"
 
 namespace ts {
 
@@ -57,7 +60,7 @@ constexpr double kDominanceRatio = 3.0;
 
 constexpr uint32_t kAmbiguousGap = UINT32_MAX;
 
-// T11 back-off limits: moved anchors tried per side, and the expansion budget all back-off
+// fix 11 back-off limits: moved anchors tried per side, and the expansion budget all back-off
 // ladders of one gap may spend together (the release ladder alone may spend 3 budgets).
 constexpr size_t kBackoffCandidatesPerSide = 8;
 constexpr long long kBackoffExpansionBudget = 8LL * kMaxExpansions;
@@ -99,7 +102,7 @@ struct Walker {
     uint16_t minCount;
     int expansions = 0;
     std::vector<Solution> solutions;
-    // T09: set when the expansion budget stopped the search while some branch was still
+    // fix 9: set when the expansion budget stopped the search while some branch was still
     // unexplored. The walk returns at exactly the release points; this only records it.
     bool truncated = false;
 
@@ -285,7 +288,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                        int threads, int k, int flank,
                        const std::vector<uint8_t>* inputAmbiguousReads,
                        const std::vector<uint8_t>* allow, size_t* blocked,
-                       const GapFillThreadContext* threadCtx) {
+                       const GapFillThreadContext* threadCtx,
+                       const fillcheck::Context* check) {
     if (blocked) *blocked = 0;
     GapFillStats stats;
     util::Timer timer;
@@ -298,14 +302,14 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // absolute 12 on every pool deeper than 100x, which is where the pool also holds the most
     // reads of other repeat copies (E. coli libraries 1/2 run at 100-600x in their GC-rich regions).
     const bool localFloor = v18::resolverRules().gapfillLocalFloor;
-    // TESSERACT_GAPFILL_PROVE_TRUNCATED (regression review, K. pneumoniae library 2): T09
+    // TESSERACT_GAPFILL_PROVE_TRUNCATED (regression review, K. pneumoniae library 2): fix 9
     // withholds every closure whose search ran out of budget, because "one path" and
     // "dominates the rest" are unproven on a prefix of the paths. Most of that budget is spent
     // on paths the dominance rule would discard anyway. With the flag such a closure gets one
     // more search at the dominance floor -- floor(best weakest / kDominanceRatio) + 1 -- which
     // can only omit paths the best path dominates; when THAT search finishes (no budget stop,
     // no solution cap) and still gives one path or a dominant one, the closure is proven under
-    // the unchanged rule and is taken. Otherwise it stays withheld. Only meaningful with T09 on.
+    // the unchanged rule and is taken. Otherwise it stays withheld. Only meaningful with fix 9 on.
     const bool proveTruncated = env::on("TESSERACT_GAPFILL_PROVE_TRUNCATED", false);
     // R2 (src/gapfill_thread.h), read per call, both default 0.
     // GT (TESSERACT_GAPFILL_THREAD_WORD; 1 = decide, 2 = audit): a gap the release ladder left
@@ -326,11 +330,11 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         int expansions = 0;
     };
     std::vector<GapAudit> gapAudit;
-    // T11 also for gaps nothing spanned although both anchors clear the floor. On thin
+    // fix 11 also for gaps nothing spanned although both anchors clear the floor. On thin
     // libraries the seed is usually the last k bases of a contig that runs 1-2 bases into an
     // error stub: the stub k-mer is spelled by the 2-3 reads that carry the error, so it is not
     // "low", yet no walk from it reaches the target. Measured on an Acinetobacter library (17x): seed counts
-    // 2-4 against target counts 5-37 at the open gaps. Default off; every gap T11 already
+    // 2-4 against target counts 5-37 at the open gaps. Default off; every gap fix 11 already
     // handles, and every release closure, is unchanged.
     const bool backoffUnspanned = defaults::gapfillBackoffUnspanned();   // opt-in (src/defaults.h)
     std::atomic<size_t> nUnspannedTried{0}, nUnspannedClosed{0};
@@ -381,7 +385,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // base may be seen in >= 2 of their fragments and more often than the path's own. The
     // anchors are checked too: in that 8x case the paralog's bases sat in the seed
     // k-mer, a dead-end tip the graph had already followed into the other copy, and the fill
-    // written from it was clean. Refused there, the T11 back-off can still step past the tip.
+    // written from it was clean. Refused there, the fix 11 back-off can still step past the tip.
     // Two refinements, both from fills that check refused although every base was right:
     //  - A read whose whole placement disagrees with the context at more than
     //    max(kFloor1NoisyMismatch, kFloor1NoisyFraction of its overlap) bases is a degraded
@@ -409,7 +413,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     stats.skipInputN = skipInputN;
     const bool provenance = inputAmbiguousReads != nullptr && inputAmbiguousReads->size() == reads.size();
     stats.inputNProvenance = provenance;
-    // T27: only a read that carried a non-ACGT base in the input is read with its ambiguous
+    // fix 27: only a read that carried a non-ACGT base in the input is read with its ambiguous
     // positions skipped. Every other read keeps the release raw read-through of correction
     // masks, which is what this stage relies on at coverage dropouts.
     const bool useInputN = skipInputN && provenance;
@@ -425,6 +429,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
 
     // ---- 1. locate the gaps ---------------------------------------------
     std::vector<Gap> gaps;
+    std::vector<size_t> runOf;   // the N-run each gap is, counted over all runs (fill_check.h)
     for (uint32_t c = 0; c < contigs.size(); ++c) {
         const std::string& s = contigs[c];
         uint32_t i = 0;
@@ -442,7 +447,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             const uint32_t len = j - i;
             const bool roomLeft = i >= std::max<uint32_t>(kMinFlank, static_cast<uint32_t>(k));
             const bool roomRight = s.size() - j >= std::max<uint32_t>(kMinFlank, static_cast<uint32_t>(k));
-            if (len <= kMaxGapLen && roomLeft && roomRight) gaps.push_back({c, i, len});
+            if (len <= kMaxGapLen && roomLeft && roomRight) { gaps.push_back({c, i, len}); runOf.push_back(stats.gapsSeen - 1); }
             i = j;
         }
     }
@@ -552,6 +557,9 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     if (threadMode != 0 || domCal) relOf.resize(gaps.size());
     std::atomic<size_t> cursor{0};
     std::atomic<size_t> nAmbiguous{0}, nNoPath{0}, nThinPool{0}, nBudget{0};
+    enum : uint8_t { kLeftNot, kLeftThin, kLeftAmbiguous, kLeftNoPath, kLeftBudget };
+    std::vector<uint8_t> leftAs(gaps.size(), kLeftNot);   // which of these counts an open gap is in
+    std::vector<uint8_t> ownFill(gaps.size(), 0);         // TESSERACT_GAPFILL_COPY closures
     std::atomic<size_t> nSeedGone{0}, nTargetGone{0};
     std::atomic<size_t> dbgDepth{0}, dbgFloor{0};
     std::atomic<size_t> nTruncated{0}, nTruncAccepted{0}, nTruncRefused{0}, nCapped{0}, nCappedAccepted{0};
@@ -808,7 +816,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             // *ambiguous* result would be pointless: a lower floor can only add
             // paths, never remove them.
             const uint16_t floors[3] = {minCount, static_cast<uint16_t>(3), static_cast<uint16_t>(2)};
-            // T38: each floor runs at most once, and only below every floor already tried.
+            // fix 38: each floor runs at most once, and only below every floor already tried.
             // The release test compared a floor with the array entry before it only, so with
             // minCount == 2 the floor-2 walk ran twice; a walk depends only on its inputs, so
             // the repeat returned the same nothing at up to a full budget of expansions.
@@ -859,7 +867,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 if (w.solutions.size() == 1 ||
                     static_cast<double>(w.solutions[bestI].weakest) >=
                         kDominanceRatio * static_cast<double>(runnerUp)) {
-                    // T09: a truncated search saw only a prefix of the paths, so "one path"
+                    // fix 9: a truncated search saw only a prefix of the paths, so "one path"
                     // and "dominates the rest" are unproven. Under the strict flag that is
                     // ambiguity, not a closure (and the ladder does not step down after it).
                     if (w.truncated && strictBudget) {
@@ -944,6 +952,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             if (ledgerOn) gapAudit[g].reads = bucket[g].size();
             if (bucket[g].size() < 4 || bucket[g].size() > kMaxRecruits) {
                 ++nThinPool;
+                leftAs[g] = kLeftThin;
                 if (ledgerOn) gapAudit[g].why = bucket[g].size() < 4 ? "pool_too_thin" : "pool_saturated";
                 continue;
             }
@@ -962,7 +971,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                         if (c < kCountCeil) ++c;
                     };
                     if (hadInputN(r)) {
-                        // T27: an input N read as 'A' is a base no read observed; restart the
+                        // fix 27: an input N read as 'A' is a base no read observed; restart the
                         // window there instead. Correction never masks such a read, so its
                         // ambiguous positions are exactly its input Ns.
                         const uint32_t len = reads.length(r);
@@ -1058,7 +1067,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                     repLen[g] = gp.len;
                 }
 
-                // T11 (TESSERACT_FIX_GAPFILL_BACKOFF=<B>): tried only where the release anchors
+                // fix 11 (TESSERACT_FIX_GAPFILL_BACKOFF=<B>): tried only where the release anchors
                 // left the gap open and an anchor is below the floor, so every release closure
                 // stays exactly as it was. A flank tip the reads were already thinning out over
                 // is often spelled by a couple of reads only; when it is not what the deeper
@@ -1167,6 +1176,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             LadderResult rel;
             if (!attempt(k, rel)) {
                 ++nNoPath;
+                leftAs[g] = kLeftNoPath;
                 if (ledgerOn) gapAudit[g].why = "anchor_unreadable";
                 continue;
             }
@@ -1346,6 +1356,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             }
 
             if (!closed[g]) {
+                leftAs[g] = rel.solutions > 0 ? kLeftAmbiguous : rel.expansions > kMaxExpansions ? kLeftBudget : kLeftNoPath;
                 if (rel.solutions > 0) ++nAmbiguous;
                 else {
                     ++nNoPath;
@@ -1724,6 +1735,180 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         }
     }
     // ---- end R2 ----------------------------------------------------------------------------
+    // TESSERACT_GAPFILL_COPY (gapfill_copy.h): every gap again, from its own fragments only.
+    const int copyMode = static_cast<int>(env::integer("TESSERACT_GAPFILL_COPY", 0));
+    if (copyMode != 0 && threadCtx) {
+        std::vector<gapcopy::Place> places(gaps.size());
+        for (size_t g = 0; g < gaps.size(); ++g) {
+            places[g].contig = gaps[g].contig;
+            places[g].start = gaps[g].start;
+            places[g].len = gaps[g].len;
+            if (check && runOf[g] < check->known.size()) {
+                places[g].knownLeft = check->known[runOf[g]].left;
+                places[g].knownRight = check->known[runOf[g]].right;
+            }
+        }
+        gapcopy::Learned learned;
+        gapcopy::Insert insert;
+        insert.mean = threadCtx->insertMean;
+        insert.sd = threadCtx->insertSd;
+        const std::vector<gapcopy::Outcome> own = gapcopy::run(contigs, reads, places, threadCtx->copyControls, insert, threads, learned, threadCtx->spentFragments);
+        size_t nOpen = 0, nClosed = 0, nSame = 0, nOther = 0, nClash = 0, nDoubted = 0;
+        for (size_t g = 0; g < gaps.size(); ++g) {
+            const gapcopy::Outcome& o = own[g];
+            const gapcopy::Verdict& v = o.v;
+            const Gap& gp = gaps[g];
+            const char* did = "open";
+            if (!closed[g]) ++nOpen;
+            else if (!v.close && v.carried >= gapcopy::kMolecules && (v.other > gapcopy::kMaxRisk || v.second > gapcopy::kMaxRisk)) {
+                did = "kept_doubted";      // the ladder's closure stands, but its own fragments show another one as well
+                ++nDoubted;
+            } else did = "kept";
+            bool same = false;
+            if (v.close && closed[g]) {
+                // The closure above and this one, over the bases both replace.
+                const std::string& s = contigs[gp.contig];
+                const size_t from = std::min(repStart[g], o.repStart), to = std::max(repStart[g] + repLen[g], o.repStart + o.repLen);
+                const std::string x = s.substr(from, repStart[g] - from) + fill[g] + s.substr(repStart[g] + repLen[g], to - repStart[g] - repLen[g]);
+                const std::string y = s.substr(from, o.repStart - from) + o.bases + s.substr(o.repStart + o.repLen, to - o.repStart - o.repLen);
+                same = x == y;
+            }
+            if (same) { ++nSame; did = "same"; }
+            else if (v.close) {
+                // The closure above took the deepest way between the flanks, whichever copy it belongs to. This one
+                // comes from the fragments of this place and passed the library's own test: where they differ it stands.
+                // A neighbour's closure may replace flank bases this one needs.
+                bool clash = false;
+                for (size_t p = g; p-- > 0 && gaps[p].contig == gp.contig;) {
+                    if (!closed[p]) continue;
+                    clash = static_cast<uint64_t>(o.repStart) < static_cast<uint64_t>(repStart[p]) + repLen[p] + static_cast<uint64_t>(k);
+                    break;
+                }
+                for (size_t q = g + 1; !clash && q < gaps.size() && gaps[q].contig == gp.contig; ++q) {
+                    if (!closed[q]) continue;
+                    clash = static_cast<uint64_t>(repStart[q]) < static_cast<uint64_t>(o.repStart) + o.repLen + static_cast<uint64_t>(k);
+                    break;
+                }
+                if (clash) { ++nClash; did = "clash"; }
+                else {
+                    if (closed[g]) { ++nOther; did = copyMode == 1 ? "replaced" : "would_replace"; }
+                    else { ++nClosed; did = copyMode == 1 ? "closed" : "would_close"; }
+                    if (copyMode == 1) {
+                        if (!closed[g]) {          // the ladder counted this gap as open
+                            if (leftAs[g] == kLeftThin) --nThinPool;
+                            else if (leftAs[g] == kLeftAmbiguous) --nAmbiguous;
+                            else if (leftAs[g] != kLeftNot) { --nNoPath; if (leftAs[g] == kLeftBudget) --nBudget; }
+                        }
+                        ownFill[g] = 1;
+                        closed[g] = 1;
+                        fill[g] = o.bases;
+                        repStart[g] = o.repStart;
+                        repLen[g] = o.repLen;
+                        backedOff[g] = 0;
+                        if (ledgerOn) gapAudit[g].why = "closed_by_own_fragments";
+                    }
+                }
+            }
+            std::fprintf(stderr, "[gapfill-copy] gap=%u:%u+%u did=%s why=%s gap_length=%d fragments=%zu word=%d floor=%d ways=%zu "
+                         "carried=%d fresh=%d linked=%d across=%d contrary=%d unfit=%d/%d rival=%d wrong_bases=%.2f other=%.2e second=%.2e unseen=%.2e foreign=%.2e risk=%.2e "
+                         "fill=%zu weak=%zu drop=%d+%d\n",
+                         gp.contig, gp.start, gp.len, did, v.why, v.gap, v.locusFragments, v.word, v.floor, v.candidates, v.carried, v.fresh, v.linked, v.across,
+                         v.contrary, v.unfit, v.informative, v.rival, v.wrongBases, v.other, v.second, v.unseen, v.foreign, v.risk, v.fill.size(),
+                         static_cast<size_t>(std::count(v.weak.begin(), v.weak.end(), 1)), v.dropLeft, v.dropRight);
+        }
+        // Bases that one fragment holds, or that are disputed, are written in lower case, like those of a
+        // one-fragment bridge. The marks are found again by the bases on either side, as they are written.
+        size_t nMarked = 0, nUnmarked = 0;
+        for (size_t g = 0; threadCtx->copyJunctions && g < gaps.size(); ++g) {
+            const std::vector<uint8_t>& weak = own[g].weak;
+            if (!ownFill[g] || std::find(weak.begin(), weak.end(), 1) == weak.end()) continue;
+            constexpr size_t kMark = 60, kLeast = 31;
+            const std::string& s = contigs[gaps[g].contig];
+            const size_t at = repStart[g], end = at + repLen[g];
+            size_t lo = at > kMark ? at - kMark : 0, hi = std::min(s.size(), end + kMark);
+            if (g > 0 && gaps[g - 1].contig == gaps[g].contig)
+                lo = std::max<size_t>(lo, closed[g - 1] ? repStart[g - 1] + repLen[g - 1] : gaps[g - 1].start + gaps[g - 1].len);
+            if (g + 1 < gaps.size() && gaps[g + 1].contig == gaps[g].contig)
+                hi = std::min<size_t>(hi, closed[g + 1] ? repStart[g + 1] : gaps[g + 1].start);
+            if (lo + kLeast > at || end + kLeast > hi) { ++nUnmarked; continue; }
+            dsingle::Junction j;
+            j.left = s.substr(lo, at - lo);
+            j.right = s.substr(end, hi - end);
+            j.gap = own[g].bases;
+            j.weak = weak;
+            j.stage = "gapfill_copy";
+            j.row = "one_fragment_or_disputed";
+            threadCtx->copyJunctions->push_back(std::move(j));
+            ++nMarked;
+        }
+        std::fprintf(stderr, "[gapfill-copy-result] mode=%d gaps=%zu open=%zu closed=%zu same=%zu replaced=%zu clash=%zu kept_doubted=%zu "
+                     "marked=%zu unmarked=%zu %s\n", copyMode,
+                     gaps.size(), nOpen, nClosed, nSame, nOther, nClash, nDoubted, nMarked, nUnmarked, learned.line.c_str());
+    }
+    // TESSERACT_WEAK_KMER (fill_check.h): a closure must not overwrite bases the graph had here,
+    // unless the reads that show them are few enough to be damaged copies of what it writes, or
+    // what it writes is no deeper than one replicon can be here.
+    if (check && check->mode > 0) {
+        size_t looked = 0, changed = 0, withdrawn = 0;
+        for (size_t gi = 0; gi < gaps.size(); ++gi) {
+            if (!closed[gi]) continue;
+            ++looked;
+            static const fillcheck::Known nothing;
+            const fillcheck::Known& known = runOf[gi] < check->known.size() ? check->known[runOf[gi]] : nothing;
+            const std::vector<fillcheck::Word> words =
+                fillcheck::changedWords(contigs[gaps[gi].contig], gaps[gi].start, gaps[gi].len, repStart[gi], repLen[gi],
+                                        fill[gi], known, k);
+            if (words.empty()) continue;
+            ++changed;
+            struct Seen { int fragments = 0; size_t last = SIZE_MAX; };
+            std::unordered_map<Kmer, Seen, KmerHasher> seen;
+            bool okw = false;
+            auto keyOf = [&](const std::string& w) { return canonical(stringToKmer(w, k, okw), k); };
+            for (const fillcheck::Word& w : words) { seen[keyOf(w.was)]; seen[keyOf(w.now)]; }
+            for (uint32_t r : bucket[gi]) {
+                // One fragment counts once: overlapping mates spell the same molecule.
+                const size_t frag = reads.hasMate(r) ? static_cast<size_t>(r) >> 1 : static_cast<size_t>(r) + reads.size();
+                auto note = [&](const Kmer& km, uint32_t) {
+                    auto it = seen.find(km);
+                    if (it != seen.end() && it->second.last != frag) { it->second.last = frag; ++it->second.fragments; }
+                };
+                if (hadInputN(r)) forEachKmer(reads, r, k, note);
+                else forEachKmerRaw(reads, r, k, note);
+            }
+            double least = 1.0, deeper = 1.0;   // of the word that refuses, else of the worst word
+            bool refuse = false;
+            int was = 0, now = 0, differ = 0;
+            for (const fillcheck::Word& w : words) {
+                const int a = seen[keyOf(w.was)].fragments, b = seen[keyOf(w.now)].fragments;
+                const double t = fillcheck::damageTail(a, b, w.differ, check->errorRate);
+                const double d = fillcheck::deeperTail(a, b);
+                const bool foreign = t <= weakk::maxFalse() && d <= weakk::maxFalse();
+                if ((foreign && !refuse) || (foreign == refuse && t < least)) {
+                    least = t; deeper = d; was = a; now = b; differ = w.differ;
+                }
+                refuse = refuse || foreign;
+            }
+            std::fprintf(stderr, "[gapfill-check] mode=%d gap=%u:%u+%u fill=%zu trimmed=%u known=%zu words=%zu was=%d now=%d "
+                         "differ=%d damage=%.2e deeper=%.2e verdict=%s\n", check->mode, gaps[gi].contig, gaps[gi].start, gaps[gi].len,
+                         fill[gi].size(), repLen[gi] - gaps[gi].len, known.left.size() + known.right.size(), words.size(),
+                         was, now, differ, least, deeper,
+                         refuse ? "contradicts" : least <= weakk::maxFalse() ? "like_depth" : "damage");
+            if (!refuse) continue;
+            ++withdrawn;
+            if (check->mode != 1) continue;
+            if (check->tips)
+                for (fillcheck::Tip& t : fillcheck::disputedTips(contigs[gaps[gi].contig], gaps[gi].contig, gaps[gi].start,
+                                                                 gaps[gi].len, repStart[gi], repLen[gi], fill[gi], known))
+                    check->tips->push_back(std::move(t));
+            closed[gi] = 0;
+            backedOff[gi] = 0;
+            if (ovlJoined[gi]) { ovlJoined[gi] = 0; --nOvlJoined; }
+            ++nAmbiguous;
+            if (ledgerOn) gapAudit[gi].why = "closure_contradicts_assembled_bases";
+        }
+        std::fprintf(stderr, "[gapfill-check-result] mode=%d closures=%zu changing=%zu contradicting=%zu error_rate=%.2e\n",
+                     check->mode, looked, changed, withdrawn, check->errorRate);
+    }
     // A back-off closure replaces flank bases as well as Ns, so two gaps a few dozen bases
     // apart could claim the same bases. A dropped closure is counted as the release attempt
     // left that gap.
@@ -1877,6 +2062,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             stats.trimmedBp += repLen[gi] - gp.len;
             ++stats.closedAfterBackoff;
         }
+        if (ownFill[gi]) stats.trimmedBp += repLen[gi] - gp.len;
     }
 
     stats.seconds = timer.elapsed();

@@ -1,12 +1,12 @@
-// Component test for the read loader (combo3 G-io: T18, T33, and the library-level part of T32).
+// Component test for the read loader (the 1.4 defect list input: fix 18, fix 33, and the library-level part of fix 32).
 //
-// T18  a gzip input that ends inside a member (no final block, or no CRC/ISIZE trailer) must
+// fix 18  a gzip input that ends inside a member (no final block, or no CRC/ISIZE trailer) must
 //      fail to load. Release 1.3.0 took zlib's "unexpected end of file" (Z_BUF_ERROR, returned
 //      as a 0-byte read) for a clean end and loaded the records it happened to hold.
-// T33  a blank line where a FASTQ header is due (trailing, or between records) is skipped, and
+// fix 33  a blank line where a FASTQ header is due (trailing, or between records) is skipped, and
 //      mates named SRR.spot.1 / SRR.spot.2 (fastq-dump --readids) pair up. Release 1.3.0 failed
 //      both with exit 1.
-// T32  (library level) the same file given twice -- as both mates, via a symlink, or as two
+// fix 32  (library level) the same file given twice -- as both mates, via a symlink, or as two
 //      single-end libraries -- and an interleaved library that also names an r2 file are refused.
 //
 // Every tolerated input must load exactly the reads of its plain counterpart, and every input
@@ -27,7 +27,7 @@
 #include <vector>
 
 #include <unistd.h>
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 namespace {
 
@@ -213,12 +213,12 @@ int main() {
     expectOk("paired /1 /2 FASTQ", refPe, 2 * kReads);
     counterCheck(refPe.stats.files == 2 && refPe.stats.dotSuffixMatePairs == 0, "paired /1 /2: files=2 dot=0");
 
-    // ---------------------------------------------------------------- T18: truncated gzip
+    // ---------------------------------------------------------------- fix 18: truncated gzip
     {
         writeGz(at("se.fq.gz"), se);
         const Result r = load({single(at("se.fq.gz"))});
-        expectOk("T18 control: intact gzip", r, kReads);
-        check(r.digest == ref.digest, "T18 control: intact gzip reads == plain reads");
+        expectOk("fix 18 control: intact gzip", r, kReads);
+        check(r.digest == ref.digest, "fix 18 control: intact gzip reads == plain reads");
     }
     {
         // Cut exactly at a record boundary: every record decoded is complete, so only the
@@ -227,24 +227,24 @@ int main() {
         const size_t cut = writeGz(at("cut_se.fq.gz"), se, head.size());
         truncateTo(at("cut_se.fq.gz"), cut);
         const Result r = load({single(at("cut_se.fq.gz"))});
-        expectFail("T18 gzip cut at a record boundary (single-end)", r, "unexpected end of file");
-        check(has(r.error, "truncated or incomplete"), "T18 record-boundary cut: message names truncation");
+        expectFail("fix 18 gzip cut at a record boundary (single-end)", r, "unexpected end of file");
+        check(has(r.error, "truncated or incomplete"), "fix 18 record-boundary cut: message names truncation");
     }
     {
         writeGz(at("notrailer.fq.gz"), se);
         truncateTo(at("notrailer.fq.gz"), sizeOf(at("notrailer.fq.gz")) - 8);
-        expectFail("T18 gzip without its CRC/ISIZE trailer", load({single(at("notrailer.fq.gz"))}),
+        expectFail("fix 18 gzip without its CRC/ISIZE trailer", load({single(at("notrailer.fq.gz"))}),
                    "unexpected end of file");
     }
     {
         writeGz(at("fa.fa.gz"), fasta(0, kReads));
         writeText(at("fa.fa"), fasta(0, kReads));
         const Result whole = load({single(at("fa.fa.gz"))});
-        expectOk("T18 control: intact FASTA gzip", whole, kReads);
-        check(whole.digest == load({single(at("fa.fa"))}).digest, "T18 control: FASTA gzip reads == plain FASTA");
+        expectOk("fix 18 control: intact FASTA gzip", whole, kReads);
+        check(whole.digest == load({single(at("fa.fa"))}).digest, "fix 18 control: FASTA gzip reads == plain FASTA");
         truncateTo(at("fa.fa.gz"), sizeOf(at("fa.fa.gz")) / 2);
         // FASTA had it worst: almost any cut silently shortened the last record.
-        expectFail("T18 FASTA gzip cut mid-stream", load({single(at("fa.fa.gz"))}), "unexpected end of file");
+        expectFail("fix 18 FASTA gzip cut mid-stream", load({single(at("fa.fa.gz"))}), "unexpected end of file");
     }
     {
         const std::string r1 = fastq(0, kReads, slashName(1)), r2 = fastq(0, kReads, slashName(2));
@@ -254,14 +254,14 @@ int main() {
         truncateTo(at("cut_2.fq.gz"), c2);
         // Both mates losing the same records keeps the pair counts equal, so the pairing
         // check alone cannot notice.
-        expectFail("T18 both mates cut at the same record", load({pair(at("cut_1.fq.gz"), at("cut_2.fq.gz"))}),
+        expectFail("fix 18 both mates cut at the same record", load({pair(at("cut_1.fq.gz"), at("cut_2.fq.gz"))}),
                    "unexpected end of file");
     }
     {
         const std::string il = interleaved(kReads / 2, "/1", "/2");
         const size_t c = writeGz(at("cut_il.fq.gz"), il, interleaved(700, "/1", "/2").size());
         truncateTo(at("cut_il.fq.gz"), c);
-        expectFail("T18 interleaved gzip cut at a pair boundary", load({inter(at("cut_il.fq.gz"))}),
+        expectFail("fix 18 interleaved gzip cut at a pair boundary", load({inter(at("cut_il.fq.gz"))}),
                    "unexpected end of file");
     }
     {
@@ -269,7 +269,7 @@ int main() {
         truncateTo(at("mid.fq.gz"), sizeOf(at("mid.fq.gz")) / 2);
         // Refused by the release too, but as "truncated FASTQ record" or "quality length
         // differs"; the gzip status is the cause and is now what is reported.
-        expectFail("T18 FASTQ gzip cut at an arbitrary byte", load({single(at("mid.fq.gz"))}),
+        expectFail("fix 18 FASTQ gzip cut at an arbitrary byte", load({single(at("mid.fq.gz"))}),
                    "unexpected end of file");
     }
     {
@@ -282,8 +282,8 @@ int main() {
         o << a.rdbuf() << b.rdbuf();
         o.close();
         const Result r = load({single(at("multi.fq.gz"))});
-        expectOk("T18 control: two gzip members", r, kReads);
-        check(r.digest == ref.digest, "T18 control: two gzip members == plain reads");
+        expectOk("fix 18 control: two gzip members", r, kReads);
+        check(r.digest == ref.digest, "fix 18 control: two gzip members == plain reads");
     }
     {
         // zlib ignores non-gzip bytes after a complete member with Z_OK (tape padding).
@@ -292,77 +292,77 @@ int main() {
         o << std::string(512, '\0');
         o.close();
         const Result r = load({single(at("pad.fq.gz"))});
-        expectOk("T18 control: gzip followed by 512 NUL bytes", r, kReads);
-        check(r.digest == ref.digest, "T18 control: padded gzip == plain reads");
+        expectOk("fix 18 control: gzip followed by 512 NUL bytes", r, kReads);
+        check(r.digest == ref.digest, "fix 18 control: padded gzip == plain reads");
     }
     {
         writeGz(at("empty.fq.gz"), "");
-        expectOk("T18 control: empty gzip member", load({single(at("empty.fq.gz"))}), 0);
+        expectOk("fix 18 control: empty gzip member", load({single(at("empty.fq.gz"))}), 0);
         writeText(at("zero.fq"), "");
-        expectOk("T18 control: zero-byte file", load({single(at("zero.fq"))}), 0);
+        expectOk("fix 18 control: zero-byte file", load({single(at("zero.fq"))}), 0);
     }
 
-    // ---------------------------------------------------------------- T33: blank lines
+    // ---------------------------------------------------------------- fix 33: blank lines
     {
         writeText(at("trail.fq"), se + "\n");
         const Result r = load({single(at("trail.fq"))});
-        expectOk("T33 trailing blank line", r, kReads);
-        check(r.digest == ref.digest, "T33 trailing blank line: same reads as plain");
-        counterCheck(r.stats.interRecordBlankLines == 1, "T33 trailing blank line: counter 1");
+        expectOk("fix 33 trailing blank line", r, kReads);
+        check(r.digest == ref.digest, "fix 33 trailing blank line: same reads as plain");
+        counterCheck(r.stats.interRecordBlankLines == 1, "fix 33 trailing blank line: counter 1");
     }
     {
         writeText(at("trail_crlf.fq"), fastq(0, kReads, plainName, "\r\n") + "\r\n");
         const Result r = load({single(at("trail_crlf.fq"))});
-        expectOk("T33 CRLF file with a trailing blank line", r, kReads);
-        check(r.digest == ref.digest, "T33 CRLF trailing blank: same reads as plain");
+        expectOk("fix 33 CRLF file with a trailing blank line", r, kReads);
+        check(r.digest == ref.digest, "fix 33 CRLF trailing blank: same reads as plain");
     }
     {
         writeText(at("trail2.fq"), se + "\n\n");
         const Result r = load({single(at("trail2.fq"))});
-        expectOk("T33 two trailing blank lines", r, kReads);
-        counterCheck(r.stats.interRecordBlankLines == 2, "T33 two trailing blank lines: counter 2");
+        expectOk("fix 33 two trailing blank lines", r, kReads);
+        counterCheck(r.stats.interRecordBlankLines == 2, "fix 33 two trailing blank lines: counter 2");
     }
     {
         writeText(at("mid_blank.fq"), fastq(0, 1000, plainName) + "\n" + fastq(1000, kReads, plainName));
         const Result r = load({single(at("mid_blank.fq"))});
-        expectOk("T33 blank line between records", r, kReads);
-        check(r.digest == ref.digest, "T33 blank line between records: same reads as plain");
-        counterCheck(r.stats.interRecordBlankLines == 1, "T33 blank line between records: counter 1");
+        expectOk("fix 33 blank line between records", r, kReads);
+        check(r.digest == ref.digest, "fix 33 blank line between records: same reads as plain");
+        counterCheck(r.stats.interRecordBlankLines == 1, "fix 33 blank line between records: counter 1");
     }
     {
         writeGz(at("trail.fq.gz"), se + "\n");
         const Result r = load({single(at("trail.fq.gz"))});
-        expectOk("T33 gzip with a trailing blank line", r, kReads);
-        check(r.digest == ref.digest, "T33 gzip trailing blank: same reads as plain");
+        expectOk("fix 33 gzip with a trailing blank line", r, kReads);
+        check(r.digest == ref.digest, "fix 33 gzip trailing blank: same reads as plain");
     }
     {
         writeText(at("tp_1.fq"), fastq(0, kReads, slashName(1)) + "\n");
         writeText(at("tp_2.fq"), fastq(0, kReads, slashName(2)) + "\n");
         const Result r = load({pair(at("tp_1.fq"), at("tp_2.fq"))});
-        expectOk("T33 paired files with trailing blank lines", r, 2 * kReads);
-        check(r.digest == refPe.digest, "T33 paired trailing blank: same reads as /1 /2 pair");
-        counterCheck(r.stats.interRecordBlankLines == 2, "T33 paired trailing blank: counter 2");
+        expectOk("fix 33 paired files with trailing blank lines", r, 2 * kReads);
+        check(r.digest == refPe.digest, "fix 33 paired trailing blank: same reads as /1 /2 pair");
+        counterCheck(r.stats.interRecordBlankLines == 2, "fix 33 paired trailing blank: counter 2");
     }
     {
         writeText(at("lead.fq"), "\n\n" + se);
         const Result r = load({single(at("lead.fq"))});
-        expectOk("T33 control: leading blank lines (always accepted)", r, kReads);
-        counterCheck(r.stats.interRecordBlankLines == 0, "T33 control: leading blank lines are not counted");
+        expectOk("fix 33 control: leading blank lines (always accepted)", r, kReads);
+        counterCheck(r.stats.interRecordBlankLines == 0, "fix 33 control: leading blank lines are not counted");
     }
     {
         std::string noNl = se;
         noNl.pop_back();
         writeText(at("nonl.fq"), noNl);
         const Result r = load({single(at("nonl.fq"))});
-        expectOk("T33 control: no final newline", r, kReads);
-        check(r.digest == ref.digest, "T33 control: no final newline: same reads");
+        expectOk("fix 33 control: no final newline", r, kReads);
+        check(r.digest == ref.digest, "fix 33 control: no final newline: same reads");
     }
     {
         writeText(at("zlen.fq"), fastq(0, 10, plainName) + "@empty\n\n+\n\n" + fastq(10, 20, plainName));
-        expectOk("T33 control: a zero-length record is still a record", load({single(at("zlen.fq"))}), 21);
+        expectOk("fix 33 control: a zero-length record is still a record", load({single(at("zlen.fq"))}), 21);
     }
 
-    // ---------------------------------------------------------------- T33: '.1' / '.2' mate names
+    // ---------------------------------------------------------------- fix 33: '.1' / '.2' mate names
     auto spotName = [](const char* mate, const char* desc) {
         return [mate, desc](size_t i) { return "SRR1." + std::to_string(i + 1) + mate + desc; };
     };
@@ -370,21 +370,21 @@ int main() {
         writeText(at("dot_1.fq"), fastq(0, kReads, spotName(".1", " 1 length=100")));
         writeText(at("dot_2.fq"), fastq(0, kReads, spotName(".2", " 1 length=100")));
         const Result r = load({pair(at("dot_1.fq"), at("dot_2.fq"))});
-        expectOk("T33 fastq-dump --readids mates (SRR.spot.1 / .2)", r, 2 * kReads);
-        check(r.digest == refPe.digest, "T33 --readids: same reads as the /1 /2 pair");
-        counterCheck(r.stats.dotSuffixMatePairs == kReads, "T33 --readids: counter = every pair");
+        expectOk("fix 33 fastq-dump --readids mates (SRR.spot.1 / .2)", r, 2 * kReads);
+        check(r.digest == refPe.digest, "fix 33 --readids: same reads as the /1 /2 pair");
+        counterCheck(r.stats.dotSuffixMatePairs == kReads, "fix 33 --readids: counter = every pair");
     }
     {
         writeText(at("dotn_1.fq"), fastq(0, kReads, spotName(".1", "")));
         writeText(at("dotn_2.fq"), fastq(0, kReads, spotName(".2", "")));
-        expectOk("T33 --readids mates without a description", load({pair(at("dotn_1.fq"), at("dotn_2.fq"))}),
+        expectOk("fix 33 --readids mates without a description", load({pair(at("dotn_1.fq"), at("dotn_2.fq"))}),
                  2 * kReads);
     }
     {
         writeText(at("dot_il.fq"), interleaved(kReads / 2, ".1", ".2"));
         const Result r = load({inter(at("dot_il.fq"))});
-        expectOk("T33 --readids mates, interleaved", r, kReads);
-        counterCheck(r.stats.dotSuffixMatePairs == kReads / 2, "T33 interleaved --readids: counter = every pair");
+        expectOk("fix 33 --readids mates, interleaved", r, kReads);
+        counterCheck(r.stats.dotSuffixMatePairs == kReads / 2, "fix 33 interleaved --readids: counter = every pair");
     }
     {
         // fastq-dump without --readids: both mates are SRR1.<spot>. Spots 1 and 2 end in
@@ -392,8 +392,8 @@ int main() {
         writeText(at("spot_1.fq"), fastq(0, kReads, spotName("", " 1 length=100")));
         writeText(at("spot_2.fq"), fastq(0, kReads, spotName("", " 1 length=100")));
         const Result r = load({pair(at("spot_1.fq"), at("spot_2.fq"))});
-        expectOk("T33 control: fastq-dump names without --readids", r, 2 * kReads);
-        counterCheck(r.stats.dotSuffixMatePairs == 0, "T33 control: identical names are not counted as dot pairs");
+        expectOk("fix 33 control: fastq-dump names without --readids", r, 2 * kReads);
+        counterCheck(r.stats.dotSuffixMatePairs == 0, "fix 33 control: identical names are not counted as dot pairs");
     }
     {
         auto casava = [](int mate) {
@@ -401,58 +401,58 @@ int main() {
         };
         writeText(at("cas_1.fq"), fastq(0, kReads, casava(1)));
         writeText(at("cas_2.fq"), fastq(0, kReads, casava(2)));
-        expectOk("T33 control: CASAVA 1.8 names", load({pair(at("cas_1.fq"), at("cas_2.fq"))}), 2 * kReads);
+        expectOk("fix 33 control: CASAVA 1.8 names", load({pair(at("cas_1.fq"), at("cas_2.fq"))}), 2 * kReads);
     }
     // Negative controls: these must keep failing.
     {
         writeText(at("off_2.fq"), fastq(0, kReads, [](size_t i) { return "SRR1." + std::to_string(i + 2) + ".2"; }));
-        expectFail("T33 negative: --readids mates offset by one spot",
+        expectFail("fix 33 negative: --readids mates offset by one spot",
                    load({pair(at("dotn_1.fq"), at("off_2.fq"))}), "out of sync");
     }
     {
         writeText(at("x_1.fq"), fastq(0, kReads, plainName));
         writeText(at("x_2.fq"), fastq(0, kReads, [](size_t i) { return "q" + std::to_string(i) + ".1"; }));
-        expectFail("T33 negative: 'X' against 'X.1' is not a mate pair",
+        expectFail("fix 33 negative: 'X' against 'X.1' is not a mate pair",
                    load({pair(at("x_1.fq"), at("x_2.fq"))}), "out of sync");
     }
     {
         writeText(at("sw_2.fq"), fastq(0, kReads, [](size_t i) { return "r" + std::to_string(i + 1) + "/2"; }));
-        expectFail("T33 negative: mates shifted by one record",
+        expectFail("fix 33 negative: mates shifted by one record",
                    load({pair(at("p_1.fq"), at("sw_2.fq"))}), "out of sync");
     }
     {
         writeText(at("junk.fq"), fastq(0, 10, plainName) + "\nnot a header\n" + fastq(10, 20, plainName));
-        expectFail("T33 negative: text that is not a header after a blank line",
+        expectFail("fix 33 negative: text that is not a header after a blank line",
                    load({single(at("junk.fq"))}), "expected a '@' header line");
     }
     {
         writeText(at("short.fq"), fastq(0, 10, plainName) + "@cut\nACGT\n+\n");
-        expectFail("T33 negative: a record missing its quality line", load({single(at("short.fq"))}),
+        expectFail("fix 33 negative: a record missing its quality line", load({single(at("short.fq"))}),
                    "truncated FASTQ record");
     }
 
-    // ---------------------------------------------------------------- T32 (library level)
-    expectFail("T32 the same file as both mates", load({pair(at("p_1.fq"), at("p_1.fq"))}), "same input file");
+    // ---------------------------------------------------------------- fix 32 (library level)
+    expectFail("fix 32 the same file as both mates", load({pair(at("p_1.fq"), at("p_1.fq"))}), "same input file");
     {
         std::filesystem::create_symlink(at("p_1.fq"), at("link_2.fq"));
-        expectFail("T32 a symlink to R1 given as R2", load({pair(at("p_1.fq"), at("link_2.fq"))}),
+        expectFail("fix 32 a symlink to R1 given as R2", load({pair(at("p_1.fq"), at("link_2.fq"))}),
                    "same input file");
-        expectFail("T32 another spelling of the path", load({pair(at("p_1.fq"), dir + "/./p_1.fq")}),
+        expectFail("fix 32 another spelling of the path", load({pair(at("p_1.fq"), dir + "/./p_1.fq")}),
                    "same input file");
     }
-    expectFail("T32 the same file in two single-end libraries",
+    expectFail("fix 32 the same file in two single-end libraries",
                load({single(at("se.fq")), single(at("se.fq"))}), "same input file");
-    expectFail("T32 a pair file repeated as a single-end library",
+    expectFail("fix 32 a pair file repeated as a single-end library",
                load({pair(at("p_1.fq"), at("p_2.fq")), single(at("p_2.fq"))}), "same input file");
     {
         ts::Library l = pair(at("p_1.fq"), at("p_2.fq"));
         l.interleaved = true;
-        expectFail("T32 interleaved library that also names r2", load({l}), "interleaved");
+        expectFail("fix 32 interleaved library that also names r2", load({l}), "interleaved");
     }
     {
         const Result r = load({pair(at("p_1.fq"), at("p_2.fq")), single(at("se.fq"))});
-        expectOk("T32 control: distinct files in a pair and a single-end library", r, 3 * kReads);
-        counterCheck(r.stats.files == 3 && r.stats.records == 3 * kReads, "T32 control: counters files=3 records=6000");
+        expectOk("fix 32 control: distinct files in a pair and a single-end library", r, 3 * kReads);
+        counterCheck(r.stats.files == 3 && r.stats.records == 3 * kReads, "fix 32 control: counters files=3 records=6000");
     }
 
     std::filesystem::remove_all(dir);

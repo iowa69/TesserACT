@@ -78,6 +78,7 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
         audit.reset(new EndsAudit(ei));
         audit->computeStructure();
         audit->addRawKeys(endKmers);
+        for (const std::string& s : in.stretches) forEachCanon31(s.data(), s.size(), [&](size_t, uint64_t c) { endKmers.addKey(c); });
         endKmers.freeze();
         sinks.exact = &endKmers;
         // the locus pools' raw reads, fetched by their store index while the files stream past
@@ -151,6 +152,10 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
         audit->finishTips(endKmers, rawPools ? "raw" : "store_corrected");
         std::vector<EndRow> rows = audit->rows();
         st.ends = audit->stats();
+        if (in.stretchTips) {
+            in.stretchTips->clear();
+            for (const std::string& s : in.stretches) in.stretchTips->push_back(stretchTip(endKmers, s));
+        }
         if (o.lowercase) {
             // The edit rows go to st.edits; the caller writes p2_edits.tsv (every W1 feature's rows,
             // one writer) before contigs.fasta, and fails the run if it cannot: the lower case is

@@ -1,4 +1,4 @@
-// T31 (build_v3 G-resolve): with TESSERACT_ROUTE_DISTANCE=1 the route-distance allocation
+// fix 31 (1.4-dev resolver): with TESSERACT_ROUTE_DISTANCE=1 the route-distance allocation
 // sums floating-point weights in the order support_ holds the spans, and that order depends
 // on the thread count (pair p goes to thread p % T; thread-local lists are appended in
 // thread order). The SAME multiset of spans therefore gives totals that differ in the last
@@ -16,7 +16,7 @@
 
 #include <cstring>
 #include <map>
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 using namespace v3r;
 
@@ -155,5 +155,5 @@ int main() {
     }
     unsetenv("TESSERACT_ROUTE_DISTANCE");
     releaseDefaults();
-    return finish("test_v3_resolve_routeorder (T31)");
+    return finish("test_v3_resolve_routeorder (fix 31)");
 }

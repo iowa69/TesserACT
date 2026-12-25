@@ -1,4 +1,4 @@
-// T13 (build_v3 G-resolve): accepted scaffold joins form simple paths AND simple cycles; the
+// fix 13 (1.4-dev resolver): accepted scaffold joins form simple paths AND simple cycles; the
 // emit walk starts only at a free port, so a cycle (a circular element split at >= 2 gaps)
 // was rendered chain by chain and every one of its accepted joins silently dropped.
 //
@@ -10,7 +10,7 @@
 // TESSERACT_FIX_SCAFFOLD_CYCLE=1 (or TESSERACT_FIXES=1): each cycle broken once at its weakest
 // join -> C2 1 scaffold / 1 join, C3 1 / 2; every emitted non-N run is genome sequence.
 #include "test_v3_resolve_util.h"
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 using namespace v3r;
 
@@ -147,5 +147,5 @@ int main() {
         expect(fix.long1k == 2 && fix.st.scaffoldJoins == 2, "M fixed: linear pair joined and the cycle broken once");
     }
     releaseDefaults();
-    return finish("test_v3_resolve_cycle (T13)");
+    return finish("test_v3_resolve_cycle (fix 13)");
 }

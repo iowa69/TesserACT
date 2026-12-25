@@ -170,7 +170,7 @@ inline bool scaffoldBeatsRunnerUp(double best, double runnerUp, double tieRatio)
 
 
 // =====================================================================================
-// WP-R part B: the SPAdes resolver ports of PORT_SPEC 5.14 and PLAN rules R4, R5, R6.
+// WP-R part B: the SPAdes resolver ports of the port specification 5.14 and PLAN rules R4, R5, R6.
 // Pure functions; the resolver (src/resolve.cpp) and the dropout bridge call them, and
 // tests/test_v18_*.cpp test them on hand-made numbers.
 // =====================================================================================
@@ -268,7 +268,7 @@ inline double expectedPairs(const InsertWindow& window, double lenFrom, double l
 //                                                 instead of "at least one pair"
 //
 // Rules 24 and 25 belong together: with "at least one pair", one stray pair to a second
-// destination silences an otherwise decisive source. The ratio is a parameter (PORT_SPEC: 0.3
+// destination silences an otherwise decisive source. The ratio is a parameter (the port specification: 0.3
 // with the path-minimum local depth used here, 0.1 with a genome-wide depth).
 struct VoterRules {
     bool excludeShared = false;   // the release's shared-repeat exclusion is in force
@@ -509,7 +509,7 @@ inline bool dropoutDepthEligible(double coverage, double singleCopyDepth) {
 // local depth of its thinner flank and at its distance, whichever is larger. The genome-wide
 // term is gone, so nothing is raised globally: the bar rises only where the expectation is
 // high (above floor / fraction pairs), and never falls below the configured floor.
-// The fraction is the "accept" edge of review/v18/patterns R4 (observed / expected >= 0.35; the
+// The fraction is the "accept" edge of pattern rule R4 (observed / expected >= 0.35; the
 // 0.10-0.35 band needs linkage). The floor passed in is the RELEASE bar of the run, so the rule
 // can only raise the bar, never lower it.
 constexpr double kPairBarLocalFraction = 0.35;

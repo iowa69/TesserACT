@@ -1,4 +1,4 @@
-// Organism Model 2.0 integration (build_om2): the hand-over between the three components.
+// Organism Model 2.0 integration (model code): the hand-over between the three components.
 //
 //   c1_to_c2   C2 attaches to the rows C1 recorded instead of recording the gaps again. A row C1
 //              located reverse-complemented receives the fill reverse-complemented (spans mirrored);

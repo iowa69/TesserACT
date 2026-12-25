@@ -361,7 +361,7 @@ Model fitModelImpl(const UnitigGraph& g, const strand::Table& t, const Config& c
 
     // ---- the false-error sample (R4-1): ARM-SIZED WINDOWS of the long single-copy unitigs ----
     // The gate must measure what the classifier does to real sequence at arm size, on a sample whose membership does not
-    // depend on strand. Short unitigs cannot be that sample: on 64 the cleaned short sample still holds 1 to 4 % one-strand
+    // depend on strand. Short unitigs cannot be that sample: on E. coli library 2 the cleaned short sample still holds 1 to 4 % one-strand
     // unitigs that are in neither the reference nor the isolate's SPAdes contigs (deep systematic errors on a trunk, no
     // partner in the graph), and the measured rate there is the library's error load, not the classifier's false-error rate.
     // A window of a 600 bp or longer unitig at single-copy depth is real sequence read at arm size (kArmWindow k-mers).
@@ -400,7 +400,7 @@ Model fitModelImpl(const UnitigGraph& g, const strand::Table& t, const Config& c
             // Not a candidate of the rules the gate guards: a branch below errRatio x a sibling at one of its
             // junctions is what the classifier is to judge, not a sample of real sequence. On a GC-biased
             // library a one-strand systematic error hanging on a 4x-deep path sits at single-copy depth, and
-            // counted here it closes the gate of the very library that needs it (64: short q05 0.000).
+            // counted here it closes the gate of the very library that needs it (E. coli library 2: short q05 0.000).
             double bestSib = 0;
             for (int e = 0; e < 2; ++e) {
                 for (const Link& l : U.ends[e]) {

@@ -1,5 +1,5 @@
 // Shared helpers for the v1.8 SPAdes-port graph tests (tests/test_spades_*.cpp; package WP-G
-// part A, review/v18/spades/PORT_SPEC.md 5.1-5.8). Header only: the Makefile builds
+// part A, the port specification 5.1-5.8). Header only: the Makefile builds
 // tests/test_*.cpp, never this file on its own.
 //
 // The graphs are hand-built the way tests/test_v3_graph_simplify_stop.cpp builds them: random

@@ -1,4 +1,4 @@
-// TesserACT 1.4.0 defaults: the combo3 "F2" configuration (arm cb3s_eb_t3), misassembly-first.
+// TesserACT 1.4.0 defaults: the "F2" configuration of the 1.4 tuning, misassembly-first.
 //
 // One named constant per default, and one reader per setting. Every read site takes its
 // fallback from this header (RELEASE_PLAN 1.4.0 step 3), and main() prints the effective
@@ -30,7 +30,7 @@
 //
 // The scaffold gap filler's low-depth paths (gapfill.cpp) ship in 1.7.0 as opt-in switches:
 //
-//   TESSERACT_GAPFILL_BACKOFF_UNSPANNED=1  T11 back-off also for gaps nothing spanned
+//   TESSERACT_GAPFILL_BACKOFF_UNSPANNED=1  fix 11 back-off also for gaps nothing spanned
 //   TESSERACT_GAPFILL_FLOOR1=1             a unique floor-1 path, checked by a 17-mer read vote
 //                                          and a locus check
 //   TESSERACT_GAPFILL_MULTIK=1             a gap left open at k=31 retried at 25 and 21, under

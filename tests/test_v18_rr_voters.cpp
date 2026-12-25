@@ -1,10 +1,10 @@
-// WP-R part B, the SPAdes resolver ports of PORT_SPEC 5.14 that decide who votes at a contested
+// WP-R part B, the SPAdes resolver ports of the port specification 5.14 that decide who votes at a contested
 // chain end (all default off):
 //   TESSERACT_SPADES_RR_AMBIGUOUS_ALL + TESSERACT_SPADES_RR_SUPPORT_RATIO   rules 24 + 25
 //   TESSERACT_SPADES_RR_REACH_ALL                                           rule 23
 //   TESSERACT_SPADES_RR_TRIVIAL_SUFFIX                                      rule 22
 //   TESSERACT_SPADES_RR_WEIGHT                                              rule 26
-// The numbers of the PORT_SPEC tests are tested on the pure functions (src/resolve_evidence.h);
+// The numbers of the port specification tests are tested on the pure functions (src/resolve_evidence.h);
 // the resolver is then run on the collapsed-core fixture to see the wiring, the counters and
 // the ledger rows.
 #include "resolve_evidence.h"
@@ -51,7 +51,7 @@ void expectedPairsChecks() {
 }
 
 void ambiguousAllChecks() {
-    // PORT_SPEC test: observed {14, 5} of expected {20, 20} is dropped at any depth (both are
+    // the port specification test: observed {14, 5} of expected {20, 20} is dropped at any depth (both are
     // above 0.3 x expected = 6? 5 < 6: so at ratio 0.2 the source supports both and is dropped;
     // at 0.3 it supports only the first and decides). The two ship together: the second half of
     // the test uses a stray pair.
@@ -146,7 +146,7 @@ void trivialSuffixChecks() {
 }
 
 void weightChecks() {
-    // Three voters with expected 10, 10, 30 (PORT_SPEC test).
+    // Three voters with expected 10, 10, 30 (the port specification test).
     const std::vector<uint64_t> dest{10, 20};
     const std::vector<Voter> votes(3, Voter::Votes);
     // row i supports destination 10 (support[i] = 1), destination 20 (2) or neither (0).

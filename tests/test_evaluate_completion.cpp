@@ -1,4 +1,4 @@
-// v1.8 evaluation-completion (Opus review evaluation-4 ... evaluation-9): the open items of the evaluator,
+// v1.8 evaluation-completion (review items 4 to 9): the open items of the evaluator,
 // each behind its own flag (src/v18_flags.h EvalRules), default off, each tested on and off.
 //
 //   evaluation-4  LINK_ALL         the linkage pass maps every read pair and uses the unscaled floors

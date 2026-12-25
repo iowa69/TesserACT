@@ -1,4 +1,4 @@
-// R6 housekeeping (build_v3 G-resolve; triage: "fix if cheap, flag-gated").
+// R6 housekeeping (1.4-dev resolver; triage: "fix if cheap, flag-gated").
 //
 // R6: a legacy mutual join takes the interior route of whichever end is visited first (the
 // lower chain index), so when the two ends chose different interiors between the same
@@ -13,7 +13,7 @@
 #include "test_v3_resolve_util.h"
 
 #include <map>
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 using namespace v3r;
 

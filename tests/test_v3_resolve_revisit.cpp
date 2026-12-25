@@ -1,8 +1,8 @@
-// T07 (build_v3 G-resolve): enumerate() never extends a frame to a node it already holds,
+// fix 7 (1.4-dev resolver): enumerate() never extends a frame to a node it already holds,
 // so a tandem R -> L -> R is traversed ONCE whatever the genome has, and the join deletes
 // whole tandem units (QUAST: local misassemblies of +1/2/3x the loop length, or indels).
 //
-// Fixture (after combo3/verify/T07): genome U R (L R)^(c-1) X, graph U->R, R->L, L->R, R->X,
+// Fixture (after its own test case): genome U R (L R)^(c-1) X, graph U->R, R->L, L->R, R->X,
 // R = 100 bp (collapsed, depth c x), L = one base (a 61 bp unitig at k=31, not anchorable),
 // U and X 6 kb, FR pairs with 100 bp reads and fragments uniform in 400-600 (pairs span the
 // tandem, so the collapsed route is accepted WITH paired support). Cases: c0 = control (no
@@ -12,7 +12,7 @@
 //   TESSERACT_FIX_REVISIT_GUARD=1 (or TESSERACT_FIXES=1): c1/c2/c3 refused (not joined);
 //                                                    the c0 control is unchanged
 #include "test_v3_resolve_util.h"
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 using namespace v3r;
 
@@ -151,5 +151,5 @@ int main() {
         expect(r.v == Verdict::Collapsed, "c2 TESSERACT_FIXES=1 with GUARD=0: release behaviour");
     }
     releaseDefaults();
-    return finish("test_v3_resolve_revisit (T07)");
+    return finish("test_v3_resolve_revisit (fix 7)");
 }

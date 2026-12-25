@@ -1,4 +1,4 @@
-// Shared helpers for the build_v3 G-resolve component tests (tests/test_v3_resolve_*.cpp).
+// Shared helpers for the 1.4-dev resolver component tests (tests/test_v3_resolve_*.cpp).
 // Header only: the Makefile builds tests/test_*.cpp, never this file on its own.
 #pragma once
 

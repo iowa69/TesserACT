@@ -95,7 +95,7 @@ int main(){
         check(got==10,"weighted median ignores a lone deep node");
         check(std::fabs(got-340.0)>1.0,"estimator is a median, NOT a weighted mean");
     }
-    // Reproduces the measured pathology on senterica/GCA006365335v1: a cloud of
+    // Reproduces the measured pathology on one S. enterica genome: a cloud of
     // short unitigs sitting at the carry floor outvotes the chromosome by COUNT
     // while carrying almost none of it by LENGTH. Unweighted node median = 8;
     // length-weighted median must recover the true ~35x depth.

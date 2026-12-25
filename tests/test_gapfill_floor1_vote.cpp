@@ -26,7 +26,7 @@
 //   V8  the contig's own seed tip already carries the paralog's bases (985, 993: the graph had
 //       followed the other copy for a few bases before dying), and the only crossing read is the
 //       paralog's (also 955, 962, 1075, 1090). The fill itself is clean, but the anchors are
-//       checked as well: the fill from the release seed is withheld, and the T11 back-off then
+//       checked as well: the fill from the release seed is withheld, and the fix 11 back-off then
 //       steps past the tip and re-spells it from this locus' reads -> contig == genome
 //   V9  two degraded read pairs match the left flank exactly but carry 8 shared errors from 1004
 //       to 1032 (one of them, 1020, in the hole) against one correct crossing read: they are noise,

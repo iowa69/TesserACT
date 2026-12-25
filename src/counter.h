@@ -1,19 +1,21 @@
 // Parallel k-mer counting.
 //
-// Counting runs into sharded hash tables so threads almost never contend, then
-// the solid (above-threshold) k-mers are compacted into a single dense table
-// that the graph builder queries. The intermediate tables are freed as soon as
-// the compact one is built, which is what keeps peak memory near the size of
-// the genome rather than the size of the error cloud.
+// The reads are cut into runs of k-mers that share a minimizer, the runs are filed
+// into shards, and each shard is counted on its own in a small table. Every
+// distinct k-mer is kept, errors included, but in packed arrays: 8 bytes for one
+// seen once at k <= 32. The solid (above-threshold) k-mers are then put into a
+// single dense table that the graph builder queries, and the arrays are freed.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "kmer.h"
 #include "seqio.h"
+#include "weak_kmer.h"
 
 namespace ts {
 
@@ -40,6 +42,14 @@ public:
     }
 
     bool contains(Kmer key) const { return get(key) != 0; }
+
+    // Asks for the cache lines that get() or put() of this k-mer will touch.
+    void prefetch(const Kmer& key) const {
+        if (mask_ == 0) return;
+        const size_t i = kmerHash(key) & mask_;
+        __builtin_prefetch(&counts_[i], 1);
+        __builtin_prefetch(&keys_[i], 1);
+    }
 
     // Marks a k-mer as removed. Uses backward-shift deletion so lookups stay
     // correct without tombstones.
@@ -92,10 +102,11 @@ public:
     void setMemoryLimit(long long bytes) { memoryLimit_ = bytes; }
     bool exceededMemory() const { return exceeded_; }
     // graph-8: when set, count() with a carry-over keeps the histogram of the reads alone in
-    // stats().readsOnlyHistogram (counting reads first, then the contigs); costs one pass over the
-    // shards and no recount.
+    // stats().readsOnlyHistogram (each shard counts its reads first, then the contigs).
     void setReadsOnlyHistogram(bool on) { wantReadsHistogram_ = on; }
-    // Declared here and defaulted in the .cpp so `Shard` may stay incomplete in
+    // Number of shards (0 = from the size of the input). It never changes a count.
+    void setShards(size_t n) { forcedShards_ = n; }
+    // Declared here and defaulted in the .cpp so `Shards` may stay incomplete in
     // every other translation unit.
     ~KmerCounter();
 
@@ -103,6 +114,10 @@ public:
     // feed contigs back in as additional evidence for the next k.
     void count(const SequenceStore& store, const std::vector<std::string>& extraSeqs,
                uint32_t extraWeight);
+
+    // Every counted k-mer, those seen once included; between count() and extractSolid().
+    size_t shardCount() const;
+    void forEachInShard(size_t s, const std::function<void(const Kmer&, uint32_t)>& fn) const;
 
     // Chooses an abundance cutoff from the count histogram and builds the
     // compact table of solid k-mers. Pass 0 for `forcedCutoff` to auto-detect.
@@ -128,21 +143,37 @@ public:
 
     const CountingStats& stats() const { return stats_; }
 
+    // TESSERACT_WEAK_KMER (weak_kmer.h): when set, extractSolid() also admits the k-mers below the
+    // cutoff that a read of `reads` witnesses between two vacant ends (mode 1), or only logs them
+    // (mode 2). `rates` come from the count of the uncorrected reads; left at 0 they are measured here.
+    void setWeakKmers(const SequenceStore* reads, int mode, const weakk::ErrorRates& rates) {
+        weakReads_ = reads; weakMode_ = mode; weakRates_ = rates;
+    }
+    const weakk::ErrorRates& weakErrorRates() const { return weakRates_; }
+    // Count of one k-mer, 0 if it was never seen; between count() and the end of extractSolid(). The
+    // first call builds an index of 7 to 14 bytes per distinct k-mer, freed by extractSolid().
+    uint32_t countOf(const Kmer& canonicalKey) const;
+
     // Cutoff chosen by locating the error/signal valley in the histogram.
     static uint32_t chooseCutoff(const std::vector<uint64_t>& histogram, double& peakOut,
                                  double* errorThresholdOut = nullptr);
 
 private:
-    struct Shard;
+    struct Shards;
+    template <int W>
+    void countWords(const SequenceStore& store, const std::vector<std::string>& extraSeqs, uint32_t extraWeight);
 
     int k_;
     int threads_;
-    std::vector<std::unique_ptr<Shard>> shards_;
+    std::unique_ptr<Shards> shards_;
     CountingStats stats_;
     long long memoryLimit_ = 0;
+    size_t forcedShards_ = 0;
     bool exceeded_ = false;
     bool wantReadsHistogram_ = false;
-    std::vector<uint64_t> histogramOfShards() const;
+    const SequenceStore* weakReads_ = nullptr;
+    int weakMode_ = 0;
+    weakk::ErrorRates weakRates_;
 };
 
 }  // namespace ts

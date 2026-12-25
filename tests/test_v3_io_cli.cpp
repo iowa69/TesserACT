@@ -1,5 +1,5 @@
-// Component test for command-line validation (combo3 G-io: T32) and the end-to-end refusal of a
-// truncated gzip input (T18). It drives the built binary, because main() owns the parser.
+// Component test for command-line validation (the 1.4 defect list input: fix 32) and the end-to-end refusal of a
+// truncated gzip input (fix 18). It drives the built binary, because main() owns the parser.
 //
 // The binary is $TESSERACT_ASM_BIN, else ./tesseract-asm (make runs tests from the tree root).
 // `make componenttest` builds it first (N14); run by hand without it, the test says SKIP and
@@ -24,7 +24,7 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 namespace {
 
@@ -126,7 +126,7 @@ int main() {
     const std::string out = dir + "/out";
     const std::string V = "--version";
 
-    // ---- T32: integers, -k ladder
+    // ---- fix 32: integers, -k ladder
     refused({"-k", "21.9,55", V}, 2, "expects an integer");
     refused({"-k", "77,21,55", V}, 2, "strictly increasing");
     refused({"-k", "127,21", V}, 2, "strictly increasing");
@@ -144,7 +144,7 @@ int main() {
     refused({"-k", "22", V}, 1, "must be odd");  // unchanged release behaviour
     refused({"-k", "129", V}, 2, "must be between");
 
-    // ---- T32: read options
+    // ---- fix 32: read options
     refused({"-1", a, "-1", b, V}, 2, "-1 was already given");
     refused({"-2", a, "-2", b, V}, 2, "-2 was already given");
     refused({"--12", a, "-2", b, V}, 2, "--12 already gives both mates");
@@ -159,7 +159,7 @@ int main() {
     accepted({"-s", a, "-s", b, V});
     accepted({"-1", a, "-2", b, "-s", link + "-not-there", V});  // file checks come after parsing
 
-    // ---- T32: the same file twice (checked after parsing, before any read is loaded)
+    // ---- fix 32: the same file twice (checked after parsing, before any read is loaded)
     refused({"-1", a, "-2", a, "-o", out, "-q"}, 2, "name the same file");
     refused({"-1", a, "-2", link, "-o", out, "-q"}, 2, "name the same file");
     refused({"-1", a, "-2", dir + "/./a_1.fq", "-o", out, "-q"}, 2, "name the same file");
@@ -168,7 +168,7 @@ int main() {
     refused({"--12", a, "-s", a, "-o", out, "-q"}, 2, "name the same file");
     check(!std::filesystem::exists(out + "/contigs.fasta"), "no assembly was written by a refused run");
 
-    // ---- T18 end to end: a gzip input cut at a record boundary is refused
+    // ---- fix 18 end to end: a gzip input cut at a record boundary is refused
     {
         const std::string text = fastq("", 400);
         const std::string head = fastq("", 250);

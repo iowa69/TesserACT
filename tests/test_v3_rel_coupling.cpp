@@ -1,14 +1,14 @@
-// Component test for N9 (combo3 DEFECTS.md; RELEASE_PLAN 1.4.0 step 2): the T02/T03 coupling.
+// Component test for N9 (the 1.4 defect list; RELEASE_PLAN 1.4.0 step 2): the fix 2/fix 3 coupling.
 //
-// T03 (TESSERACT_FIX_GAP_FLANK, alias TESSERACT_GAP_KEEP_FLANK, or the umbrella TESSERACT_FIXES)
-// restores the k-1 bases after each open N-gap and writes the estimated gap; T02
+// fix 3 (TESSERACT_FIX_GAP_FLANK, alias TESSERACT_GAP_KEEP_FLANK, or the umbrella TESSERACT_FIXES)
+// restores the k-1 bases after each open N-gap and writes the estimated gap; fix 2
 // (TESSERACT_FIX_POLISH_SKIP_N) keeps the polisher off those N-runs. Before 1.4.0 an
-// environment with T03 on and T02 off was neither refused nor warned. It is now refused at
+// environment with fix 3 on and fix 2 off was neither refused nor warned. It is now refused at
 // startup with exit status 2; every other combination runs.
 //
 // Two levels, each in forked children so that every case starts from its own environment:
 //   1. ts::checkFixCoupling() under each flag combination (the rule itself);
-//   2. the built binary (main() owns the call): T03 on + T02 off exits 2 and writes nothing,
+//   2. the built binary (main() owns the call): fix 3 on + fix 2 off exits 2 and writes nothing,
 //      both on and both off assemble a small synthetic library and exit 0.
 // The binary is $TESSERACT_ASM_BIN, else ./tesseract-asm (make runs tests from the tree root);
 // `make componenttest` builds it first (N14).
@@ -150,7 +150,7 @@ int main() {
         {{{"TESSERACT_FIXES", "0"}, {"TESSERACT_FIX_GAP_FLANK", "1"}}, 2},
         {{{"TESSERACT_FIX_GAP_FLANK", "1"}, {"TESSERACT_FIX_POLISH_SKIP_N", "1"}}, 0},   // both on
         {{{"TESSERACT_FIX_GAP_FLANK", "0"}, {"TESSERACT_FIX_POLISH_SKIP_N", "0"}}, 0},   // both off
-        {{{"TESSERACT_FIX_GAP_FLANK", "0"}, {"TESSERACT_FIX_POLISH_SKIP_N", "1"}}, 0},   // T02 alone
+        {{{"TESSERACT_FIX_GAP_FLANK", "0"}, {"TESSERACT_FIX_POLISH_SKIP_N", "1"}}, 0},   // fix 2 alone
         {{{"TESSERACT_FIXES", "1"}, {"TESSERACT_FIX_GAP_FLANK", "0"}, {"TESSERACT_FIX_POLISH_SKIP_N", "0"}}, 0},
         {{{"TESSERACT_FIXES", "1"}, {"TESSERACT_GAP_KEEP_FLANK", "0"}, {"TESSERACT_FIX_POLISH_SKIP_N", "0"}}, 0},
     };

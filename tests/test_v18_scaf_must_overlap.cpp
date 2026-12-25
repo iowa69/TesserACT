@@ -1,9 +1,9 @@
-// WP-R part B, TESSERACT_SPADES_SCAF_MUST_OVERLAP (PORT_SPEC 5.14, default off).
+// WP-R part B, TESSERACT_SPADES_SCAF_MUST_OVERLAP (the port specification 5.14, default off).
 //
 // A scaffold join is written as a run of Ns. When the pairs put the two flanks more than three
 // standard errors into each other the N-run is the wrong claim: the join is kept only when the
 // flank sequences really share an overlap the estimate does not contradict, refused otherwise.
-// Predicate tests on the PORT_SPEC numbers (estimate -300 at sigma 50 without an overlap is
+// Predicate tests on the port specification numbers (estimate -300 at sigma 50 without an overlap is
 // refused, -20 is kept), then the resolver on three unitig pairs with no graph link (k = 31):
 //   gap +60     the pairs say the flanks are 60 bases apart       joined with and without the rule
 //   overlap 50  the pairs say they overlap by 50, sequences don't release joins (as Ns), rule refuses

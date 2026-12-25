@@ -27,6 +27,7 @@ EmitConfig readConfig() {
         else if (std::strcmp(m, "verify") == 0) c.circ = CircMode::Verify;
     }
     c.spikein = env::on("TESSERACT_P2_SPIKEIN", false);
+    c.circleLr = static_cast<int>(env::integer("TESSERACT_CIRCLE_LR", 0));
     return c;
 }
 
@@ -57,6 +58,15 @@ std::string dropCircular(const std::string& tag) {
     const size_t c = t.find("_circular");
     if (c != std::string::npos) t.erase(c, std::strlen("_circular"));
     return t;
+}
+
+std::string dropGroup(const std::string& tag) {
+    static const std::string kPlasmid = "_plas_";
+    if (tag.compare(0, kPlasmid.size(), kPlasmid) != 0) return tag;
+    size_t e = kPlasmid.size();
+    while (e < tag.size() && tag[e] >= '0' && tag[e] <= '9') ++e;
+    if (e == kPlasmid.size() || (e < tag.size() && tag[e] != '_')) return tag;
+    return "_plas" + tag.substr(e);
 }
 
 // ---- graph helpers ---------------------------------------------------------------------------
@@ -217,6 +227,94 @@ ClosureResult closeWalk(const std::string& s, const std::vector<uint64_t>& walk,
         r.mode = Closure::None;
     }
     return r;
+}
+
+ClosureRoutes closureRoutes(const std::string& s, const std::vector<uint64_t>& walk, const UnitigGraph& g) {
+    constexpr size_t kMaxNodes = 64, kMaxRoutes = 64;   // a larger region is not a bubble at the join
+    ClosureRoutes out;
+    if (walk.empty() || g.k() < 2) { out.why = "no_walk"; return out; }
+    const uint64_t first = walk.front(), last = walk.back();
+    if (!liveNode(g, first) || !liveNode(g, last)) { out.why = "walk_off_graph"; return out; }
+    if (walk.size() > 1 && first == last) { out.why = "repeat_end"; return out; }
+    const size_t k1 = static_cast<size_t>(g.k() - 1);
+    const std::string fseq = orientedSeq(g, first), lseq = orientedSeq(g, last);
+    if (s.size() < k1 || fseq.size() < k1 || lseq.size() < k1 || s.compare(0, k1, fseq, 0, k1) != 0 ||
+        s.compare(s.size() - k1, k1, lseq, lseq.size() - k1, k1) != 0) { out.why = "ends_changed"; return out; }
+    std::set<uint64_t> onWalk;
+    for (uint64_t o : walk) onWalk.insert(o >> 1);
+    // The region: everything reachable from `last` before `first`.
+    std::set<uint64_t> region;
+    std::vector<uint64_t> todo{last}, next;
+    while (!todo.empty()) {
+        const uint64_t o = todo.back();
+        todo.pop_back();
+        successors(g, o, next);
+        if (next.empty()) { out.why = "dead_end"; return out; }
+        for (uint64_t x : next) {
+            if (x == first || region.count(x)) continue;
+            if (onWalk.count(x >> 1) || region.count(x ^ 1ULL)) { out.why = "leaves_region"; return out; }
+            region.insert(x);
+            if (region.size() > kMaxNodes) { out.why = "large_region"; return out; }
+            todo.push_back(x);
+        }
+    }
+    auto entriesInside = [&](uint64_t o) {
+        predecessors(g, o, next);
+        for (uint64_t x : next)
+            if (x != last && !region.count(x)) return false;
+        return !next.empty();
+    };
+    bool inside = entriesInside(first);
+    for (uint64_t o : region) inside = inside && entriesInside(o);
+    if (!inside) { out.why = "entered_from_outside"; return out; }
+    // Every route, depth first; a segment met twice on one route is a cycle.
+    std::vector<uint64_t> path;
+    bool bad = false;
+    auto emit = [&]() {
+        ClosureRoutes::Route r;
+        std::string circle = s;
+        for (uint64_t o : path) {
+            const std::string q = orientedSeq(g, o);
+            if (q.size() < k1 || circle.size() < k1 || circle.compare(circle.size() - k1, k1, q, 0, k1) != 0) return;
+            circle += q.substr(k1);
+            r.name += (r.name.empty() ? "" : ",") + segName(o) + segSign(o);
+            r.depth = r.segments++ ? std::min(r.depth, g.nodes[o >> 1].coverage) : g.nodes[o >> 1].coverage;
+        }
+        if (circle.size() <= 2 * k1 || circle.compare(circle.size() - k1, k1, s, 0, k1) != 0) return;
+        circle.resize(circle.size() - k1);
+        if (path.empty()) { r.name = "self"; r.depth = g.nodes[last >> 1].coverage; }
+        r.circle = std::move(circle);
+        out.routes.push_back(std::move(r));
+    };
+    auto walkOn = [&](auto&& self, uint64_t o) -> void {
+        std::vector<uint64_t> nx;
+        successors(g, o, nx);
+        std::sort(nx.begin(), nx.end());
+        nx.erase(std::unique(nx.begin(), nx.end()), nx.end());
+        for (uint64_t x : nx) {
+            if (bad) return;
+            if (x == first) {
+                emit();
+                if (out.routes.size() > kMaxRoutes) bad = true;
+                continue;
+            }
+            if (std::find(path.begin(), path.end(), x) != path.end()) { bad = true; return; }
+            path.push_back(x);
+            self(self, x);
+            path.pop_back();
+        }
+    };
+    walkOn(walkOn, last);
+    if (bad || out.routes.empty()) {
+        out.routes.clear();
+        out.why = bad ? "cycle_or_many_routes" : "no_route";
+        return out;
+    }
+    std::stable_sort(out.routes.begin(), out.routes.end(), [](const ClosureRoutes::Route& a, const ClosureRoutes::Route& b) {
+        return a.depth > b.depth;
+    });
+    out.closed = true;
+    return out;
 }
 
 size_t terminalSelfOverlap(const std::string& s, size_t lo, size_t hi) {
@@ -472,6 +570,394 @@ Aln alignGapless(const SequenceStore& reads, size_t r, const Placed& p, const st
 
 constexpr int kMinAlnScore = 40;   // minimap2 -x sr minimal peak DP score (-s40)
 
+// ---- circle against linear end (circle_lr.h) -----------------------------------------------------
+constexpr double kThrough = kMinClip * 1.3862943611198906;   // 5 unrelated bases: ln 4 each
+constexpr size_t kSiteStep = 500;     // about one fragment: neighbouring sites share few fragments
+constexpr int kStartSlack = 4;        // a read voted onto the far side of an indel starts a few bases off
+
+template <class F>
+void parallelFor(size_t n, int threads, F fn) {
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < std::max(1, threads); ++t)
+        pool.emplace_back([&]() { for (size_t i = next++; i < n; i = next++) fn(i); });
+    for (auto& t : pool) t.join();
+}
+
+std::vector<uint8_t> orientedRead(const SequenceStore& reads, size_t r, uint8_t orient) {
+    const uint32_t len = reads.length(r);
+    std::vector<uint8_t> q(len);
+    for (uint32_t i = 0; i < len; ++i)
+        q[i] = static_cast<uint8_t>(orient == 0 ? reads.rawBaseAt(r, i) : 3 - reads.rawBaseAt(r, len - 1 - i));
+    return q;
+}
+
+// The placed reads of every record in order of position.
+struct Pileup {
+    std::vector<size_t> order, begin;
+    const std::vector<Placed>* placed = nullptr;
+    void build(const std::vector<Placed>& p, size_t records) {
+        placed = &p;
+        begin.assign(records + 1, 0);
+        for (const Placed& x : p) if (x.ok()) ++begin[x.rec + 1];
+        for (size_t i = 0; i < records; ++i) begin[i + 1] += begin[i];
+        order.resize(begin[records]);
+        std::vector<size_t> at(begin.begin(), begin.end() - 1);
+        for (size_t r = 0; r < p.size(); ++r) if (p[r].ok()) order[at[p[r].rec]++] = r;
+        for (size_t i = 0; i < records; ++i)
+            std::sort(order.begin() + static_cast<long>(begin[i]), order.begin() + static_cast<long>(begin[i + 1]),
+                      [&](size_t a, size_t b) { return p[a].pos != p[b].pos ? p[a].pos < p[b].pos : a < b; });
+    }
+    // fn(read) for the reads of `rec` that start in [lo, hi)
+    template <class F>
+    void each(size_t rec, long lo, long hi, F fn) const {
+        const auto e = order.begin() + static_cast<long>(begin[rec + 1]);
+        auto it = std::lower_bound(order.begin() + static_cast<long>(begin[rec]), e, lo,
+                                   [&](size_t r, long v) { return (*placed)[r].pos < v; });
+        for (; it != e && (*placed)[*it].pos < hi; ++it) fn(*it);
+    }
+};
+
+struct Library {
+    const SequenceStore* reads;
+    const std::vector<Placed>* placed;
+    const Pileup* pile;
+    int lo, med, hi;       // template window
+    long flank;            // reference carried on each side of a site
+};
+
+// What the fragments say about one place of a record (a circle when `period` > 0).
+struct SiteEvidence {
+    std::vector<double> lr;                      // per fragment
+    double through = 0, pairsThrough = 0, pairsOut = 0, pairsLost = 0;
+};
+
+SiteEvidence siteEvidence(const Library& lib, size_t rec, const std::string& seq, long X, long period, long recordEnd,
+                          int band, const circlelr::ErrorModel& model, int threads) {
+    const SequenceStore& reads = *lib.reads;
+    const std::vector<Placed>& placed = *lib.placed;
+    const long F = lib.flank, len = static_cast<long>(seq.size());
+    std::string local(static_cast<size_t>(2 * F), 'N');
+    for (long i = -F; i < F; ++i) {
+        long at = X + i;
+        if (period > 0) at = ((at % period) + period) % period;
+        if (at >= 0 && at < len) local[static_cast<size_t>(i + F)] = seq[static_cast<size_t>(at)];
+    }
+    const circlelr::Ref ref = circlelr::makeRef(local, model), back = circlelr::reversed(ref);
+    circlelr::ExitWindow w = circlelr::exitWindow(recordEnd);
+    const long edgeLo = std::min(w.leftLo, w.rightLo) - kMinClip, edgeHi = std::max(w.leftHi, w.rightHi) + kMinClip;
+    w.rightLo += F; w.rightHi += F; w.leftLo += F; w.leftHi += F;
+    // start of a read relative to the site
+    auto rel = [&](size_t r) {
+        long x = placed[r].pos - X;
+        if (period > 0) {
+            const long mid = x + static_cast<long>(reads.length(r)) / 2 + period / 2;
+            x += (((mid % period) + period) % period) - mid;
+        }
+        return x;
+    };
+    std::vector<size_t> near;
+    const long reach = std::max<long>(lib.hi, F);
+    if (period > 0) lib.pile->each(rec, -len, 2 * len, [&](size_t r) { if (std::labs(rel(r)) <= reach) near.push_back(r); });
+    else lib.pile->each(rec, X - reach, X + reach, [&](size_t r) { near.push_back(r); });
+
+    struct Said { size_t fragment; double lr; bool through, evaluated; };
+    std::vector<Said> said(near.size());
+    const size_t chunk = 64;
+    parallelFor((near.size() + chunk - 1) / chunk, threads, [&](size_t c) {
+        for (size_t i = c * chunk; i < std::min(near.size(), (c + 1) * chunk); ++i) {
+            const size_t r = near[i];
+            Said& s = said[i];
+            s.fragment = reads.hasMate(r) ? (r & ~static_cast<size_t>(1)) : r;
+            s.lr = 0;
+            s.through = false;
+            const long x = rel(r), n = static_cast<long>(reads.length(r));
+            // Only a read that touches a place where a molecule could leave has anything to say.
+            s.evaluated = x < edgeHi + kStartSlack && x + n > edgeLo - kStartSlack && x + F >= 0 && x + n <= F;
+            if (!s.evaluated) continue;
+            const circlelr::ReadEvidence v =
+                circlelr::readEvidence(orientedRead(reads, r, placed[r].orient), ref, back, x + F, band, w, model);
+            s.lr = v.exitLr(placed[r].orient == 0);
+            s.through = v.crossLr() <= -kThrough;
+        }
+    });
+    SiteEvidence e;
+    // Pairs: both mates in line at the library's distance and across the site, or the partner somewhere else.
+    std::vector<size_t> spanning;
+    for (size_t r : near) {
+        if (!reads.hasMate(r)) continue;
+        const size_t m = reads.mateOf(r);
+        const long x = rel(r), n = static_cast<long>(reads.length(r)), nm = static_cast<long>(reads.length(m));
+        const bool fwd = placed[r].orient == 0;
+        // a read facing the site from less than a median template away
+        const bool faces = fwd ? (x <= edgeLo && x + lib.med >= edgeHi) : (x + n >= edgeHi && x + n - lib.med <= edgeLo);
+        if (!placed[m].ok()) {
+            if (faces) e.pairsLost += 1;
+            continue;
+        }
+        bool inLine = false, close = false;   // close: in line, only longer or shorter than the window
+        long t = 0;
+        if (placed[m].rec == placed[r].rec && placed[m].orient != placed[r].orient) {
+            t = fwd ? placed[m].pos + nm - placed[r].pos : placed[r].pos + n - placed[m].pos;
+            if (period > 0) t = ((t % period) + period) % period;
+            inLine = t >= lib.lo && t <= lib.hi;
+            close = t > 0 && t <= 2 * lib.hi;
+        }
+        if (inLine) {
+            if (fwd && x <= edgeLo && x + t >= edgeHi) spanning.push_back(r & ~static_cast<size_t>(1));
+        } else if (!close) {
+            if (faces) e.pairsOut += 1;   // the partner is on another record or far off
+        }
+    }
+    e.pairsThrough = static_cast<double>(spanning.size());
+    std::sort(spanning.begin(), spanning.end());
+    std::sort(said.begin(), said.end(), [](const Said& a, const Said& b) { return a.fragment != b.fragment ? a.fragment < b.fragment : a.lr < b.lr; });
+    std::vector<size_t> threaded;
+    for (size_t i = 0; i < said.size();) {
+        size_t j = i;
+        double sum = 0;
+        bool any = false, thr = false;
+        for (; j < said.size() && said[j].fragment == said[i].fragment; ++j) {
+            if (!said[j].evaluated) continue;
+            any = true;
+            sum += said[j].lr;
+            thr = thr || said[j].through;
+        }
+        if (any) e.lr.push_back(sum);
+        if (thr) threaded.push_back(said[i].fragment);
+        i = j;
+    }
+    std::vector<size_t> both;
+    std::set_union(threaded.begin(), threaded.end(), spanning.begin(), spanning.end(), std::back_inserter(both));
+    e.through = static_cast<double>(both.size());
+    return e;
+}
+
+// Reads across homopolymer runs of the library's contigs: how many bases of the run they show.
+circlelr::SlipCounts countSlips(const Library& lib, const std::vector<const std::string*>& recs,
+                                const std::vector<char>& use, int threads) {
+    constexpr long kLeft = 10, kRight = 8;
+    struct Run { size_t rec; long at; int len; };
+    std::vector<std::vector<Run>> byLength(static_cast<size_t>(circlelr::kMaxRun) + 1);
+    for (size_t c = 0; c < recs.size(); ++c) {
+        if (!use[c]) continue;
+        const std::string& s = *recs[c];
+        for (size_t i = 0; i < s.size();) {
+            size_t j = i + 1;
+            while (j < s.size() && s[j] == s[i]) ++j;
+            const long L = static_cast<long>(j - i);
+            if (L >= 4 && L <= circlelr::kMaxRun && baseCode(s[i]) >= 0 && static_cast<long>(i) >= lib.hi &&
+                static_cast<long>(j) + lib.hi <= static_cast<long>(s.size()))
+                byLength[static_cast<size_t>(L)].push_back({c, static_cast<long>(i), static_cast<int>(L)});
+            i = j;
+        }
+    }
+    std::vector<Run> runs;
+    for (const auto& v : byLength) runs.insert(runs.end(), v.begin(), v.end());
+    std::vector<circlelr::SlipCounts> part(static_cast<size_t>(std::max(1, threads)));
+    const size_t P = part.size();
+    parallelFor(P, threads, [&](size_t p) {
+        for (size_t x = p; x < runs.size(); x += P) {
+            const Run& u = runs[x];
+            const std::string& s = *recs[u.rec];
+            const long maxRead = static_cast<long>(lib.reads->maxReadLength());
+            lib.pile->each(u.rec, u.at - maxRead, u.at - kLeft + 4, [&](size_t r) {
+                const Placed& pl = (*lib.placed)[r];
+                const long n = static_cast<long>(lib.reads->length(r));
+                if (pl.pos + n < u.at + u.len + kRight) return;
+                auto base = [&](long i) {
+                    return pl.orient == 0 ? lib.reads->rawBaseAt(r, static_cast<uint32_t>(i))
+                                          : 3 - lib.reads->rawBaseAt(r, static_cast<uint32_t>(n - 1 - i));
+                };
+                static const int kShift[7] = {0, 1, -1, 2, -2, 3, -3};
+                for (int d : kShift) {
+                    long i = u.at - pl.pos + d;
+                    if (i < kLeft || i >= n) continue;
+                    bool ok = true;
+                    for (long q = 1; ok && q <= kLeft; ++q) ok = base(i - q) == baseCode(s[static_cast<size_t>(u.at - q)]);
+                    if (!ok) continue;
+                    const int c = baseCode(s[static_cast<size_t>(u.at)]);
+                    long seen = 0;
+                    while (i < n && base(i) == c) { ++i; ++seen; }
+                    if (i + kRight > n) return;
+                    for (long q = 0; ok && q < kRight; ++q)
+                        ok = base(i + q) == baseCode(s[static_cast<size_t>(u.at + u.len + q)]);
+                    if (!ok) return;
+                    const size_t L = static_cast<size_t>(u.len);
+                    if (seen == u.len) part[p].same[L] += 1;
+                    else (seen < u.len ? part[p].less : part[p].more)[L] += 1;
+                    if (std::labs(seen - u.len) > 1) part[p].longer += 1;
+                    return;
+                }
+            });
+        }
+    });
+    circlelr::SlipCounts all;
+    for (const auto& x : part) all.add(x);
+    return all;
+}
+
+void circleLrTest(CircleLrRun& run, const VerifyBatch& batch, const std::vector<const std::string*>& recs,
+                  const SequenceStore& reads, const std::vector<Placed>& placed, int k1, int lo, int med, int hi, int threads) {
+    Pileup pile;
+    pile.build(placed, recs.size());
+    const long maxRead = static_cast<long>(reads.maxReadLength());
+    Library lib{&reads, &placed, &pile, lo, med, hi, 2 * maxRead + k1 + 64};
+    std::vector<char> use(recs.size(), 1);
+    for (size_t c : batch.candRecord) use[c] = 0;
+
+    // ---- the library: sites evenly spaced over the interiors of every other record ---------------
+    struct Site { size_t rec; long at; };
+    std::vector<Site> sites;
+    const long margin = std::max<long>(hi, lib.flank);
+    const size_t step = kSiteStep;
+    size_t carry = step / 2;
+    for (size_t c = 0; c < recs.size(); ++c) {
+        if (!use[c] || static_cast<long>(recs[c]->size()) <= 2 * margin) continue;
+        const size_t span = recs[c]->size() - static_cast<size_t>(2 * margin);
+        for (; carry < span; carry += step) sites.push_back({c, margin + static_cast<long>(carry)});
+        carry -= span;
+    }
+    // substitution rate, on the aligned stretch of the reads at those sites
+    std::vector<std::pair<double, double>> sub(sites.size(), {0.0, 0.0});
+    parallelFor(sites.size(), threads, [&](size_t i) {
+        const std::string& s = *recs[sites[i].rec];
+        pile.each(sites[i].rec, sites[i].at - maxRead, sites[i].at, [&](size_t r) {
+            const Aln al = alignGapless(reads, r, placed[r], s);
+            if (al.score < kMinAlnScore) return;
+            const std::vector<uint8_t> q = orientedRead(reads, r, placed[r].orient);
+            for (int x = al.a; x < al.b; ++x) {
+                sub[i].first += 1;
+                sub[i].second += baseCode(s[static_cast<size_t>(placed[r].pos + x)]) != q[static_cast<size_t>(x)] ? 1 : 0;
+            }
+        });
+    });
+    double bases = 0, wrong = 0;
+    for (const auto& x : sub) { bases += x.first; wrong += x.second; }
+    run.model.mismatch = std::min(0.05, (wrong + 0.002 * 1000) / (bases + 1000));
+    run.slips = countSlips(lib, recs, use, threads);
+    circlelr::fitSlips(run.slips, run.model);
+
+    // Control sites have the geometry of a record that closes on itself: exits k-1 bases apart.
+    std::vector<SiteEvidence> ctrl(sites.size());
+    parallelFor(sites.size(), threads, [&](size_t i) {
+        ctrl[i] = siteEvidence(lib, sites[i].rec, *recs[sites[i].rec], sites[i].at, 0, k1, kStartSlack, run.model, 1);
+    });
+    std::vector<std::vector<double>> readL, pairL, lostL;
+    std::vector<double> depth;
+    double num = 0, den = 0;
+    for (size_t i = 0; i < ctrl.size(); ++i) {
+        if (!ctrl[i].lr.empty()) readL.push_back(circlelr::exitLikelihood(ctrl[i].lr));
+        if (ctrl[i].pairsThrough + ctrl[i].pairsOut > 0)
+            pairL.push_back(circlelr::exitLikelihood(ctrl[i].pairsThrough, ctrl[i].pairsOut));
+        if (ctrl[i].pairsThrough + ctrl[i].pairsOut + ctrl[i].pairsLost > 0)
+            lostL.push_back(circlelr::exitLikelihood(ctrl[i].pairsThrough, ctrl[i].pairsOut + ctrl[i].pairsLost));
+        depth.push_back(ctrl[i].through);
+        if (i && sites[i].rec == sites[i - 1].rec) {
+            const double a = ctrl[i - 1].through, b = ctrl[i].through, m = 0.5 * (a + b);
+            num += 0.5 * (a - b) * (a - b) - m;
+            den += m * m;
+        }
+    }
+    run.reads = circlelr::fitBackground(readL);
+    run.pairs = circlelr::fitBackground(pairL);
+    run.pairsLost = circlelr::fitBackground(lostL);
+    run.cv2 = den > 0 ? std::max(0.0, num / den) : 0;
+    std::sort(depth.begin(), depth.end());
+    run.shallow = depth.empty() ? 0 : std::max(1.0, depth[depth.size() / 20]);
+    if (!run.reads.ready()) return;
+
+    // ---- the candidates ----------------------------------------------------------------------------
+    for (size_t c = 0; c < run.cand.size(); ++c) {
+        CircleLrCandidate& cd = run.cand[c];
+        if (cd.circles.empty()) continue;
+        const size_t rec = batch.candRecord[c];
+        const long T0 = static_cast<long>(cd.circles[0].size()), J = T0 - T0 / 2;
+        long diff = 0;
+        for (const std::string& q : cd.circles) diff = std::max(diff, std::labs(static_cast<long>(q.size()) - T0));
+        if (diff > maxRead) continue;       // no read can tell these routes apart
+        // which route: every read near the join against every route
+        if (cd.circles.size() == 1) {
+            cd.allele = circlelr::chooseAllele({{0.0}}, 0.5);
+        } else {
+            const long reach = maxRead + diff + k1;
+            std::vector<size_t> near;
+            for (size_t i = pile.begin[rec]; i < pile.begin[rec + 1]; ++i) {
+                const size_t r = pile.order[i];
+                const long x = placed[r].pos - J, n = static_cast<long>(reads.length(r));
+                if (x < reach - maxRead && x + n > -reach + maxRead) near.push_back(r);
+            }
+            const size_t A = cd.circles.size();
+            const long F = lib.flank + diff;
+            std::vector<circlelr::Ref> refs;
+            for (const std::string& q : cd.circles) {
+                std::string local(static_cast<size_t>(2 * F), 'N');
+                const long T = static_cast<long>(q.size());
+                for (long i = -F; i < F; ++i) local[static_cast<size_t>(i + F)] = q[static_cast<size_t>(((i % T) + T) % T)];
+                refs.push_back(circlelr::makeRef(local, run.model));
+            }
+            std::vector<std::vector<double>> per(near.size(), std::vector<double>(A, 0.0));
+            parallelFor(near.size(), threads, [&](size_t i) {
+                const size_t r = near[i];
+                const std::vector<uint8_t> q = orientedRead(reads, r, placed[r].orient);
+                for (size_t a = 0; a < A; ++a)
+                    per[i][a] = circlelr::readProb(q, refs[a], placed[r].pos - J + F, kStartSlack + static_cast<int>(diff), 0, 0,
+                                                   run.model).through;
+            });
+            std::vector<std::pair<size_t, size_t>> byFragment;
+            for (size_t i = 0; i < near.size(); ++i)
+                byFragment.emplace_back(reads.hasMate(near[i]) ? (near[i] & ~static_cast<size_t>(1)) : near[i], i);
+            std::sort(byFragment.begin(), byFragment.end());
+            std::vector<std::vector<double>> logp;
+            for (size_t i = 0; i < byFragment.size(); ++i) {
+                if (i && byFragment[i].first == byFragment[i - 1].first) {
+                    for (size_t a = 0; a < A; ++a) logp.back()[a] += per[byFragment[i].second][a];
+                } else {
+                    logp.push_back(per[byFragment[i].second]);
+                }
+            }
+            cd.allele = circlelr::chooseAllele(logp, std::max(1e-3, run.reads.mean));
+        }
+        cd.tested = true;
+        if (!cd.allele.decided) continue;   // two routes the reads do not tell apart: stays open
+        const std::string& Q = cd.circles[cd.allele.best];
+        const long T = static_cast<long>(Q.size()), end = static_cast<long>(cd.recordLen) - T;
+        // The placements are on circles[0]; near the join, in the frame of the record's first base, the chosen
+        // route differs from it by at most `diff`, which the start band covers.
+        const int band = kStartSlack + static_cast<int>(std::labs(T - T0));
+        const std::string rotated = Q.substr(static_cast<size_t>(T - J)) + Q.substr(0, static_cast<size_t>(T - J));
+        const SiteEvidence at = siteEvidence(lib, rec, rotated, J, T, end, band, run.model, threads);
+        // the same measurement elsewhere on the circle
+        const long apart = std::max<long>(50, T0 / 40);
+        const long clear = std::labs(end) + 2 * maxRead < T0 / 4 ? std::labs(end) + maxRead : std::labs(end) + 2 * kMinClip;
+        double sum = 0, sq = 0;
+        size_t own = 0;
+        const std::string& R = *recs[rec];
+        for (long X = 0; X + apart / 2 < T0; X += apart) {
+            const long off = std::labs(X - J);
+            if (std::min(off, T0 - off) < clear) continue;
+            if (T0 >= 6 * maxRead && (X < maxRead || X + maxRead > T0)) continue;   // the cut of the placed string
+            const double x = siteEvidence(lib, rec, R, X, T0, end, kStartSlack, run.model, threads).through;
+            sum += x;
+            sq += x * x;
+            ++own;
+        }
+        cd.ownSites = own;
+        cd.evidence.fragmentLr = at.lr;
+        cd.evidence.through = at.through;
+        cd.evidence.pairsThrough = at.pairsThrough;
+        cd.evidence.pairsOut = at.pairsOut;
+        cd.evidence.pairsLost = at.pairsLost;
+        if (own < circlelr::kMinOwnSites || !(sum > 0)) { cd.tested = false; continue; }   // no expectation: today's rule
+        const double n = static_cast<double>(own), mean = sum / n;
+        const double ownCv2 = std::max(0.0, (sq / n - mean * mean - mean) / (mean * mean));
+        cd.evidence.expected = mean;
+        cd.evidence.cv2 = (n * ownCv2 + 8 * run.cv2) / (n + 8);
+        cd.evidence.copies = mean / run.shallow;
+        cd.verdict = circlelr::decide(cd.evidence, run.reads, run.pairs, run.pairsLost);
+    }
+}
+
 }  // namespace
 
 bool passJ(const JunctionStats& j, const VerifyThresholds& t) {
@@ -484,7 +970,7 @@ bool passX(const JunctionStats& j, const VerifyThresholds& t) {
 }
 
 std::vector<JunctionStats> verifyJunctions(const VerifyBatch& batch, const SequenceStore& reads,
-                                           int threads, VerifyRunStats& run) {
+                                           int threads, VerifyRunStats& run, CircleLrRun* lr) {
     std::vector<JunctionStats> out(batch.candRecord.size());
     run = VerifyRunStats();
     if (!batch.records || batch.candRecord.empty() || reads.size() == 0) return out;
@@ -520,7 +1006,7 @@ std::vector<JunctionStats> verifyJunctions(const VerifyBatch& batch, const Seque
         const int t = v.pos + vlen - f.pos;
         if (t > 0) tl.push_back(t);
     }
-    int lo = 50, hi = 1000;
+    int lo = 50, hi = 1000, typical = 300;
     if (!tl.empty()) {
         std::sort(tl.begin(), tl.end());
         const int med = tl[tl.size() / 2];
@@ -529,11 +1015,14 @@ std::vector<JunctionStats> verifyJunctions(const VerifyBatch& batch, const Seque
         if (!kept.empty()) {
             lo = kept[static_cast<size_t>(static_cast<double>(kept.size()) * 0.005)];
             hi = kept[std::min(kept.size() - 1, static_cast<size_t>(static_cast<double>(kept.size()) * 0.995))];
+            typical = kept[kept.size() / 2];
         }
         run.windowPairs = kept.size();
     }
     run.windowLo = lo;
     run.windowHi = hi;
+
+    if (lr) circleLrTest(*lr, batch, recs, reads, placed, batch.k1, lo, typical, hi, threads);
 
     // ---- reads on each candidate circle ------------------------------------------------------
     std::vector<std::vector<size_t>> readsOf(batch.candRecord.size());
@@ -647,6 +1136,33 @@ void applySeqEdit(RecordStageIn& in, RecordStageResult& res, RecordRow& row, siz
     p.seq = next;
 }
 
+std::string describeLibrary(const CircleLrRun& r) {
+    char b[512];
+    std::snprintf(b, sizeof b, "sites=%zu exit_bg=%.2g pair_sites=%zu pair_bg=%.2g lost_bg=%.2g cv2=%.3f shallow=%.0f mismatch=%.4f slips",
+                  r.reads.sites, r.reads.mean, r.pairs.sites, r.pairs.mean, r.pairsLost.mean, r.cv2, r.shallow, r.model.mismatch);
+    std::string s = b;
+    for (size_t l = 6; l <= static_cast<size_t>(circlelr::kMaxRun); ++l) {
+        std::snprintf(b, sizeof b, " %zu:%.4f/%.4f(%.0f)", l, r.model.del[l], r.model.ins[l],
+                      r.slips.same[l] + r.slips.less[l] + r.slips.more[l]);
+        s += b;
+    }
+    return s;
+}
+
+std::string describeCandidate(const CircleLrCandidate& c, const ClosureRoutes& rt) {
+    if (!rt.closed) return std::string("no closed region: ") + rt.why;
+    const circlelr::Verdict& v = c.verdict;
+    const circlelr::Evidence& e = c.evidence;
+    char b[512];
+    std::snprintf(b, sizeof b,
+                  "routes=%zu best=%s margin=%.1f majority=%.3f fragments=%zu through=%.0f expected=%.1f cv2=%.3f sites=%zu "
+                  "pairs=%.0f/%.0f/%.0f q0=%.3f llr_exit=%.1f llr_pair=%.1f llr_lost=%.1f llr_through=%.1f tested=%d circular=%d",
+                  rt.routes.size(), rt.routes[c.allele.best].name.c_str(), c.allele.margin, c.allele.majority,
+                  e.fragmentLr.size(), e.through, e.expected, e.cv2, c.ownSites, e.pairsThrough, e.pairsOut, e.pairsLost, v.q0, v.exit,
+                  v.pair, v.pairLost, v.throughLr, c.tested ? 1 : 0, c.circular() ? 1 : 0);
+    return b;
+}
+
 }  // namespace
 
 RecordStageResult applyRecordStage(RecordStageIn& in) {
@@ -699,10 +1215,16 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
         records.reserve(live.size());
         for (size_t i : live) records.push_back(P[i].seq);
         std::vector<size_t> candRows;
+        const bool useLr = in.cfg.circleLr != 0 && in.cfg.circ == CircMode::Verify;
+        CircleLrRun lr;
+        std::vector<ClosureRoutes> routes;
+        VerifyBatch lrBatch;
+        lrBatch.k1 = std::max(1, g.k() - 1);
         for (size_t j = 0; j < res.rows.size(); ++j) {
             RecordRow& row = res.rows[j];
             const EmitPiece& p = P[row.piece];
             if (row.spikein || !hasCircular(p.tag)) continue;
+            ClosureRoutes rt;
             row.candidate = true;
             ++res.st.candidates;
             if (row.phixFrac < 0) row.phixFrac = phixKmerFraction(p.seq);
@@ -711,6 +1233,12 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
             } else {
                 const std::vector<uint64_t> walk = walkOfPiece(p, P, *in.scaffolds, *in.scaffoldPaths, g);
                 row.closure = closeWalk(p.seq, walk, g);
+                if (useLr) rt = closureRoutes(p.seq, walk, g);
+            }
+            // A closure the release already calls isolated stays a candidate route when the region has none.
+            if (useLr && !rt.closed && row.closure.closed && row.closure.isolated == 1) {
+                rt.routes = {ClosureRoutes::Route{row.closure.seq, closureName(row.closure.mode), 0, 0}};
+                rt.closed = true;
             }
             ++res.st.byMode[static_cast<int>(row.closure.mode)];
             if (row.closure.isolated == 1) ++res.st.isolated;
@@ -728,6 +1256,20 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
             batch.candRecord.push_back(j);
             batch.candCircle.push_back(T.substr(h) + T.substr(0, h));
             candRows.push_back(j);
+            if (useLr) {
+                CircleLrCandidate cd;
+                cd.recordLen = p.seq.size();
+                for (const auto& r : rt.routes) cd.circles.push_back(r.circle);
+                if (rt.closed) {
+                    const std::string& c0 = rt.routes[0].circle;
+                    lrBatch.candCircle.push_back(c0.substr(c0.size() / 2) + c0.substr(0, c0.size() / 2));
+                } else {
+                    lrBatch.candCircle.push_back(batch.candCircle.back());
+                }
+                lrBatch.candRecord.push_back(j);
+                lr.cand.push_back(std::move(cd));
+                routes.push_back(std::move(rt));
+            }
         }
         batch.records = &records;
         if (!candRows.empty() && in.reads) {
@@ -738,14 +1280,63 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
                 res.rows[candRows[c]].junction.selfOvTrimmed = keepOv;
             }
         }
-        for (size_t j : candRows) {
-            RecordRow& row = res.rows[j];
+        // What the release's rule says, before the likelihood test replaces the statistics.
+        std::vector<char> releaseSays(candRows.size(), 0);
+        for (size_t c = 0; useLr && c < candRows.size(); ++c) {
+            const RecordRow& row = res.rows[candRows[c]];
+            releaseSays[c] = isClosure(row.closure.mode) && row.closure.closed && row.closure.isolated == 1 &&
+                             passJ(row.junction, in.thresholds) && passX(row.junction, in.thresholds);
+        }
+        bool anyRoute = false;
+        for (const ClosureRoutes& rt : routes) anyRoute = anyRoute || rt.closed;
+        if (anyRoute && in.reads) {
+            lrBatch.records = &records;
+            VerifyRunStats ignored;
+            const std::vector<JunctionStats> js = verifyJunctions(lrBatch, *in.reads, in.threads, ignored, &lr);
+            res.circleLrLibrary = describeLibrary(lr);
+            for (size_t c = 0; c < lr.cand.size(); ++c) {
+                RecordRow& row = res.rows[candRows[c]];
+                row.lr = describeCandidate(lr.cand[c], routes[c]);
+                if (in.cfg.circleLr != 1 || !lr.cand[c].tested) continue;
+                const size_t keepOv = row.junction.selfOvTrimmed;
+                row.junction = js[c];
+                row.junction.selfOvTrimmed = keepOv;
+            }
+        }
+        for (size_t c = 0; c < candRows.size(); ++c) {
+            RecordRow& row = res.rows[candRows[c]];
             EmitPiece& p = P[row.piece];
             const std::string before = p.seq;
             row.passG = isClosure(row.closure.mode) && row.closure.closed;
             row.passI = row.closure.isolated == 1;
             row.passJ = passJ(row.junction, in.thresholds);
             row.passX = passX(row.junction, in.thresholds);
+            // The likelihood test decides where it could be calibrated; otherwise the rule above stands.
+            if (in.cfg.circleLr == 1 && c < lr.cand.size() && lr.cand[c].tested) {
+                const CircleLrCandidate& cd = lr.cand[c];
+                row.passJ = cd.allele.decided && cd.verdict.readsOk;
+                row.passX = cd.verdict.pairsOk;
+                if (!cd.circular() && releaseSays[c] && !cd.verdict.against() &&
+                    routes[c].routes[cd.allele.best].circle == row.closure.seq) {
+                    row.passJ = row.passX = true;      // the test is silent: the release's answer stands
+                    row.lr += " release_rule_stands";
+                }
+                if (cd.circular()) {
+                    const ClosureRoutes::Route& rt = routes[c].routes[cd.allele.best];
+                    row.passG = row.passI = true;
+                    if (rt.circle != row.closure.seq || !row.closure.closed) {
+                        row.closure.mode = rt.segments ? Closure::Via : Closure::Self;
+                        row.closure.seq = rt.circle;
+                        row.closure.viaSeg = rt.segments ? rt.name : "";
+                        row.closure.viaLen = 0;
+                        row.closure.viaDp = rt.depth;
+                        row.closure.altDp.clear();
+                        row.closure.interior = static_cast<long>(rt.circle.size()) - static_cast<long>(before.size());
+                    }
+                    row.closure.closed = true;
+                    row.closure.isolated = 1;
+                }
+            }
             if (row.passJ) ++res.st.passJ;
             if (row.passX) ++res.st.passX;
             std::string next = before;
@@ -759,6 +1350,10 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
                     why = std::string("closure_") + closureName(row.closure.mode);
                     row.verdict = "verified";
                     row.edit = "closed";
+                    if (in.ungroupVerified && dropGroup(p.tag) != p.tag) {
+                        recordEdit(res, row.piece, "R3", "rename:" + p.tag + ">" + dropGroup(p.tag), 0, 0, 0);
+                        p.tag = dropGroup(p.tag);
+                    }
                 } else {
                     keepCircular = false;
                     std::string failed;
@@ -849,7 +1444,7 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
         }
     }
     // verify: a scaffold split at a gap carries the pair call's `_circular` in its scaffolds.fasta
-    // name although none of its pieces does (the T25 split rule). Such a claim cannot be verified,
+    // name although none of its pieces does (the fix 25 split rule). Such a claim cannot be verified,
     // so under `verify` no record anywhere keeps an unverified `_circular`.
     if (in.cfg.circ == CircMode::Verify) {
         std::vector<size_t> pieceCount(in.scaffolds->size(), 0);
@@ -995,6 +1590,14 @@ std::string formatCircCounters(const EmitConfig& c, const RecordStageStats& s) {
     return b;
 }
 
+std::vector<std::string> formatCircleLr(const RecordStageResult& r, const std::vector<EmitPiece>& pieces) {
+    std::vector<std::string> out;
+    if (!r.circleLrLibrary.empty()) out.push_back("[circle-lr] library " + r.circleLrLibrary);
+    for (const RecordRow& row : r.rows)
+        if (!row.lr.empty()) out.push_back("[circle-lr] " + pieces[row.piece].name + " " + row.lr);
+    return out;
+}
+
 std::string formatSpikeinCounters(const EmitConfig& c, const RecordStageStats& s) {
     char b[256];
     std::snprintf(b, sizeof b, "[p2-f5] enabled=%d screened=%zu spikein=%zu spikein_bp=%zu spikein_circular=%zu",
@@ -1042,6 +1645,12 @@ std::string reportJsonMembers(const EmitConfig& c, const LibGuardStats& lg, cons
          ", \"same_strand\": " + std::to_string(lg.sameStrand) +
          ", \"fr_observations\": " + std::to_string(lg.frObservations) + ", \"outward_frac\": " + jnum(lg.outwardFrac) +
          ", \"fr_fit\": " + jnum(lg.frFit);
+    if (lg.deepVisible > 0) {   // TESSERACT_DEEP_VISIBLE: what `pairs` and `fr_fit` were taken over
+        o += ", \"deep_visible\": {\"mode\": " + std::to_string(lg.deepVisible) +
+             ", \"input_pairs\": " + std::to_string(lg.inputPairs) + ", \"thinned_pairs\": " + std::to_string(lg.thinnedPairs) +
+             ", \"visible_pairs\": " + std::to_string(lg.inputPairs - lg.thinnedPairs) + ", \"tail\": " + jnum(lg.visibleTail) +
+             ", \"pairs_are\": " + jstr(lg.pairs != lg.inputPairs ? "visible" : "input") + "}";
+    }
     if (lg.enabled) {
         o += ", \"verdict\": " + jstr(libguard::verdict(lg)) + ", \"max_outward_frac\": " + jnum(libguard::kMaxOutwardFrac) +
              ", \"min_fr_fit\": " + jnum(libguard::kMinFrFit);

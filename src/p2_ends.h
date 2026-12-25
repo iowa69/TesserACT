@@ -3,7 +3,7 @@
 // One row per end of every contigs.fasta record of at least 500 bp (EVAL_PLAN_P2 L-END-a): left end
 // (L, record start) and right end (R, record end); a circular record (name tag `_circular`) gets the
 // same two rows with topology=circular. Columns, with the second-pass prototype they port
-// (backward/secondpass/proto/sp2v5.py; TRACK_RESULT s2):
+// (sp2v5.py; TRACK_RESULT s2):
 //   * copy number: the record's k-mer coverage (the `cov` of its name) over the genome coverage, the
 //     length-weighted median coverage of the records >= 5 kb (sp2: depth / genome depth); the end's raw
 //     31-mer read depth (median over its last 300 bp) and that over the genome's (the median end depth of
@@ -137,6 +137,8 @@ std::string endsJson(const EndsStats& st, bool lowercase);
 // of the k-mer ending j bases before the end) with the end's median count `lda`: positions scanned
 // before the first count >= max(2, 0.25 lda), at most counts.size().
 size_t tipFromCounts(const std::vector<uint32_t>& counts, double lda);
+// The same rule on `outward`, the last kEndsDepthWindow bases (or fewer) up to a tip, with the counts of `t`.
+size_t stretchTip(const FixedCountTable& t, const std::string& outward);
 // Python statistics.median (mean of the two middle values for an even count); 0 for none.
 double medianOf(std::vector<uint32_t> v);
 

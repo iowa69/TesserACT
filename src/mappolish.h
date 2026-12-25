@@ -129,7 +129,7 @@ struct MapPolishOptions {
     int threads = 1;
     // A base is rewritten only when the pileup is both deep enough to mean
     // something and lopsided enough to be unambiguous. These defaults are
-    // measured, not chosen: on ERR11578413 a 0.70 threshold took mismatches
+    // measured, not chosen: on one public library a 0.70 threshold took mismatches
     // per 100 kbp from 0.08 to 0.36, and 0.90 to 0.32, because inside a repeat
     // the pileup is fed by several copies at once and a majority belongs to
     // whichever copy is commonest. Only at 0.99 does the pass stop doing harm.

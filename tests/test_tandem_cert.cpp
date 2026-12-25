@@ -2,7 +2,7 @@
 // hooks in src/resolve.cpp.
 //
 // 1. decide(): the decision on synthetic evidence and on the evidence measured at the loci the
-//    rule was built and reviewed on (review/v18/fast/f1): one copy; the refusals -- thin or
+//    rule was built and reviewed on: one copy; the refusals -- thin or
 //    one-sided attachment, contrary reads, a posterior that only the depth carries, flanks that
 //    are not single-copy, a body/repeat depth ratio the certified n does not predict, a thread
 //    total or split it does not predict, variant units, a copy number above one, the bound,
@@ -11,9 +11,9 @@
 // 3. build(): exact counts from hand-made reads (both strands, a read short of a flank, a read
 //    with a mismatch), counted per fragment; the variant census; the noise exposure; the depth
 //    ratio and its calibration; a locus' evidence does not depend on the other loci of the run.
-// 4. The resolver, on the T07 fixture with a repeat short enough for a read to thread
+// 4. The resolver, on the fix 7 fixture with a repeat short enough for a read to thread
 //    (genome U R (L R)^n X, R = 60 bp, L = 1 base, k = 31, 100 bp reads):
-//      TESSERACT_TANDEM_CERT 0 (off)     no [tandem line, the T07 guard refuses (release)
+//      TESSERACT_TANDEM_CERT 0 (off)     no [tandem line, the fix 7 guard refuses (release)
 //      = 2 (audit)                        the locus is logged with its certificate; contigs unchanged
 //      = 1 (decide)                       n = 1: joined with the TRUE copy number.
 //                                         n = 2: not certified (kMaxCertified), the guard stays;
@@ -126,7 +126,7 @@ void decisionTests() {
         Params allow;
         allow.maxCertified = 2;
         expect(is(decide(two, allow), 2, "certified"), "two copies with maxCertified = 2 (TESSERACT_TANDEM_CERT_MAX_COPIES): certified n = 2");
-        // Three or four copies at high depth with the interior pairings 30% short (the reviewer's
+        // Three or four copies at high depth with the interior pairings 30% short (the
         // scan certified a wrong n there): whatever the mode, nothing is certified.
         for (const double bb : {105.0, 70.0, 140.0}) {
             const Verdict w = decide(withRatio(ev(50, 50, bb, 0, 50.0, 20.0), 0.78, 0.15));
@@ -744,7 +744,7 @@ void resolverTests() {
             }
         }
     }
-    // The T07 guard switched off: the release joins U R X with the unit deleted; a certificate
+    // The fix 7 guard switched off: the release joins U R X with the unit deleted; a certificate
     // spells the array there too (it is the measurement the guard was waiting for, not a part of it).
     {
         Opt o;
@@ -752,7 +752,7 @@ void resolverTests() {
         const Run off = runCase(1, 1, o);
         o.cert = "1";
         const Run act = runCase(1, 1, o);
-        expect(off.v == Outcome::Collapsed, "guard off, flag 0: the release collapse (T07)");
+        expect(off.v == Outcome::Collapsed, "guard off, flag 0: the release collapse (fix 7)");
         expect(act.v == Outcome::Correct, "guard off, decide: joined with the TRUE copy number");
     }
     // No loop: nothing to certify, nothing changes.
@@ -802,7 +802,7 @@ void resolverTests() {
     }
     // Anchorable body, 100 bp unitig (40 bp + 2 x 30): body and exit are both candidates of U, the
     // exit wins on pair counts, and the release joins U R X with the body left out as a contig of
-    // its own (no revisit, so the T07 guard never sees it). The certificate rules the exit out after U.
+    // its own (no revisit, so the fix 7 guard never sees it). The certificate rules the exit out after U.
     {
         const Run off = runCase(1, 40, cert("0"));
         const Run audit = runCase(1, 40, cert("2"));

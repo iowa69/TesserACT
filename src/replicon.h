@@ -61,12 +61,17 @@ struct RepliconAssignment {
 
 // Classifies `contigs`. `layoutMembers` marks contigs the layout stage placed on the
 // chromosome track (empty if layout did not run). `links` may be null.
+// `circleLinks` (TESSERACT_DEEP_VISIBLE, deep_norm.h) is asked about circles only, besides `links`:
+// links over every pair, thinned ones included. Which contigs share a molecule is never read from
+// it. The bar for that is a fixed number of pairs, chimeric pairs grow with depth, and two separate
+// plasmids at a hundredfold depth pass it on chimeric pairs alone.
 RepliconAssignment assignReplicons(const std::vector<std::string>& contigs,
                                    const std::vector<double>& covs,
                                    const std::vector<char>& layoutMembers,
                                    const OrganismModel& model,
                                    const ContigEndLinks* links,
-                                   bool verbose);
+                                   bool verbose,
+                                   const ContigEndLinks* circleLinks = nullptr);
 
 const char* repliconName(RepliconClass c);
 

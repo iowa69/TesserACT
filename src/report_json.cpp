@@ -177,7 +177,7 @@ bool writeJsonReport(const std::string& path, const AssemblyReport& rep, std::st
     w.uint("unitigs_joined", rep.resolve.unitigsJoined);
     w.uint("scaffold_joins", rep.resolve.scaffoldJoins);
     w.uint("gap_bases", rep.resolve.gapBases);
-    // build_v3 (T35 hand-off from G-resolve): the single-copy depth every repeat decision is
+    // 1.4-dev (fix 35 hand-off from resolver): the single-copy depth every repeat decision is
     // taken against (theta), the repeat threshold derived from it and how theta was
     // estimated. iterations[].median_coverage is the unweighted node median, a different
     // number (the resolver has used the length-weighted median since 1.3.0).
@@ -198,7 +198,7 @@ bool writeJsonReport(const std::string& path, const AssemblyReport& rep, std::st
     w.arrOfNumbers("insert_histogram", rep.insertHistogram, 2000);
     w.close('}');
 
-    // Scaffold gap closing: what was attempted and why the rest stayed N. Until G-emit T17 this
+    // Scaffold gap closing: what was attempted and why the rest stayed N. Until emission fix 17 this
     // was only on the verbose stderr line, so a --quiet run kept no record of it.
     w.openObj("gap_fill");
     w.boolean("run", rep.gapFillRun);
@@ -320,7 +320,7 @@ bool writeJsonReport(const std::string& path, const AssemblyReport& rep, std::st
     // splitting the FASTA itself -- and never quotes the scaffold n50 by accident because it
     // was the only one here. The keys above describe scaffolds whenever scaffold_gaps > 0.
     // contig_* describe the records of contigs.fasta and scaffold_gaps counts N-runs of any
-    // length (schema change in the G-emit T17 fix; release 1.3.0 counted runs of 10+ N in the
+    // length (schema change in emission fix 17; release 1.3.0 counted runs of 10+ N in the
     // untrimmed scaffolds).
     w.uint("scaffold_gaps", rep.scaffoldGaps);
     w.uint("contig_count", rep.contigPieces);

@@ -81,7 +81,7 @@ int main(){
         std::vector<std::string> actual{s};auto stats=ts::polishContigs(actual,kept,3,31,15,.9);check(actual==before,"retained copy leaves polishing native");nativeStats(stats,ordinary);
     }
     setenv("TESSERACT_GAPFILL_ORIGINAL","0",1);
-    // build_v3 (T16, envflags): a malformed value is no longer read as off; it is refused with
+    // 1.4-dev (fix 16, envflags): a malformed value is no longer read as off; it is refused with
     // exit status 2 naming the flag (checked in a forked child), so "only literal 1 enables" holds.
     for(const char* v:{"true","01","1 ",""}){
         check(exitsWithEnvError("TESSERACT_POLISH_ORIGINAL_QUALITY",[&]{flag(v);(void)load(pairs,v);}),

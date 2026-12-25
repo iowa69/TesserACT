@@ -1,6 +1,6 @@
-// T-M4 (combo2 PKG-MERGE): the terminal dovetail trim, release vs TESSERACT_BOUNDARY_SAFE_TRIM.
+// T-M4 (option package): the terminal dovetail trim, release vs TESSERACT_BOUNDARY_SAFE_TRIM.
 //
-// Astra Q40's counterexample: k = 99, S1 = C^505 A^100, S2 = A^100 G^600. Release trims the
+// The counterexample this fix answers: k = 99, S1 = C^505 A^100, S2 = A^100 G^600. Release trims the
 // whole 100-bp overlap from the shorter S1, which leaves 505 bases (both the 200-bp stub guard
 // and QUAST's 500-bp floor are respected) and still holds every removed base in S2. Yet the 98
 // flank-spanning 99-mers C^a A^(99-a), a = 1..98, vanish from the assembly. Keeping k-1
@@ -11,14 +11,14 @@
 // stub guard, and 400 random fixtures with planted dovetails in both orientations.
 // Standalone component test: `make componenttest`.
 //
-// build_v3 (integration): the package's own trim (ts::trimTerminalDovetails in assembler.cpp)
-// and G-emit's T10 (ts::trimTerminalOverlaps in emit_post.cpp) were two implementations of the
-// same fix; build_v3 keeps ONE, T10, and TESSERACT_BOUNDARY_SAFE_TRIM is an alias of
-// TESSERACT_FIX_BOUNDARY_SAFE_TRIM. This test now drives T10 through a local adapter with the
+// 1.4-dev (integration): the package's own trim (ts::trimTerminalDovetails in assembler.cpp)
+// and emission's fix 10 (ts::trimTerminalOverlaps in emit_post.cpp) were two implementations of the
+// same fix; 1.4-dev keeps ONE, fix 10, and TESSERACT_BOUNDARY_SAFE_TRIM is an alias of
+// TESSERACT_FIX_BOUNDARY_SAFE_TRIM. This test now drives fix 10 through a local adapter with the
 // package's signature, so every package expectation below checks the kept implementation.
-// T10 couples the package's two knobs (one victim per overlap AND keep k-1), so the adapter
+// fix 10 couples the package's two knobs (one victim per overlap AND keep k-1), so the adapter
 // maps (0, false) to release and (keep, true) to boundarySafe with k = keep + 1; the one
-// package call with one-victim alone (case 5, keep 0) has no T10 form and was removed.
+// package call with one-victim alone (case 5, keep 0) has no fix 10 form and was removed.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -50,14 +50,14 @@ constexpr size_t KEEP = K - 1;
 }  // namespace
 
 namespace ts {
-// The package's stats and signature, over the single build_v3 implementation (T10).
+// The package's stats and signature, over the single 1.4-dev implementation (fix 10).
 struct TerminalTrimStats {
     size_t trimmed = 0, trimmedBases = 0, keptBoundaryBp = 0, equalLenFlips = 0;
 };
 TerminalTrimStats trimTerminalDovetails(std::vector<std::string>& seqs, size_t minOv,
                                         size_t keepBoundary, bool oneVictimPerOverlap) {
     if ((keepBoundary == 0) == oneVictimPerOverlap) {
-        std::printf("  FAIL adapter: keepBoundary=%zu oneVictim=%d has no T10 form\n", keepBoundary,
+        std::printf("  FAIL adapter: keepBoundary=%zu oneVictim=%d has no fix 10 form\n", keepBoundary,
                     oneVictimPerOverlap ? 1 : 0);
         std::exit(1);
     }
@@ -111,7 +111,7 @@ std::set<std::string> flankClasses() {
 
 // Random contigs with planted exact dovetails, some longer than k and some not, in both
 // orientations, and now and then two partners of equal length. (That keepBoundary = 0 is the
-// release consumer is checked on real data by combo2/merge/tools/trim_replay, which
+// release consumer is checked on real data by a replay tool, which
 // reproduces the release binary's contigs.fasta from its scaffolds.fasta.)
 struct Planted { std::vector<std::string> seqs; };
 
@@ -156,7 +156,7 @@ int main() {
     const std::string S1 = rep('C', 505) + rep('A', 100);
     const std::string S2 = rep('A', 100) + rep('G', 600);
 
-    // ---- 1. Astra Q40, release: the whole overlap is cut and 98 classes vanish ----------
+    // ---- 1. The counterexample, release: the whole overlap is cut and 98 classes vanish ----------
     {
         std::vector<std::string> v = {S1, S2};
         const ts::TerminalTrimStats st = ts::trimTerminalDovetails(v, K, 0, false);
@@ -173,7 +173,7 @@ int main() {
         CHECK(v[1].find(rep('A', 100)) != std::string::npos);
         std::printf("  info release loses %zu flank-spanning 99-mer classes\n", gone.size());
     }
-    // ---- 2. Astra Q40, boundary-safe: all 98 survive -------------------------------------
+    // ---- 2. The counterexample, boundary-safe: all 98 survive -------------------------------------
     {
         std::vector<std::string> v = {S1, S2};
         const ts::TerminalTrimStats st = ts::trimTerminalDovetails(v, K, KEEP, true);
@@ -236,7 +236,7 @@ int main() {
         CHECK(w[0] == E1);                                       // lower index keeps
         CHECK(w[1] == rep('A', 98) + rep('G', 600));
         CHECK(lost({E1, E2}, w, K).empty());
-        // (build_v3: the package's "one-victim alone, keepBoundary 0" call has no T10 form;
+        // (1.4-dev: the package's "one-victim alone, keepBoundary 0" call has no fix 10 form;
         // see the header.)
         std::printf("  info equal lengths: release cuts %zu copies, safe cuts %zu\n",
                     rel.trimmed, safe.trimmed);
@@ -308,7 +308,7 @@ int main() {
         const std::string B = rep('A', 99) + rep('G', 600);
         std::vector<std::string> v = {A, B};
         CHECK(ts::trimTerminalDovetails(v, K, 0, false).trimmed == 0);   // L must exceed minOv
-        // keepBoundary >= overlap: the decided cut becomes <= 0 and is skipped (T10 with k = 101)
+        // keepBoundary >= overlap: the decided cut becomes <= 0 and is skipped (fix 10 with k = 101)
         std::vector<std::string> w = {S1, S2};
         const ts::TerminalTrimStats st = ts::trimTerminalDovetails(w, K, 100, true);
         CHECK(st.trimmed == 0);

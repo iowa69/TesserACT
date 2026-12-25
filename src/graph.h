@@ -55,7 +55,7 @@ struct SimplifyRoundStats {
     size_t totalLength = 0;
 };
 
-// v1.8 (PORT_SPEC 5.1, 5.2, 5.4): what one queued pass did -- a pass that removes in a fixed
+// v1.8 (the port specification 5.1, 5.2, 5.4): what one queued pass did -- a pass that removes in a fixed
 // priority order, re-tests each unitig when its turn comes, compresses the neighbourhood of
 // every removal at once and puts the merged unitig back in the queue. For tests and the log.
 struct QueuedPassStats {
@@ -67,7 +67,7 @@ struct QueuedPassStats {
     size_t leftQueued = 0;   // connection pass: candidates above this round's bound, left for the next
 };
 
-// v1.8 (PORT_SPEC 5.6, 5.7): what the stage after gap closing did. `ran` is false, and the graph
+// v1.8 (the port specification 5.6, 5.7): what the stage after gap closing did. `ran` is false, and the graph
 // untouched, unless TESSERACT_SPADES_CLEANUP or TESSERACT_SPADES_ISOLATED_FINAL is on.
 struct PostGapCloseStats {
     bool ran = false;
@@ -79,7 +79,7 @@ struct PostGapCloseStats {
 };
 
 // ---- v1.8 WP-G part B (src/graph_bulge.cpp, src/graph_spades.cpp) ----
-// What removeBulgesSpades does beyond the one-unitig alternative of PORT_SPEC 5.2.
+// What removeBulgesSpades does beyond the one-unitig alternative of the port specification 5.2.
 struct BulgeOptions {
     bool paths = false;     // TESSERACT_SPADES_BULGE_PATHS (5.12): the alternative may be a path of unitigs
     bool project = false;   // TESSERACT_SPADES_BULGE_PROJECT (5.13): the removed coverage moves to the kept path
@@ -218,7 +218,7 @@ public:
     //
     // Returns the number of edges added.
     //
-    // NOTE (build_v3, T36): despite `minOverlap`, only an overlap of exactly k-1 is ever
+    // NOTE (1.4-dev, fix 36): despite `minOverlap`, only an overlap of exactly k-1 is ever
     // tested (a Link has no length of its own), requests above k-1 return at once, and on
     // a graph from build() no two dead ends can share an exact (k-1) overlap -- build()
     // links every such pair. simplify() therefore calls this only when a cheap exact count
@@ -268,7 +268,7 @@ public:
                   std::vector<SimplifyRoundStats>* rounds = nullptr,
                   double errorThreshold = 0.0);
 
-    // ---- v1.8 SPAdes ports (review/v18/spades/PORT_SPEC.md 5.1-5.8; src/graph_spades.cpp) ----
+    // ---- v1.8 SPAdes ports (the port specification 5.1-5.8; src/graph_spades.cpp) ----
     // Every function below is reached from simplify() or the assembler only when its flag
     // (src/v18_flags.h) is on. With the flags off nothing here runs.
     //
@@ -393,7 +393,7 @@ public:
     // ends: the removal cannot merge two different copies through c (the core-veto bypass test).
     bool coreStaysBranching(uint32_t c, const std::vector<uint32_t>& removed) const;
 
-    // T28 (build_v3, TESSERACT_FIX_HAIRPIN_KEEP=1, default off). A unitig end whose
+    // fix 28 (1.4-dev, TESSERACT_FIX_HAIRPIN_KEEP=1, default off). A unitig end whose
     // terminal (k-1)-mer is a reverse-complement palindrome carries a hairpin: a link from
     // that end back to itself, made by build(). When compaction absorbs the node that
     // carries it, mergeInto used to drop it, and when the carrier absorbed its neighbour

@@ -87,7 +87,7 @@ bool forEachNamedFastaRecord(const std::string& path, F&& fn) {
 }
 
 // The accession is the leading token of the file name, which is how the panel
-// is laid out: ERR11578413_chr.fasta, ERR11578413_plasmid_1.fasta.
+// is laid out: SAMPLE_chr.fasta, SAMPLE_plasmid_1.fasta.
 std::string accessionOf(const std::string& path) {
     size_t slash = path.find_last_of('/');
     std::string base = slash == std::string::npos ? path : path.substr(slash + 1);

@@ -1,6 +1,6 @@
 // Phase 2, emit-B, feature F2: k-mer self-QA of the assembly against its own raw reads (`self_qa`).
 //
-// A port of the kqa prototype (backward/novel/tools/kqa.cpp; EVAL_PLAN_P2 s6.1 "reference prototypes"),
+// A port of the kqa prototype (kqa.cpp; EVAL_PLAN_P2 s6.1 "reference prototypes"),
 // with kqa's parameters: canonical 31-mers hash-sampled 1 in 8, the contigs.fasta records of at least
 // 500 bp (kqa -m 500), every read base of every input file, PhiX174 (NC_001422.1) as the spike-in
 // reference (kqa -x phix.fa). From one table of sampled k-mers with their read count and assembly
@@ -11,7 +11,7 @@
 //     each as distinct sampled k-mers and as an estimate in bp (k-mers x 8);
 //   * spike-in k-mers (PhiX): reference k-mers, solid in the reads, present in the assembly, copy number.
 // The lost-replicon alarm is EVAL_PLAN_P2 L-SQA-b's frozen rule (kqa "flag A",
-// backward/novel/kqa/lostrep_flagging.txt): missing_bp_est_gt10x >= 1000 bp.
+// lostrep_flagging.txt): missing_bp_est_gt10x >= 1000 bp.
 //
 // The collapsed-repeat and genome-size estimators of kqa are not ported: the novel track measured them
 // as a negative result (genome-size error 2.2 % against 1.2 % for the plain assembly length).

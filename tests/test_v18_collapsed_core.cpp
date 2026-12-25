@@ -18,6 +18,16 @@ using namespace v3r;
 
 namespace {
 
+// The log without its elapsed times ("seconds=0.00"): on a busy machine two equal runs differ there.
+std::string noTimes(std::string s) {
+    for (size_t at = 0; (at = s.find("seconds=", at)) != std::string::npos;) {
+        const size_t from = at + 8, to = s.find_first_not_of("0123456789.", from);
+        s.erase(from, (to == std::string::npos ? s.size() : to) - from);
+        at = from;
+    }
+    return s;
+}
+
 void predicateChecks() {
     using ts::detail::isCollapsedCore;
     const double thr = 64.0, mult = 1.6, reach = 400.0;   // single-copy depth 40
@@ -64,7 +74,7 @@ int main() {
                     on.has(wrong), on.has(right1), on.has(right2));
         expect(off.has(wrong) && !off.has(right1), "release: the core's pairs carry the chain into the wrong copy (the defect)");
         expect(lines(off.log, "[collapsed-core]").empty(), "release: no [collapsed-core] line");
-        expect(off.contigs == zero.contigs && off.log == zero.log, "flag =0 is the unset path, contigs and log");
+        expect(off.contigs == zero.contigs && noTimes(off.log) == noTimes(zero.log), "flag =0 is the unset path, contigs and log");
         expect(cores(on) == 1, "M2: exactly the core is flagged");
         expect(!on.has(wrong), "M2: the chimeric contig is gone");
         expect(on.has(right1) && on.has(right2), "M2: both copies are joined through the core by their spanning pairs");

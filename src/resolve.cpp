@@ -1,4 +1,6 @@
 #include "resolve.h"
+#include "deep_norm.h"
+#include "flow_cert.h"
 #include "defaults.h"
 #include "emit_fixflags.h"
 #include "envflags.h"
@@ -10,6 +12,7 @@
 #include "linkage.h"
 #include "resolve_core.h"
 #include "tandem_cert.h"
+#include "repeat_joint.h"
 #include "v18_flags.h"
 
 #include "organism.h"   // forEachMarkerKmer, for the plasmid vouch below
@@ -33,7 +36,7 @@ namespace ts {
 
 namespace {
 
-// ---- build_v3 G-resolve fixes ----------------------------------------------------------
+// ---- 1.4-dev resolver fixes ----------------------------------------------------------
 // Every output-changing fix below is read per resolve() call, never cached in a
 // function-local static, so a driver that runs several configurations in one process sees
 // each one. Resolution: TESSERACT_FIX_<NAME>=1 on, =0 off; unset follows the umbrella
@@ -41,10 +44,10 @@ namespace {
 // TESSERACT_FIXES=0 with no TESSERACT_FIX_* set is release 1.3.0 behaviour.
 // Any other value is an error (exit status 2), never a silent default: a flag that is set
 // but mis-typed must not look like an arm that ran.
-// build_v3: the values are read through the envflags table (T16), whose Binary kind is
-// exactly this contract. The campaign package's TESSERACT_GAP_KEEP_FLANK (build_v2_merge
-// PKG-GAP) fixed the same k-1 deletion as T03 with a render-whole design; build_v3 keeps ONE
-// implementation, T03's record-and-restore, and the package flag is its alias. Precedence:
+// 1.4-dev: the values are read through the envflags table (fix 16), whose Binary kind is
+// exactly this contract. An earlier option package's TESSERACT_GAP_KEEP_FLANK (now
+// an alias) fixed the same k-1 deletion as fix 3 with a render-whole design; 1.4-dev keeps ONE
+// implementation, fix 3's record-and-restore, and the package flag is its alias. Precedence:
 // the fix's own variable, then the package alias, then the umbrella.
 bool fixEnabled(const char* name) {
     if (env::isSet(name)) return env::on(name, false);
@@ -58,16 +61,16 @@ bool fixEnabled(const char* name) {
 // [resolver] line cannot drift from the value used.
 constexpr double kRepeatMultiplier = 1.6;
 
-// T03: the shortest exact suffix/prefix overlap between the two flanks of a scaffold gap
+// fix 3: the shortest exact suffix/prefix overlap between the two flanks of a scaffold gap
 // that is taken as a real overlap and dropped once. A chance match of l bases has
-// probability ~(3/4)4^-l; measured on 59 reference-placed K2 gaps (combo3/verify/T03,
+// probability ~(3/4)4^-l; measured on 59 reference-placed K2 gaps (its own test case,
 // gapflank_rows.tsv), true overlaps had L = 1..108 (18/20 at L >= 4) and every chance
 // match at D >= 0 had L <= 3 (one L=45 row is a misplaced join).
 constexpr size_t kMinFlankOverlap = 4;
-// T20: a join whose flanks the estimate says overlap, but which share no verified
+// fix 20: a join whose flanks the estimate says overlap, but which share no verified
 // overlap, has no measurable length. It is written as this many Ns (AGP type U length).
 constexpr int kUnknownGapN = 100;
-// T03: bases of flank context on each side of an N-run that identify a gap record when
+// fix 3: bases of flank context on each side of an N-run that identify a gap record when
 // restoreGapFlanks() runs after gap filling (both flanks are at least k+1 >= 32 bases).
 constexpr size_t kGapFlankContext = 32;
 
@@ -78,34 +81,34 @@ constexpr size_t kGapFlankContext = 32;
 // round (up to 24), so a side refused in three rounds counts three times.
 struct ResolverCounters {
     int run = 0;
-    // [resolveflags] -- release flags in force (the values actually used) and outcomes (T14).
+    // [resolveflags] -- release flags in force (the values actually used) and outcomes (fix 14).
     int requireSupportSingle = 0, excludeSharedRepeat = 0, sharedAudit = 0, noUnspannedFallback = 0;
     size_t minFallbackDest = 0;
     double linkBar = 0, tieRatio = 0;
     long long evals = 0, ok = 0, noCand = 0, noPick = 0, tie = 0, midChain = 0, byCoverage = 0;
     long long matched = 0, shortDest = 0, unspanned = 0, loneRepeat = 0;
     long long sharedExcludedAll = 0, esrsChanged = 0;
-    // [enumtrunc] (T21)
+    // [enumtrunc] (fix 21)
     int truncGuard = 0;
     long long trSides = 0, trBudget = 0, trMaxNodes = 0, trCap = 0, trLone = 0, trLoneBelowBar = 0, trRefused = 0;
-    // [revisit] (T07)
+    // [revisit] (fix 7)
     int revisitGuard = 0;
     long long rvPrunedSides = 0, rvPicked = 0, rvRefused = 0;
-    // [scafcycle] (T13)
+    // [scafcycle] (fix 13)
     int cycleBreak = 0;
     size_t scCycles = 0, scChains = 0, scJoins = 0, scDropped = 0, scBases = 0, scBroken = 0;
-    // [gapest] (T20)
+    // [gapest] (fix 20)
     int gapEstimate = 0;
     size_t geJoins = 0, geEstimated = 0, geChanged = 0, geFloor1 = 0, geOverlapEst = 0, geSkippedNoMean = 0;
     int geMedianShift = 0;
-    // [gapflank] (T03)
+    // [gapflank] (fix 3)
     int gapFlank = 0;
     size_t gfGaps = 0, gfKept = 0, gfOverlapGaps = 0, gfOverlapBases = 0, gfOverlapRejected = 0;
     size_t gfFloor1 = 0, gfUnknown = 0;
-    // [cov_contrib] (T24)
+    // [cov_contrib] (fix 24)
     int covContrib = 0;
     size_t cvPaths = 0, cvOff10 = 0;
-    // [routeorder] (T31)
+    // [routeorder] (fix 31)
     int routeOrder = 0;
     long long roDecisions = 0, roSorted = 0;
     // [mirrorroute] (R6, housekeeping)
@@ -196,8 +199,8 @@ inline uint32_t idxUnitig(uint64_t v) { return static_cast<uint32_t>(v >> 33); }
 inline uint32_t idxPos(uint64_t v) { return static_cast<uint32_t>((v >> 1) & 0xFFFFFFFFULL); }
 inline int idxStrand(uint64_t v) { return static_cast<int>(v & 1); }
 
-// combo2/ends (default OFF). TESSERACT_PAIR_ANCHORED_PREFIX=<m>|bar: a terminal walk is kept only as far
-// as >= m read pairs vouch for it (-1 = the resolver's own linkBar). build_v3: read per call
+// option package (default OFF). TESSERACT_PAIR_ANCHORED_PREFIX=<m>|bar: a terminal walk is kept only as far
+// as >= m read pairs vouch for it (-1 = the resolver's own linkBar). 1.4-dev: read per call
 // through the envflags table (an integer in [0, INT_MAX] or "bar"; anything else exits 2).
 long pairAnchoredPrefixSetting() {
     const char* e = env::text("TESSERACT_PAIR_ANCHORED_PREFIX");
@@ -213,7 +216,7 @@ bool gapFlankFixEnabled() { return fixEnabled("TESSERACT_FIX_GAP_FLANK"); }
 int checkFixCoupling(std::FILE* log) {
     if (gapFlankFixEnabled() && !emitfix::enabled(emitfix::kPolishSkipN)) {
         std::fprintf(log, "error: TESSERACT_FIX_GAP_FLANK needs TESSERACT_FIX_POLISH_SKIP_N "
-                          "(see DEFECTS.md T02/T03)\n");
+                          "(they are one repair in two parts)\n");
         return 2;
     }
     return 0;
@@ -235,7 +238,7 @@ PairedResolver::PairedResolver(const UnitigGraph& graph, const SequenceStore& re
     // Explicit precedence: eligible-only calibration wins if both experiments
     // are enabled. They are alternative estimators, never cumulative weights.
     // Length-weighted by default since 1.3.0. The unweighted node median lets a cloud of
-    // short carry-floor fragments set the single-copy baseline: on senterica GCA006365335v1
+    // short carry-floor fragments set the single-copy baseline: on one S. enterica genome
     // 327/980 eligible unitigs sit at ~4x and carry 2% of the length, the median reads 5.73x
     // for a genome sequenced at 35x, every unitig above 9.2x becomes a "repeat" and the
     // resolver joins almost nothing. 146 isolates: NGA50 tie -> WIN, genome-fraction losses
@@ -250,7 +253,7 @@ PairedResolver::PairedResolver(const UnitigGraph& graph, const SequenceStore& re
                                      : "unweighted_fallback";
     }
 
-    // T35: theta (the single-copy depth every repeat decision is taken against) and the
+    // fix 35: theta (the single-copy depth every repeat decision is taken against) and the
     // repeat threshold were never reported; report.json's median_coverage is the legacy
     // unweighted node median, which on 17/248 K2 isolates is >25% away from theta.
     // Output-neutral: stats and one stderr line, printed on every construction.
@@ -317,7 +320,7 @@ std::vector<double> expectedSingleCopyDepths(const UnitigGraph& graph, const Seq
 // take the nearest). Medians keep the minority of true repeats from pulling f up.
 //
 // Measured on the k=127 graph of E. coli library 1 against chromosome copy number in the closed
-// relative CP013029 (>= 99% identity, >= 300 bp unitigs): single-copy unitigs called repeat
+// relative (>= 99% identity, >= 300 bp unitigs): single-copy unitigs called repeat
 // 101 / 648 kb (release) -> 49 / 296 kb; multi-copy unitigs called unique 74 / 38 kb -> 61 /
 // 31 kb. (Fitting f on whole-unitig GC instead gave 60 / 569 kb and 72 / 37 kb.)
 //
@@ -419,7 +422,7 @@ void PairedResolver::fitGcAwareRepeatThresholds() {
     // the spread gate below calls the library biased and moves its repeat calls. With the flag:
     //   - each round moves log f by kFitDamping x log(median residual), then smooths log f over
     //     the neighbouring GC bins (detail::smoothGcCurve); without the smoothing the iteration
-    //     has no fixed point on the unbiased panel libraries (measured, review/v18 R1);
+    //     has no fixed point on the unbiased panel libraries (measured, rule R1);
     //   - it stops when no bin holding real mass moved by more than kFitTolerance (in log f),
     //     or after kFitMaxRounds;
     //   - "biased" is decided from gc_bias (single-copy depth at the genome's p95 GC over that
@@ -720,7 +723,7 @@ void PairedResolver::buildSupport() {
     std::vector<std::unordered_map<uint64_t, std::unordered_map<uint64_t, std::vector<int32_t>>>>
         localSupport(static_cast<size_t>(threads_));
     std::atomic<size_t> mappedCount{0}, linkCount{0};
-    const bool keepAnchors = pairAnchoredPrefixSetting() != 0;
+    const bool keepAnchors = pairAnchoredPrefixSetting() != 0 || env::integer("TESSERACT_SCAFFOLD_ODDS", 0) != 0;
     if (keepAnchors) readAnchors_.assign(reads_.size(), Anchor{});
     // R2 (EVAL_PLAN_P2, p2_libguard.h): orientation classes of the same-unitig pairs, counted
     // only when TESSERACT_P2_LIBGUARD is on. Counting changes nothing the resolver decides.
@@ -730,6 +733,10 @@ void PairedResolver::buildSupport() {
     // forward/reverse fragments are kept (start and apparent length), not only their length.
     // Nothing the release decides reads them.
     const bool keepSame = env::integer("TESSERACT_LOOP_RIVAL", 1) != 0 || env::integer("TESSERACT_CHAIN_RIVAL", 0) != 0;
+    // The deep pass needs only how many there are.
+    const bool countSame = env::integer("TESSERACT_DEEP_PASS", 0) != 0;
+    std::vector<std::atomic<uint32_t>> sameCount(countSame ? g_.nodes.size() : 0);
+    sameCount_.clear();
     std::vector<std::vector<std::pair<uint32_t, rival::SameFragment>>> localSame(keepSame ? static_cast<size_t>(threads_) : 0);
     sameFrags_.clear();
 
@@ -756,6 +763,7 @@ void PairedResolver::buildSupport() {
             const int len2 = static_cast<int>(reads_.length(i2));
 
             if (a1.unitig == a2.unitig) {
+                if (countSame && a1.orient != a2.orient) sameCount[a1.unitig].fetch_add(1, std::memory_order_relaxed);
                 if (keepSame && a1.orient != a2.orient) {
                     const bool firstFwd = a1.orient == 0;
                     rival::SameFragment sf;
@@ -837,6 +845,7 @@ void PairedResolver::buildSupport() {
     for (int t = 0; t < threads_; ++t) pool.emplace_back(worker, t);
     for (auto& th : pool) th.join();
 
+    sameCount_.assign(sameCount.begin(), sameCount.end());
     if (keepSame) {
         // Sorted per unitig: the counts made on them do not depend on the thread count.
         sameFrags_.assign(g_.nodes.size(), {});
@@ -935,12 +944,27 @@ void PairedResolver::buildSupport() {
         lg.dovetail = lgDovetail.load();
         lg.sameStrand = lgSameStrand.load();
         lg.frObservations = insert_.observations;
+        if (deepVisible_ > 0) {
+            const GuardPairs gp = deepNormGuardPairs(pairs, thinnedPairs_, lg.frObservations, libguard::kMinFrFit);
+            if (!quiet_) {
+                std::fprintf(stderr, "[deep-visible] mode=%d pairs=%zu thinned=%zu visible=%zu fits=%zu share_all=%.4f "
+                             "share_visible=%.4f tail=%.3g proven=%d\n", deepVisible_, pairs, thinnedPairs_, gp.visible,
+                             lg.frObservations, pairs ? double(lg.frObservations) / double(pairs) : 0.0,
+                             gp.visible ? double(lg.frObservations) / double(gp.visible) : 0.0, gp.tail, gp.proven ? 1 : 0);
+            }
+            if (deepVisible_ == 1) lg.pairs = gp.denominator;
+            lg.deepVisible = deepVisible_;
+            lg.inputPairs = pairs;
+            lg.thinnedPairs = std::min(thinnedPairs_, pairs);
+            lg.visibleTail = gp.tail;
+        }
         libguard::decide(lg);
     }
     libGuardFired_ = lg.fired;
     if (libGuardFired_) {
         support_.clear();
         sameFrags_.clear();
+        sameCount_.clear();
         readAnchors_.clear();
         scaffolding_ = false;
     }
@@ -970,15 +994,15 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     const size_t n = g_.nodes.size();
     const size_t ov = static_cast<size_t>(k_ - 1);
 
-    // build_v3 G-resolve fixes: all default off (see fixEnabled). Each prints its counter
+    // 1.4-dev resolver fixes: all default off (see fixEnabled). Each prints its counter
     // line at the end of this function on every run, zero included.
-    const bool fixGapFlank = fixEnabled("TESSERACT_FIX_GAP_FLANK");            // T03
-    const bool fixRevisitGuard = fixEnabled("TESSERACT_FIX_REVISIT_GUARD");    // T07 refuse
-    const bool fixCycleBreak = fixEnabled("TESSERACT_FIX_SCAFFOLD_CYCLE");     // T13
-    const bool fixGapEstimate = fixEnabled("TESSERACT_FIX_GAP_ESTIMATE");      // T20
-    const bool fixTruncGuard = fixEnabled("TESSERACT_FIX_TRUNC_GUARD");        // T21
-    const bool fixCovContrib = fixEnabled("TESSERACT_FIX_COV_CONTRIB");        // T24
-    const bool fixRouteOrder = fixEnabled("TESSERACT_FIX_ROUTE_ORDER");        // T31
+    const bool fixGapFlank = fixEnabled("TESSERACT_FIX_GAP_FLANK");            // fix 3
+    const bool fixRevisitGuard = fixEnabled("TESSERACT_FIX_REVISIT_GUARD");    // fix 7 refuse
+    const bool fixCycleBreak = fixEnabled("TESSERACT_FIX_SCAFFOLD_CYCLE");     // fix 13
+    const bool fixGapEstimate = fixEnabled("TESSERACT_FIX_GAP_ESTIMATE");      // fix 20
+    const bool fixTruncGuard = fixEnabled("TESSERACT_FIX_TRUNC_GUARD");        // fix 21
+    const bool fixCovContrib = fixEnabled("TESSERACT_FIX_COV_CONTRIB");        // fix 24
+    const bool fixRouteOrder = fixEnabled("TESSERACT_FIX_ROUTE_ORDER");        // fix 31
     const bool fixMirrorRoute = fixEnabled("TESSERACT_FIX_MIRROR_ROUTE");      // R6 (housekeeping)
     gapFlank_.clear();
 
@@ -1093,9 +1117,9 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     const v18::JoinGuardRules jg = v18::joinGuardRules();
     // M10: the join ledger. Report-only: nothing below reads a value that exists only when it
     // is on, so the contigs are the same with TESSERACT_LEDGER=1 and without.
-    const bool ledgerOn = ledger::enabled();
+    bool ledgerOn = ledger::enabled();   // cleared only while the deep pass runs in audit mode
 
-    // WP-R part B (PORT_SPEC 5.14, PLAN R4/R6): the expectation model the SPAdes resolver ports
+    // WP-R part B (the port specification 5.14, PLAN R4/R6): the expectation model the SPAdes resolver ports
     // read. Everything below is inert unless a flag asks for it.
     const bool rrVoterRules = rules.spadesRrAmbiguousAll || rules.spadesRrReachAll ||
                               rules.spadesRrTrivialSuffix || rules.spadesRrWeight ||
@@ -1285,8 +1309,12 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             "[local-unique] enabled=1 anchorable=%zu bp=%zu tooShort=%zu neighbours=%zu depth=%zu collapsedCore=%zu chain=%zu\n",
             verdicts[0], unlockedBp, verdicts[1], verdicts[2], verdicts[3], verdicts[4], verdicts[5]);
     }
+    // Deep pass (TESSERACT_DEEP_PASS, src/flow_cert.h): the unitigs that anchor in the second pass although
+    // the depth test calls them repeats. All zero during the first pass and again when the second is over.
+    std::vector<char> deepAnchor(n, 0);
     auto isRepeat = [&](uint32_t u) {
         if (medianCoverage_ <= 0) return false;
+        if (deepAnchor[u]) return false;
         if (g_.nodes[u].coverage <= repeatThresholdOf(u) && !collapsedCore[u]) return false;
         if (localUnique[u] && !collapsedCore[u]) return false;
         if (plasmidVouched[u] && !noPlasmidVouch) return false;
@@ -1357,11 +1385,14 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     // F4b: single-read counts of each step (oriented node -> oriented successor) over every exact
     // thread route; F4b's evidence for a loop-back against the exit that leaves it.
     std::map<std::pair<uint64_t, uint64_t>, size_t> stepReads;
-    if (exactReadThreads) {
+    auto collectThreads = [&]() {   // the deep pass calls it again, with its own anchors
+        threadPorts.clear();
+        stepReads.clear();
+        threadPairedExcluded = threadFreshFragments = 0;
         std::vector<uint8_t> eligible(n, 0);
         for (uint32_t u = 0; u < n; ++u) eligible[u] = anchorable(u);
         threadEvidence = collectReadThreadEvidence(g_, reads_, eligible);
-        freshThreadSupport.resize(threadEvidence.routes.size(), 0);
+        freshThreadSupport.assign(threadEvidence.routes.size(), 0);
         for (size_t i = 0; i < threadEvidence.routes.size(); ++i) {
             const auto& route = threadEvidence.routes[i];
             for (size_t fragment : route.fragments) {
@@ -1397,12 +1428,13 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             threadPairedExcluded, threadEvidence.routes.size(), stats.readsUnknown, stats.readsNoFlanks,
             stats.readsNoExactPath, stats.readsAmbiguous, stats.readsSearchLimited,
             stats.matesDeduplicated, stats.fragmentsConflicting);
-    }
+    };
+    if (exactReadThreads) collectThreads();
 
     // F1 (TESSERACT_TANDEM_CERT, default 1; src/tandem_cert.h): the tandem copy-number
     // certificate. 1 = decide, 2 = audit only (every locus is counted, decided and logged, and
     // nothing below reads the table). The table is built once, from the reads and the graph the
-    // resolver holds; a locus without a certificate keeps the release behaviour (the T07 guard,
+    // resolver holds; a locus without a certificate keeps the release behaviour (the fix 7 guard,
     // the tie ratio).
     const int tandemMode = static_cast<int>(env::integer("TESSERACT_TANDEM_CERT", 1));
     tandem::Table tandemTable;
@@ -1414,6 +1446,13 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         // Copy numbers above one are certified only on request: they were never checked against a
         // known array (src/tandem_cert.h, kMaxCertified).
         tandemParams.maxCertified = static_cast<int>(env::integer("TESSERACT_TANDEM_CERT_MAX_COPIES", tandem::kMaxCertified));
+        // CT (TESSERACT_TANDEM_CONTRARY, default 0; src/tandem_cert.h): 1 = the contrary-read allowance is the
+        // exact noise tail, 2 = audit (the release allowance decides; one [tandem-contrary] line per locus
+        // with a contrary fragment says what 1 would have done).
+        tandemParams.contrary = static_cast<int>(env::integer("TESSERACT_TANDEM_CONTRARY", 0));
+        // TC (TESSERACT_TANDEM_COUNT, default 0; src/tandem_cert.h, PairSpan): 1 = the lengths of the pairs that
+        // hold the array take part in the decision, 2 = audit (one [tandem-count] line per locus, no effect).
+        tandemParams.count = static_cast<int>(env::integer("TESSERACT_TANDEM_COUNT", 0));
         // Calibration windows come from the unitigs the resolver anchors on, near theta; the same
         // unitigs are the only flanks a certified locus may have.
         std::vector<uint8_t> singleCopy(n, 0);
@@ -1450,6 +1489,34 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 e.exactReads, e.nearReads, e.nearRate, v.nearLimit, e.nearP, e.haveNear ? e.nearWindows : 0, v.totalP,
                 v.balanceP, v.fitP,
                 v.best, v.pBest, v.pThreads, v.runnerUp, v.pRunnerUp, verdict, v.reason);
+            if (tandemParams.count != 0) {
+                const tandem::PairSpan& s = e.pairs;
+                const std::vector<double> lp = tandem::pairLogLikelihood(s, 3);
+                const int copies = tandemParams.count == 2 ? v.countedCopies : v.copies;
+                std::fprintf(stderr,
+                    "[tandem-count] R=%u mode=%d period=%d array1=%d calibrated=%d pairs=%zu expected=%.1f shape=%.2f joins=%d weight=%.3f "
+                    "shift=%d maxA=%d maxE=%d loglik=%.1f,%.1f,%.1f,%.1f best=%d margin=%.2f settled=%d lengthsP=%.4f misfitP=%.4f copies=%d reason=%s\n",
+                    unitigOf(l.R), tandemParams.count, s.period, s.repeat + s.period, s.have ? 1 : 0, s.ae.size(), s.mean, s.shape, s.joins,
+                    s.weight, s.shift, s.maxA, s.maxE, lp[0], lp[1], lp[2], lp[3], v.pairBest, v.pairMargin, v.byPairs ? 1 : 0, v.pairFitP, v.pairMisfitP, copies,
+                    tandemParams.count == 2 ? v.countedReason : v.reason);
+            }
+            if (tandemParams.contrary != 0 && v.contrary > 0) {
+                // CT: every number of the allowance. `would` is what mode 1 decides (in mode 1 the verdict itself).
+                const bool audit = tandemParams.contrary == 2;
+                char would[32];
+                const int wc = audit ? v.contraryCopies : v.copies;
+                if (wc >= 0) std::snprintf(would, sizeof would, "n%d", wc);
+                else std::snprintf(would, sizeof would, "undecided");
+                const char* wr = audit ? v.contraryReason : v.reason;
+                std::fprintf(stderr,
+                    "[tandem-contrary] R=%u mode=%d contrary=%.0f fragments=%.0f noise=%.5f stray=%.0f carried=%.0f "
+                    "expected=%.4f tail=%.5f alpha=%g calibrated=%d releaseAllowance=%.0f max=%d would=%s wouldReason=%s\n",
+                    unitigOf(l.R), tandemParams.contrary, v.contrary, e.ab + e.be + e.bb + e.ae, e.noise, e.noiseStray,
+                    e.noiseCarried, e.noise * (e.ab + e.be + e.bb + e.ae), v.contraryP, tandemParams.alpha,
+                    v.contraryCalibrated ? 1 : 0,
+                    std::min(static_cast<double>(tandem::kMaxContrary), std::floor(e.noise * (e.ab + e.be + e.bb + e.ae))),
+                    tandem::kMaxContrary, would, (wr && wr[0]) ? wr : "release_allowance_not_exceeded");
+            }
         }
         std::fprintf(stderr, "[tandem-loci] mode=%d loci=%zu certified=%zu undecided=%zu alpha=%g maxCopies=%d flank=%d seconds=%.2f\n",
                      tandemMode, tandemTable.loci.size(), certified, tandemTable.loci.size() - certified,
@@ -1532,7 +1599,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         return match;
     };
 
-    // What enumerate() discarded without completing (T21). A discarded frame is a
+    // What enumerate() discarded without completing (fix 21). A discarded frame is a
     // route whose destination was never learned, not proof that none exists; the
     // "sole way through" argument above holds only when nothing was discarded.
     // Dead ends and revisits are not truncation.
@@ -1540,7 +1607,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         size_t budget = 0, maxNodes = 0, cap = 0;
         bool any() const { return budget || maxNodes || cap; }
     };
-    // Revisits enumerate() pruned (T07): the frame reached `prefix.back()` again,
+    // Revisits enumerate() pruned (fix 7): the frame reached `prefix.back()` again,
     // i.e. the graph offers a cycle through it that no enumerated route traverses
     // more than once.
     struct EnumLoops {
@@ -1758,15 +1825,15 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     long long dbgNoCand = 0, dbgLowSupport = 0, dbgTie = 0, dbgMidChain = 0, dbgOk = 0;
     long long dbgCoverage = 0, dbgMatched = 0, dbgShortDest = 0, dbgUnspanned = 0;
     long long dbgLoneRepeat = 0;
-    // T14 (always printed): what the shared-repeat exclusion did to the decisions.
+    // fix 14 (always printed): what the shared-repeat exclusion did to the decisions.
     long long dbgEsrsAllExcluded = 0, dbgEsrsChanged = 0, dbgEvals = 0;
-    // T21 (always printed): evaluations whose enumeration discarded frames.
+    // fix 21 (always printed): evaluations whose enumeration discarded frames.
     long long trSides = 0, trBudget = 0, trMaxNodes = 0, trCap = 0, trLone = 0;
     long long trLoneBelowBar = 0, trRefused = 0;
-    // T07 (always printed): evaluations with a pruned revisit, picks that pass a pruned
+    // fix 7 (always printed): evaluations with a pruned revisit, picks that pass a pruned
     // loop, and refusals.
     long long rvPrunedSides = 0, rvPicked = 0, rvRefused = 0;
-    // T31 (always printed): route-distance decisions whose spans were put in canonical order.
+    // fix 31 (always printed): route-distance decisions whose spans were put in canonical order.
     long long roDecisions = 0, roSorted = 0;
     // R6 housekeeping (always printed): mutual legacy joins whose two ends chose different
     // interior routes.
@@ -1963,7 +2030,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     long long pbEvals = 0, pbRaised = 0, pbLowered = 0;                              // R6
     long long threadBelowExpected = 0, threadContradicted = 0, threadPartnerBelowBar = 0;   // M4
 
-    // Default-off experiment (combo2/joinrule, L4): a near-tied pick is nominated
+    // Default-off experiment (option package, L4): a near-tied pick is nominated
     // "weak" instead of refused, and joins only when the reverse nomination had no
     // rival; long-long joins at a branching chain end stay refused.  Measured on
     // reference-labelled traces, the tie-zone ratio carries no error signal while
@@ -1972,7 +2039,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     const size_t oneSidedLongBp = static_cast<size_t>(env::integer("TESSERACT_ONE_SIDED_TIE_LONG", 2000));
     // Default-off experiment (FB-M): of the three fallbacks keep only the perfect
     // matching (matchingAgrees); withdraw same-destination and coverage picks.
-    // Default-off experiment (XO1, combo2/joinrule L6): a near-tied pick at a chain
+    // Default-off experiment (XO1, option package L6): a near-tied pick at a chain
     // end whose unitig has ONE live exit nominates normally.  The candidates then
     // diverge downstream of a connector, so every chain member's pairs are specific
     // to one terminal; at a branching end the end's own pairs reach every terminal.
@@ -2485,7 +2552,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 evidence.push_back(std::move(row));
             }
             if (rrVoterRules) {
-                // PORT_SPEC 5.14 rules 22-25: which sources vote, and what "supports" means.
+                // the port specification 5.14 rules 22-25: which sources vote, and what "supports" means.
                 detail::VoterRules vr;
                 vr.excludeShared = excludeSharedRepeatSupport;
                 vr.liveOnly = crossSourceExclusion;
@@ -2547,7 +2614,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     if (sc > best) { second = best; best = sc; pick = i; }
                     else if (sc > second) second = sc;
                 }
-                // T14 counters only; no decision reads them.
+                // fix 14 counters only; no decision reads them.
                 if (rawBest > 0 && best <= 0) ++dbgEsrsAllExcluded;
                 if (pick != rawPick || ((rawBest >= linkBar) != (best >= linkBar))) ++dbgEsrsChanged;
             }
@@ -2595,7 +2662,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         // guard's measured output was unchanged. Actual arbitration now emits
         // [acceptedjoin], and terminal-repeat additions emit [prefixtrace].
         //
-        // T21 (TESSERACT_FIX_TRUNC_GUARD, default off): a lone candidate is "the sole
+        // fix 21 (TESSERACT_FIX_TRUNC_GUARD, default off): a lone candidate is "the sole
         // way through" only when enumerate() discarded nothing. With a discarded rival
         // the side is contested by a route whose destination is unknown; counted, that
         // rival scores 0 (a budget-dropped route is longer than any fragment), so the
@@ -2677,7 +2744,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             return result;
         }
 
-        // Output-neutral JOIN_TRACE extension (combo2 PKG-MERGE): the chain and end a candidate
+        // Output-neutral JOIN_TRACE extension (option package): the chain and end a candidate
         // terminal would attach to, mirroring the terminal check below (-1 = no chain / mid-chain).
         auto termPort = [&](uint64_t term, long long& chainB, int& endB) {
             chainB = -1;
@@ -2720,7 +2787,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 chainB, endB, outcome);
         };
 
-        // TESSERACT_SPADES_RR_WEIGHT (PORT_SPEC rule 26, default off). On a contested end the
+        // TESSERACT_SPADES_RR_WEIGHT (the port specification rule 26, default off). On a contested end the
         // expectation-weighted share of the voting sources that support each destination
         // decides: the heaviest destination is taken iff its weight reaches kRrWeightThreshold
         // and no other reaches best / kRrPriorityCoeff. It replaces the pair bar, the fallbacks
@@ -2894,7 +2961,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             // repeats with 5-7 copies in the reference, sitting at 6-10x median depth --
             // far ABOVE the 1.6x repeat guard, so they are not escaping it by dilution.
             // They sit in the INTERIOR of the route, between two unique flanks. On
-            // GCF003184985v1 the interior is 1,063 bp against an insert window of 204+/-140,
+            // one genome the interior is 1,063 bp against an insert window of 204+/-140,
             // so maxPlausible is 764: no pair can reach across it. Every candidate therefore
             // scores zero, `best < linkBar` holds, and the decision falls to the fallbacks --
             // which choose by coverage, with nothing to check themselves against.
@@ -2942,7 +3009,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             for (size_t j = 0; j + 1 < cands[pick].size(); ++j) {
                 interDepth += g_.nodes[unitigOf(cands[pick][j])].coverage; ++interN;
             }
-            // Trailing fields (combo2 PKG-MERGE): chain, end, pick index and, per candidate,
+            // Trailing fields (option package): chain, end, pick index and, per candidate,
             // terminal unitig:orient:score:interLen:destChain:destEnd.
             std::string candScores;
             for (size_t i = 0; i < cands.size(); ++i) {
@@ -3238,7 +3305,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                             }
                         }
                         std::vector<double> contrast;
-                        // T31 (TESSERACT_FIX_ROUTE_ORDER, default off): support_ lists are
+                        // fix 31 (TESSERACT_FIX_ROUTE_ORDER, default off): support_ lists are
                         // merged in thread order, so the SAME multiset of spans arrives in a
                         // -t dependent order and the floating-point totals below differ in the
                         // last bits with the thread count. A canonical order makes them exact.
@@ -3293,7 +3360,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             }
         }
 
-        // T07 (TESSERACT_FIX_REVISIT_GUARD, default off). enumerate() never extends a frame to
+        // fix 7 (TESSERACT_FIX_REVISIT_GUARD, default off). enumerate() never extends a frame to
         // a node it already holds, so every route through a tandem R -> body -> R carries ONE
         // copy of the unit, whatever the genome has. When the pick passes a node that its own
         // history could have looped back to, its copy number is 1 by construction, not by
@@ -3302,7 +3369,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         // stays open. The exact read-thread fallback can still nominate the join, because a
         // read thread may repeat a node and so carries the real copy number. (Deciding the
         // copy number from paired distances was prototyped and dropped: the distance model
-        // was 24-129 bp off on real libraries -- see combo3/fix_G-resolve/README.md.)
+        // was 24-129 bp off on real libraries.)
         if (!loops.prefix.empty()) {
             const std::vector<uint64_t>& route = cands[pick];
             bool onRoute = false;   // a loop entered with the pick's own history
@@ -3881,6 +3948,400 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     std::set<std::pair<uint64_t, uint64_t>> linkRowLogged;
     buildLinkage();
 
+    // ---- deep pass (TESSERACT_DEEP_PASS, default 0; src/flow_cert.h) ------------------------------
+    // The rounds below run once as in the release. When they have converged and the flag is set, every
+    // chain is frozen and they run again with more anchors: unitigs the depth test calls repeats, kept
+    // only while their own pairs and threads lead one majority of their copies in and out. A join of the
+    // second pass touches such an anchor, passes every rule of the first pass, and is certified by the
+    // flow shares of both ends (deepCertificate). With no anchor or no join the output is the release's.
+    const int deepMode = static_cast<int>(env::integer("TESSERACT_DEEP_PASS", 0));   // 1 = act, 2 = audit only
+    bool deepStage = false;
+    flowcert::Calibration deepCal;
+    std::vector<char> deepUsed(n, 0);                     // anchors of the second pass that stand
+    std::vector<std::pair<double, double>> deepWhole;     // per chain: whole-path fraction at its front and back unitig
+    std::map<std::string, size_t> deepRefused;
+    size_t deepJoins = 0, deepStart = 0;
+    const bool ledgerWasOn = ledgerOn;
+    std::vector<std::vector<uint64_t>> deepSavedChains;
+    std::vector<double> deepSeen;                         // reads anchored on a unitig over those its bases and depth should hold, at most 1
+    detail::InsertWindow deepWindow;
+    double deepPairRho = 1, deepThreadRho = 1;            // the two kinds of event on one scale before the joint calibration
+    auto deepPort = [&](uint32_t c, int end) {
+        return !chains[c].empty() && deepUsed[unitigOf(end == 1 ? chains[c].back() : chains[c].front())] != 0;
+    };
+    // Bases of a unitig whose anchor words are its own: the k-1 bases shared with a neighbour are split between the two.
+    auto ownFrom = [&](uint64_t o) { return g_.exits(unitigOf(o), 1 - orientOf(o)).empty() ? 0.0 : static_cast<double>(ov) / 2; };
+    auto ownTo = [&](uint64_t o) {
+        return static_cast<double>(g_.nodes[unitigOf(o)].seq.size()) - (g_.exits(unitigOf(o), orientOf(o)).empty() ? 0.0 : static_cast<double>(ov) / 2);
+    };
+    // Pairs per unit of k-mer depth that start on `from` and end on `to`, `interLen` as for scoreCandidate().
+    auto pairExposure = [&](uint64_t from, uint64_t to, int interLen) {
+        const double lenFrom = static_cast<double>(g_.nodes[unitigOf(from)].seq.size());
+        const double toStart = lenFrom + interLen - static_cast<double>(ov);
+        const double starts = 2.0 * (meanReadLen - static_cast<double>(k_) + 1.0);
+        if (!(starts > 0)) return 0.0;
+        double sum = 0;
+        for (const auto& bin : deepWindow.bins) {
+            const double half = std::min(meanReadLen, bin.first) / 2;
+            const double lo = std::max(ownFrom(from) - half, toStart + ownFrom(to) - bin.first + half);
+            const double hi = std::min(ownTo(from) - half, toStart + ownTo(to) - bin.first + half);
+            sum += bin.second * std::max(0.0, hi - lo);
+        }
+        return sum / starts * deepSeen[unitigOf(from)] * deepSeen[unitigOf(to)];
+    };
+    auto threadCount = [&](uint64_t port, uint64_t to) {
+        double count = 0;
+        const auto found = threadPorts.find(port);
+        if (found == threadPorts.end()) return count;
+        for (const auto& entry : found->second) {
+            const auto& route = threadEvidence.routes[entry.first].oriented;
+            if ((entry.second ? (route.front() ^ 1) : route.back()) == to) count += static_cast<double>(freshThreadSupport[entry.first]);
+        }
+        return count;
+    };
+    // Everything one end offers: the destinations with their events and exposure, exits that reach no
+    // anchor (depth only), and pairs that lead where the graph does not.
+    struct DeepArm { uint64_t to = 0; flowcert::Arm arm; std::vector<size_t> routes; };
+    struct DeepFlows { uint64_t tail = 0; std::vector<DeepArm> arms; std::vector<std::vector<uint64_t>> routes; std::vector<double> dead; double stray = 0; };
+    auto deepFlows = [&](const std::vector<uint64_t>& tailFirst) {
+        DeepFlows out;
+        const uint64_t tail = tailFirst.back();
+        out.tail = tail;
+        enumerate(tail, out.routes);
+        std::vector<std::pair<uint64_t, int>> members;   // anchors within reach of the end, with their distance
+        std::set<uint32_t> own;
+        double dist = 0;
+        for (size_t i = tailFirst.size(); i-- > 0;) {
+            own.insert(unitigOf(tailFirst[i]));
+            if (dist <= reach && anchorable(unitigOf(tailFirst[i]))) members.emplace_back(tailFirst[i], static_cast<int>(dist));
+            dist += static_cast<double>(addedLen(tailFirst[i]));
+        }
+        std::set<uint64_t> onRoute;
+        for (size_t i = 0; i < out.routes.size(); ++i) {
+            const uint64_t to = out.routes[i].back();
+            onRoute.insert(out.routes[i].begin(), out.routes[i].end());
+            size_t a = 0;
+            while (a < out.arms.size() && out.arms[a].to != to) ++a;
+            if (a == out.arms.size()) { out.arms.push_back({}); out.arms[a].to = to; }
+            DeepArm& arm = out.arms[a];
+            arm.routes.push_back(i);
+            double pairs = 0, exposure = 0;
+            for (const auto& m : members) {
+                if (unitigOf(m.first) == unitigOf(to)) continue;   // same-unitig pairs are not in the table: no evidence either way
+                pairs += scoreCandidate(m.first, to, interLenOf(out.routes[i]) + m.second);
+                exposure += deepPairRho * pairExposure(m.first, to, interLenOf(out.routes[i]) + m.second);
+            }
+            if (unitigOf(to) != unitigOf(tail)) exposure += deepThreadRho * detail::expectedThreadingReads(1.0, meanReadLen, k_, interLenOf(out.routes[i]));
+            arm.arm.n = std::max(arm.arm.n, pairs + threadCount(tail, to));
+            arm.arm.exposure = std::max(arm.arm.exposure, exposure);
+        }
+        // The thinnest piece only this destination uses bounds its flow.
+        for (DeepArm& arm : out.arms) {
+            double cap = 0;
+            for (const size_t i : arm.routes) {
+                double thin = g_.nodes[unitigOf(arm.to)].coverage;
+                for (const uint64_t o : out.routes[i]) {
+                    bool shared = false;
+                    for (const DeepArm& other : out.arms) {
+                        if (other.to == arm.to) continue;
+                        for (const size_t j : other.routes)
+                            shared = shared || std::find(out.routes[j].begin(), out.routes[j].end(), o) != out.routes[j].end();
+                    }
+                    if (!shared) thin = std::min(thin, g_.nodes[unitigOf(o)].coverage);
+                }
+                cap += thin;
+            }
+            arm.arm.cap = std::min(cap, g_.nodes[unitigOf(arm.to)].coverage);
+        }
+        // Exits no enumerated route takes: dead ends, and searches cut by the budget.
+        std::set<uint64_t> deadSeen;
+        auto exitsOf = [&](uint64_t o) {
+            for (const Link& l : g_.exits(unitigOf(o), orientOf(o))) {
+                const uint64_t x = orientedId(l.to, UnitigGraph::enterOrient(l));
+                if (!g_.nodes[l.to].deleted && !onRoute.count(x) && deadSeen.insert(x).second) out.dead.push_back(g_.nodes[l.to].coverage);
+            }
+        };
+        exitsOf(tail);
+        for (const uint64_t o : onRoute) if (!anchorable(unitigOf(o))) exitsOf(o);
+        // Pairs that leave through this end and land where no walk of a fragment's length arrives.
+        std::map<uint64_t, double> walk{{tail, 0.0}};
+        std::vector<uint64_t> work{tail};
+        while (!work.empty()) {
+            const uint64_t o = work.back();
+            work.pop_back();
+            const double at = walk[o];
+            if (at > reach) continue;
+            for (const Link& l : g_.exits(unitigOf(o), orientOf(o))) {
+                if (g_.nodes[l.to].deleted) continue;
+                const uint64_t x = orientedId(l.to, UnitigGraph::enterOrient(l));
+                const double d = at + static_cast<double>(addedLen(x));
+                const auto it = walk.find(x);
+                if (it != walk.end() && it->second <= d) continue;
+                walk[x] = d;
+                work.push_back(x);
+            }
+        }
+        for (const auto& m : members) {
+            const auto it = support_.find(m.first);
+            if (it == support_.end()) continue;
+            for (const auto& kv : it->second) {
+                if (walk.count(kv.first) || own.count(unitigOf(kv.first)) || !anchorable(unitigOf(kv.first))) continue;
+                for (const int32_t span : kv.second)
+                    if (span + m.second <= insert_.maxPlausible) out.stray += 1;
+            }
+        }
+        return out;
+    };
+    // Shares of one end for destination `to`: `bound` counts everything unseen too, `visible` only what the graph
+    // or a pair shows (what the whole-path fraction loses). `depth`: the picked arm's share of the arms' own depth. The
+    // pick is taken at its thinnest private piece at most, a rival at the depth of the unitig it reaches: its thinnest
+    // piece may be thin for the very dropout that hides it. Both shares limit what follows the pick.
+    // Copies of an arm that are seen to come from another end (across a short repeat both share) are no copies of this
+    // end: armDepthLeft() takes off the flow the pairs and threads show from there, with its uncertainty.
+    auto armDepth = [&](uint64_t to, uint64_t tail) {
+        std::vector<flowcert::Arm> elsewhere;
+        for (const DeepArm& a : deepFlows({flip(to)}).arms) if (a.to != flip(tail)) elsewhere.push_back(a.arm);
+        return flowcert::armDepthLeft(g_.nodes[unitigOf(to)].coverage, elsewhere, deepCal);
+    };
+    struct DeepShare { flowcert::Arm pick; double bound = 0, visible = 0, tail = 0, depth = 0; };
+    auto deepShare = [&](const DeepFlows& f, uint64_t to, double depth) {
+        DeepShare s;
+        std::vector<flowcert::Arm> rivals;
+        std::vector<flowcert::ArmDepth> depths;
+        for (const double d : f.dead) depths.push_back(flowcert::armDepth(d, deepCal));
+        for (const DeepArm& a : f.arms) {
+            if (a.to == to) s.pick = a.arm;
+            else { rivals.push_back(a.arm); depths.push_back(armDepth(a.to, f.tail)); }
+        }
+        for (const double d : f.dead) rivals.push_back({0, 0, d});
+        flowcert::ArmDepth own = depths.empty() ? flowcert::armDepth(s.pick.cap, deepCal) : armDepth(to, f.tail);
+        if (s.pick.cap < own.mean) {   // the same relative error
+            own.var *= s.pick.cap * s.pick.cap / (own.mean * own.mean);
+            own.mean = s.pick.cap;
+        }
+        s.depth = flowcert::armDepthShareLowerBound(own, depths, deepCal);
+        if (f.stray > 0) rivals.push_back({f.stray, s.pick.exposure, -1});
+        s.visible = std::min(s.depth, flowcert::shareLowerBound(s.pick, rivals, deepCal));
+        if (!(f.stray > 0)) rivals.push_back({0, s.pick.exposure, -1});   // zero events is not a zero rate
+        s.bound = flowcert::shareLowerBound(s.pick, rivals, deepCal);
+        s.tail = flowcert::allCopiesTail(s.pick, depth, deepCal);
+        return s;
+    };
+    auto deepTail = [&](uint32_t c, int end) {
+        std::vector<uint64_t> t(chains[c]);
+        if (end == 0) {
+            std::reverse(t.begin(), t.end());
+            for (uint64_t& o : t) o = flip(o);
+        }
+        return t;
+    };
+    struct DeepJoin { const char* refusal = nullptr; double farA = 1, farB = 1; std::string note; };
+    auto deepCertificate = [&](uint32_t ca, int ea, uint32_t cb, int eb, const std::vector<uint64_t>& connector) {
+        DeepJoin out;
+        const std::vector<uint64_t> A = deepTail(ca, ea), B = deepTail(cb, eb);
+        bool touches = false;
+        for (const uint64_t o : A) touches = touches || deepUsed[unitigOf(o)];
+        for (const uint64_t o : B) touches = touches || deepUsed[unitigOf(o)];
+        if (!touches) { out.refusal = "deep_first_pass_is_frozen"; return out; }
+        const uint32_t ua = unitigOf(A.back()), ub = unitigOf(B.back());
+        const DeepFlows fa = deepFlows(A), fb = deepFlows(B);
+        const DeepShare sa = deepShare(fa, flip(B.back()), g_.nodes[ua].coverage);
+        const DeepShare sb = deepShare(fb, flip(A.back()), g_.nodes[ub].coverage);
+        // The measured share on both sides: the depth test of the first pass lets a unitig be 1.6 x the genome's depth, so
+        // a third of its copies may belong elsewhere.
+        const double leakA = sa.visible, leakB = sb.visible;
+        const double phiA = ea == 1 ? deepWhole[ca].second : deepWhole[ca].first, farA = ea == 1 ? deepWhole[ca].first : deepWhole[ca].second;
+        const double phiB = eb == 1 ? deepWhole[cb].second : deepWhole[cb].first, farB = eb == 1 ? deepWhole[cb].first : deepWhole[cb].second;
+        const double whole = flowcert::wholeAtJunction(phiA, leakA, phiB, leakB);
+        out.farA = flowcert::wholeAtFarEnd(farA, phiA, leakA, whole);
+        out.farB = flowcert::wholeAtFarEnd(farB, phiB, leakB, whole);
+        // Which interior: the arm spelled must hold the majority of the parallel arms' depth.
+        double interior = 1;
+        for (const DeepArm& a : fa.arms) {
+            if (a.to != flip(B.back()) || a.routes.size() < 2) continue;
+            double picked = 0;
+            std::vector<double> others;
+            for (const size_t i : a.routes) {
+                const std::vector<uint64_t>& r = fa.routes[i];
+                double thin = std::numeric_limits<double>::max();
+                for (size_t q = 0; q + 1 < r.size(); ++q) {
+                    bool everywhere = true;
+                    for (const size_t j : a.routes)
+                        everywhere = everywhere && std::find(fa.routes[j].begin(), fa.routes[j].end(), r[q]) != fa.routes[j].end();
+                    if (!everywhere) thin = std::min(thin, g_.nodes[unitigOf(r[q])].coverage);
+                }
+                if (thin == std::numeric_limits<double>::max()) thin = std::min(g_.nodes[ua].coverage, g_.nodes[ub].coverage);
+                if (r.size() == connector.size() + 1 && std::equal(connector.begin(), connector.end(), r.begin())) picked = thin;
+                else others.push_back(thin);
+            }
+            interior = flowcert::depthShareLowerBound(picked, others, deepCal);
+        }
+        char buf[400];
+        std::snprintf(buf, sizeof buf, "from=%u:%d to=%u:%d len=%zu/%zu depth=%.1f/%.1f events=%.0f/%.0f expected=%.1f/%.1f share=%.3f/%.3f visible=%.3f/%.3f tail=%.4f/%.4f "
+                      "whole=%.3f interior=%.3f rivals=%zu/%zu stray=%.0f/%.0f armDepth=%.3f/%.3f", ua, leaveEnd(A.back()), ub, leaveEnd(B.back()), g_.nodes[ua].seq.size(), g_.nodes[ub].seq.size(), g_.nodes[ua].coverage,
+                      g_.nodes[ub].coverage, sa.pick.n, sb.pick.n, deepCal.rho * sa.pick.exposure * g_.nodes[ua].coverage,
+                      deepCal.rho * sb.pick.exposure * g_.nodes[ub].coverage, sa.bound, sb.bound, leakA, leakB, sa.tail, sb.tail, whole, interior,
+                      fa.arms.size() + fa.dead.size(), fb.arms.size() + fb.dead.size(), fa.stray, fb.stray, sa.depth, sb.depth);
+        out.note = buf;
+        // No bar on the number of events: the share bound against a destination nobody saw asks for six or more by itself.
+        if (!(sa.bound >= flowcert::kMajority) || !(sb.bound >= flowcert::kMajority)) out.refusal = "deep_no_majority_flow";
+        else if (!(sa.depth >= flowcert::kMajority) || !(sb.depth >= flowcert::kMajority)) out.refusal = "deep_arm_depth_not_majority";
+        else if (sa.tail < flowcert::kAlpha || sb.tail < flowcert::kAlpha) out.refusal = "deep_flow_deficit";
+        else if (!(whole >= flowcert::kMajority)) out.refusal = "deep_whole_path_not_majority";
+        else if (!(interior >= flowcert::kMajority)) out.refusal = "deep_interior_not_majority";
+        if (out.refusal)
+            std::fprintf(stderr, "[deep-refuse] %s %s\n", out.refusal, buf);
+        return out;
+    };
+    // Calibrates on the junctions of the first pass, picks the anchors, opens the second pass. False: nothing to do.
+    auto deepBegin = [&]() {
+        auto skip = [&](const char* why) { std::fprintf(stderr, "[deep-pass] mode=%d run=0 reason=%s\n", deepMode, why); return false; };
+        if (libGuardFired_ || !insert_.usable || !(medianCoverage_ > 0) || sameCount_.size() != n) return skip("no_pair_model");
+        deepWindow = detail::centralInsertWindow(insertHistogram_, 1000, 0.005, 0.995);
+        if (!deepWindow.usable()) return skip("no_insert_window");
+        std::vector<double> anchored(n, 0.0);
+        for (const auto& kv : support_)
+            for (const auto& kv2 : kv.second) anchored[unitigOf(kv.first)] += static_cast<double>(kv2.second.size());
+        double seen = 0, mass = 0;
+        auto ownMass = [&](uint32_t u) { return std::max(1.0, ownTo(orientedId(u, 0)) - ownFrom(orientedId(u, 0))) * g_.nodes[u].coverage; };
+        for (uint32_t u = 0; u < n; ++u) {
+            if (g_.nodes[u].deleted) continue;
+            anchored[u] += 2.0 * static_cast<double>(sameCount_[u]);
+            if (anchorable(u)) { seen += anchored[u]; mass += ownMass(u); }
+        }
+        if (!(seen > 0)) return skip("no_anchored_reads");
+        deepSeen.assign(n, 0.0);
+        for (uint32_t u = 0; u < n; ++u)
+            if (!g_.nodes[u].deleted && ownMass(u) > 0) deepSeen[u] = std::min(1.0, anchored[u] / (ownMass(u) * seen / mass));
+        // Neighbouring anchors of the first pass's chains: junctions that exist, at a known depth.
+        struct Junction { double pairs, pairExpected, threads, threadExpected; };
+        std::vector<Junction> junctions;
+        std::vector<std::pair<double, double>> neighbours;
+        for (const auto& ch : chains) {
+            size_t last = SIZE_MAX;
+            for (size_t j = 0; j < ch.size(); ++j) {
+                if (!anchorable(unitigOf(ch[j]))) continue;
+                if (last != SIZE_MAX) {
+                    int inter = 0;
+                    for (size_t q = last + 1; q < j; ++q) inter += static_cast<int>(addedLen(ch[q]));
+                    const double depth = (g_.nodes[unitigOf(ch[last])].coverage + g_.nodes[unitigOf(ch[j])].coverage) / 2;
+                    neighbours.emplace_back(g_.nodes[unitigOf(ch[last])].coverage, g_.nodes[unitigOf(ch[j])].coverage);
+                    junctions.push_back({scoreCandidate(ch[last], ch[j], inter), depth * pairExposure(ch[last], ch[j], inter), threadCount(ch[last], ch[j]),
+                                         detail::expectedThreadingReads(depth, meanReadLen, k_, inter)});
+                }
+                last = j;
+            }
+        }
+        Junction sum{0, 0, 0, 0};
+        for (const Junction& j : junctions) {
+            sum.pairs += j.pairs; sum.pairExpected += j.pairExpected;
+            sum.threads += j.threads; sum.threadExpected += j.threadExpected;
+        }
+        deepPairRho = sum.pairExpected > 0 ? sum.pairs / sum.pairExpected : 0;
+        deepThreadRho = sum.threadExpected > 0 ? sum.threads / sum.threadExpected : 0;
+        std::vector<flowcert::Control> controls;
+        for (const Junction& j : junctions)
+            controls.push_back({j.pairs + j.threads, deepPairRho * j.pairExpected + deepThreadRho * j.threadExpected});
+        deepCal = flowcert::calibrate(controls);
+        deepCal.depthShape = flowcert::depthShape(neighbours);
+        std::fprintf(stderr, "[deep-cal] junctions=%zu controls=%d ready=%d pairRho=%.3f threadRho=%.3f rho=%.3f shape=%.2f depthShape=%.2f\n", junctions.size(),
+                     deepCal.controls, deepCal.ready ? 1 : 0, deepPairRho, deepThreadRho, deepCal.rho, deepCal.shape, deepCal.depthShape);
+        if (!deepCal.ready) return skip("too_few_control_junctions");
+
+        size_t candidates = 0, anchors = 0, anchorBp = 0;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (g_.nodes[u].deleted || anchorable(u) || collapsedCore[u] || lookthrough[u] || g_.nodes[u].seq.size() < anchorableLen) continue;
+            deepAnchor[u] = 1;
+            ++candidates;
+        }
+        if (candidates == 0) return skip("no_deep_unitig");
+        // A unitig whose copies part on either side is a repeat after all, and is looked through again. Every
+        // removal can only lengthen the routes of the others, so this ends.
+        for (bool changed = true; changed;) {
+            if (exactReadThreads) collectThreads();
+            changed = false;
+            for (bool again = true; again;) {
+                std::vector<uint32_t> drop;
+                for (uint32_t u = 0; u < n; ++u) {
+                    if (!deepAnchor[u]) continue;
+                    double share[2] = {1, 1};
+                    for (int s = 0; s < 2; ++s) {
+                        const DeepFlows f = deepFlows({orientedId(u, s)});
+                        const DeepArm* best = nullptr;
+                        size_t withEvents = 0;
+                        for (const DeepArm& a : f.arms) {
+                            if (!(a.arm.n > 0) || !(a.arm.exposure > 0)) continue;
+                            ++withEvents;
+                            if (!best || a.arm.n * best->arm.exposure > best->arm.n * a.arm.exposure) best = &a;
+                        }
+                        if (withEvents >= 2) share[s] = deepShare(f, best->to, g_.nodes[u].coverage).visible;
+                    }
+                    if (std::min(share[0], share[1]) < flowcert::kMajority ||
+                        flowcert::wholeAtJunction(share[0], share[1], 1, 1) < flowcert::kMajority) drop.push_back(u);
+                }
+                for (const uint32_t u : drop) deepAnchor[u] = 0;
+                again = !drop.empty();
+                changed = changed || again;
+            }
+        }
+        for (uint32_t u = 0; u < n; ++u) if (deepAnchor[u]) { ++anchors; anchorBp += g_.nodes[u].seq.size(); }
+        std::fprintf(stderr, "[deep-pass] mode=%d run=%d candidates=%zu anchors=%zu bp=%zu\n", deepMode, anchors ? 1 : 0, candidates, anchors, anchorBp);
+        if (anchors == 0) return false;
+        deepStage = true;
+        if (deepMode == 2) { deepSavedChains = chains; ledgerOn = false; }
+        deepUsed = deepAnchor;
+        deepStart = chains.size();
+        for (uint32_t u = 0; u < n; ++u) if (deepAnchor[u]) chains.push_back({orientedId(u, 0)});
+        deepWhole.assign(chains.size(), {1.0, 1.0});
+        return true;
+    };
+    auto deepEnd = [&]() {
+        std::fill(deepAnchor.begin(), deepAnchor.end(), 0);
+        if (!deepStage) { std::fill(deepUsed.begin(), deepUsed.end(), 0); return; }
+        deepStage = false;
+        ledgerOn = ledgerWasOn;
+        // A unitig is written once, in the contig of the majority of its copies. Where other neighbours remain, the
+        // sequence belongs to them too, and their contigs stop at its border: named here, so that a thin replicon whose
+        // shared part went into a deeper one's contig can be put together again.
+        size_t shared = 0, sharedBp = 0;
+        for (uint32_t c = 0; c < chains.size(); ++c) {
+            const std::vector<uint64_t>& ch = chains[c];
+            for (size_t j = 0; ch.size() > 1 && j < ch.size(); ++j) {
+                const uint32_t u = unitigOf(ch[j]);
+                if (!deepUsed[u]) continue;
+                std::string others;
+                auto side = [&](uint64_t o, uint64_t next, bool known) {
+                    for (const Link& l : g_.exits(unitigOf(o), orientOf(o))) {
+                        const uint64_t x = orientedId(l.to, UnitigGraph::enterOrient(l));
+                        if (g_.nodes[l.to].deleted || !known || x == next) continue;
+                        char one[64];
+                        std::snprintf(one, sizeof one, "%s%u:%d(%.1f)", others.empty() ? "" : ",", l.to, enterEnd(x), g_.nodes[l.to].coverage);
+                        others += one;
+                    }
+                };
+                side(flip(ch[j]), j > 0 ? flip(ch[j - 1]) : 0, j > 0);
+                side(ch[j], j + 1 < ch.size() ? ch[j + 1] : 0, j + 1 < ch.size());
+                if (others.empty()) continue;
+                ++shared;
+                sharedBp += g_.nodes[u].seq.size();
+                std::fprintf(stderr, "[deep-shared] mode=%d unitig=%u len=%zu depth=%.1f writtenIn=chain%u alsoNextTo=%s\n", deepMode, u, g_.nodes[u].seq.size(),
+                             g_.nodes[u].coverage, c, others.c_str());
+            }
+        }
+        if (deepMode == 2) {
+            chains.swap(deepSavedChains);
+            std::fill(deepUsed.begin(), deepUsed.end(), 0);
+        }
+        // An anchor that joined nothing is written as the release writes it.
+        for (size_t c = deepStart; c < chains.size(); ++c)
+            if (chains[c].size() == 1) { deepUsed[unitigOf(chains[c][0])] = 0; chains[c].clear(); }
+        std::string why;
+        for (const auto& kv : deepRefused) why += " " + kv.first + "=" + std::to_string(kv.second);
+        std::fprintf(stderr, "[deep-result] mode=%d joins=%zu sharedUnitigs=%zu sharedBp=%zu refusedEvaluations:%s\n", deepMode, deepJoins, shared, sharedBp, why.empty() ? " none" : why.c_str());
+    };
+    // ---- end deep pass ---------------------------------------------------------------------------
+
+
     for (int round = 0; round < 24; ++round) {
         reindex();
         const size_t nc = chains.size();
@@ -4059,6 +4520,16 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                         }
                     }
 
+                    DeepJoin deepJoin;
+                    if (deepStage) {
+                        deepJoin = deepCertificate(c, e, f.chainB, f.endB, connector);
+                        if (deepJoin.refusal) {
+                            ++deepRefused[deepJoin.refusal];
+                            arbitrated(c * 2 + e, f.chainB * 2 + f.endB, deepJoin.refusal);
+                            continue;
+                        }
+                    }
+
                     const Crossing crossing = crossingCheck(a, connector, b);
                     if (!crossing.note.empty() && ledgerOn) {
                         const std::pair<uint64_t, uint64_t> rowKey{a.back(), b.front()};
@@ -4190,6 +4661,11 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
 
                     a.insert(a.end(), connector.begin(), connector.end());
                     a.insert(a.end(), b.begin(), b.end());
+                    if (deepStage) {
+                        ++deepJoins;
+                        std::fprintf(stderr, "[deep-join] mode=%d %s\n", deepMode, deepJoin.note.c_str());
+                        deepWhole[c] = {deepJoin.farA, deepJoin.farB};
+                    }
                     chains[c].swap(a);
                     chains[f.chainB].clear();
                     merged[c] = 1;
@@ -4267,8 +4743,12 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 }
             }
         }
-        if (joins == 0) break;
+        if (joins == 0 || round == 23) {
+            if (deepMode != 0 && !deepStage && deepBegin()) { round = -1; continue; }
+            break;
+        }
     }
+    if (deepMode != 0) deepEnd();
     if (exactReadThreads) std::fprintf(stderr,
         "[readthread-result] nominations=%zu conflictingPorts=%zu joins=%zu\n",
         threadNominations, threadConflictingPorts, threadJoins);
@@ -4326,7 +4806,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             "fraction=%.2f floor=%.0f contraryPairs=%.0f meanReadLen=%.1f\n",
             threadBelowExpected, threadContradicted, threadPartnerBelowBar, detail::kThreadSupportFraction,
             detail::kThreadSupportFloor, detail::kThreadContraryPairs, meanReadLen);
-    // build_v3: the package counters are printed on every run, zeros included, with a trailing
+    // 1.4-dev: the package counters are printed on every run, zeros included, with a trailing
     // enabled= field (OBJECTIVE A2); the leading fields are the package's own.
     std::fprintf(stderr,
         "[onesidedtie] weakNominations=%lld weakJoins=%lld refusedLongBranching=%lld "
@@ -4354,6 +4834,34 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                      dbgTie ? static_cast<double>(dbgTieSecond) / static_cast<double>(dbgTie) : 0.0);
     }
 
+    // RJ (TESSERACT_REPEAT_JOINT, default 0; src/repeat_joint.h): all repeats solved together, on the chains
+    // the rounds above built. The ports it returns were joined one way here and another way above: they
+    // stay open, also for the scaffolder.
+    std::set<uint64_t> jointOpen;
+    if (const int jointMode = static_cast<int>(env::integer("TESSERACT_REPEAT_JOINT", 0)); jointMode != 0 && !libGuardFired_ && medianCoverage_ > 0) {
+        rjoint::Input joint;
+        joint.graph = &g_;
+        joint.reads = &reads_;
+        joint.threads = threads_;
+        joint.mode = jointMode;
+        joint.word = kMap_;
+        joint.lookup = [&](const Kmer& canon, uint32_t& u, uint32_t& pos, int& strand) {
+            const auto it = index_.find(canon);
+            if (it == index_.end() || it->second == kAmbiguous) return false;
+            u = idxUnitig(it->second); pos = idxPos(it->second); strand = idxStrand(it->second);
+            return true;
+        };
+        joint.anchor.assign(n, 0);
+        joint.seed.assign(n, 0);
+        for (uint32_t u = 0; u < n; ++u) {
+            joint.seed[u] = anchorable(u);
+            joint.anchor[u] = joint.seed[u] && g_.nodes[u].seq.size() >= 2 * ov + rjoint::kAnchorOwn &&
+                              g_.nodes[u].coverage < rjoint::kAnchorDepth / kRepeatMultiplier * repeatThresholdOf(u);
+        }
+        for (const rjoint::Port p : rjoint::run(joint, chains)) jointOpen.insert(p);
+        if (jointMode == 1) reindex();
+    }
+
     // ---- scaffolding -----------------------------------------------------
     // Chain ends with strong paired support but no path through the graph are
     // joined across a gap of Ns whose length comes from the fragment model.
@@ -4363,17 +4871,18 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     std::vector<uint32_t> joinTo(nc * 2, UINT32_MAX);   // port -> port
     std::vector<int> joinGap(nc * 2, 0);
     // Per accepted join, both ports: the unfloored estimate behind joinGap (release frame:
-    // true gap + k-1), its standard error, whether the T20 estimate says the flanks
-    // overlap or abut (true gap <= 0), and its support (T13's cycle break).
+    // true gap + k-1), its standard error, whether the fix 20 estimate says the flanks
+    // overlap or abut (true gap <= 0), and its support (fix 13's cycle break).
     std::vector<int> joinEst(nc * 2, 0);
     std::vector<double> joinSigma(nc * 2, 0.0);
     std::vector<char> joinOverlapEst(nc * 2, 0);
     std::vector<double> joinScore(nc * 2, 0.0);
-    // T20 counters (always printed).
+    std::vector<int> joinOverlap(nc * 2, -1);   // TESSERACT_SCAFFOLD_ODDS: the proven exact overlap, 0 = none; -1 = not judged
+    // fix 20 counters (always printed).
     size_t geJoins = 0, geEstimated = 0, geChanged = 0, geFloor1 = 0, geOverlapEst = 0, geSkippedNoMean = 0;
     std::vector<int> geShift;
 
-    // T20: forced insert bounds (TESSERACT_QC_INSERT) without a fitted model leave
+    // fix 20: forced insert bounds (TESSERACT_QC_INSERT) without a fitted model leave
     // insert_.mean at 0, so every gap would be -span-dist: skip scaffolding instead.
     const bool noFittedMean = haveForcedBounds_ && insert_.observations == 0;
     if (scaffolding_ && insert_.usable && fixGapEstimate && noFittedMean) geSkippedNoMean = 1;
@@ -4385,6 +4894,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         for (uint32_t c = 0; c < nc; ++c) {
             if (chains[c].empty()) continue;
             for (int e = 0; e < 2; ++e) {
+                if (deepPort(c, e)) continue;   // no members: the port scaffolds with nothing
                 std::vector<uint64_t> tailFirst;
                 if (e == 1) tailFirst.assign(chains[c].begin(), chains[c].end());
                 else {
@@ -4392,6 +4902,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 }
                 End& E = ends[c * 2 + e];
                 E.oriented = tailFirst.back();
+                if (!jointOpen.empty() && jointOpen.count(rjoint::port(unitigOf(E.oriented), orientOf(E.oriented) == 0 ? 1 : 0))) continue;
                 size_t acc = 0;
                 for (size_t i = tailFirst.size(); i-- > 0;) {
                     if (static_cast<double>(acc) > reach) break;
@@ -4406,8 +4917,8 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         std::unordered_map<uint64_t, uint32_t> entryOf;
         for (uint32_t c = 0; c < nc; ++c) {
             if (chains[c].empty()) continue;
-            entryOf[chains[c].front()] = c * 2 + 0;
-            entryOf[flip(chains[c].back())] = c * 2 + 1;
+            if (!deepPort(c, 0)) entryOf[chains[c].front()] = c * 2 + 0;
+            if (!deepPort(c, 1)) entryOf[flip(chains[c].back())] = c * 2 + 1;
         }
 
         struct Best { uint32_t partner = UINT32_MAX; double score = 0; int gap = 0; };
@@ -4522,7 +5033,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 }
                 continue;
             }
-            // TESSERACT_SPADES_SCAF_MUST_OVERLAP (PORT_SPEC 5.14, default off). A scaffold join is
+            // TESSERACT_SPADES_SCAF_MUST_OVERLAP (the port specification 5.14, default off). A scaffold join is
             // written as Ns. When the pairs put the two ends more than 3 standard errors INTO each
             // other (true gap below -3 sigma) an N-run is the wrong claim: the join is kept only if
             // the flank sequences really share an overlap that the estimate does not contradict,
@@ -4561,13 +5072,38 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             ++geJoins;
             if (b.gap < 1) ++geFloor1;
         }
+        // TESSERACT_SCAFFOLD_ODDS (default 0; 1 = act, 2 = audit): ends the count above left open are joined
+        // where the links are at least 100 times as likely between neighbours as by any other explanation.
+        const long scaffoldOddsMode = env::integer("TESSERACT_SCAFFOLD_ODDS", 0);
+        if (scaffoldOddsMode != 0)
+            for (const OddsJoin& j : scaffoldOdds(chains, joinTo, deepUsed)) {
+                const uint64_t fromO = ends[j.a].oriented, toO = flip(ends[j.b].oriented);
+                if (ledgerOn)
+                    ledgerJoin("scaffold", unitigOf(fromO), leaveEnd(fromO), unitigOf(toO), enterEnd(toO), j.links, j.links, -1,
+                               ledger::kNA, -1, "", scaffoldOddsMode == 1 ? "accept" : "defer", "scaffold_odds");
+                if (scaffoldOddsMode != 1) continue;
+                // release frame: true gap + (k - 1)
+                const int gap = j.gap + static_cast<int>(ov);
+                joinTo[j.a] = j.b;
+                joinTo[j.b] = j.a;
+                for (const uint32_t p : {j.a, j.b}) {
+                    best[p] = Best{p == j.a ? j.b : j.a, static_cast<double>(j.links), gap};
+                    joinGap[p] = std::max(1, gap);
+                    joinEst[p] = gap;
+                    joinSigma[p] = 1.2533 * insert_.stddev / std::sqrt(static_cast<double>(std::max(1, j.links)));
+                    joinScore[p] = j.links;
+                    joinOverlap[p] = j.overlap;
+                }
+                ++geJoins;
+                if (gap < 1) ++geFloor1;
+            }
         if (rules.spadesScafMustOverlap)
             std::fprintf(stderr, "[scaf-must-overlap] enabled=1 refused=%lld keptNoOverlapClaimed=%lld keptVerifiedOverlap=%lld sigmas=%.1f\n",
                          scafMustOverlapRefused, scafMustOverlapKept, scafMustOverlapVerified, detail::kMustOverlapSigmas);
         if (rules.scafRunnerUp)
             std::fprintf(stderr, "[scaf-runnerup] enabled=1 refused=%lld tieRatio=%.3f\n", scafRunnerUpRefused, tieRatio_);
 
-        // T20 (TESSERACT_FIX_GAP_ESTIMATE, default off). The release gap of a join is the
+        // fix 20 (TESSERACT_FIX_GAP_ESTIMATE, default off). The release gap of a join is the
         // estimate of whichever port has the lower index -- the median over ITS members'
         // pairs to the partner's entry unitig -- so renumbering the nodes changes the N-run
         // (47/48 fixture replicates). Here both ports' estimates are averaged, which no
@@ -4575,10 +5111,10 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         // accuracy is kept. (The release estimate is also biased short where the insert
         // distribution is wide -- linking pairs are length-biased -- but that bias did not
         // follow any model on real libraries: MEASURED against the references, an analytic
-        // spanning-conditioned correction moved efaecalis GCA053117665v1 from -220 to +73 bp
-        // but abaumannii GCF046097175v1 from +3 to +336 bp, and a correction calibrated on
+        // spanning-conditioned correction moved one E. faecalis genome from -220 to +73 bp
+        // but one A. baumannii genome from +3 to +336 bp, and a correction calibrated on
         // graph junctions does not transfer to scaffold gaps. Not corrected; see README.)
-        // With T03, an estimate <= 0 without a verified flank overlap is written as an
+        // With fix 3, an estimate <= 0 without a verified flank overlap is written as an
         // unknown-length gap instead of a 1-N adjacency claim.
         if (fixGapEstimate) {
             for (uint32_t idx = 0; idx < joinTo.size(); ++idx) {
@@ -4600,7 +5136,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         }
     }
 
-    // ---- scaffold cycles (T13) ---------------------------------------------
+    // ---- scaffold cycles (fix 13) ---------------------------------------------
     // Accepted joins give each port at most one partner and never pair a chain with
     // itself, so they form simple paths AND simple cycles (a circular element split at two
     // or more scaffold gaps). The emit walk below starts only at a free port, so a cycle
@@ -4684,7 +5220,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     std::vector<char> placed(n, 0);
     std::vector<char> done(nc, 0);
 
-    // T03 (TESSERACT_FIX_GAP_FLANK, default off). The first unitig after a scaffold N-gap
+    // fix 3 (TESSERACT_FIX_GAP_FLANK, default off). The first unitig after a scaffold N-gap
     // is not graph-adjacent to what precedes it -- the Ns are -- yet the release renders
     // it like a graph successor and drops its first k-1 bases, while joinGap estimates the
     // true gap PLUS k-1 (span = consumedU + consumedV - (k-1)), so the Ns stand in for
@@ -4692,15 +5228,15 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     // the FASTA. A gap the gap filler closes gets those bases back (it spells everything
     // between its seed and a target k-mer that lies wholly in full-depth sequence); a gap
     // it leaves open loses them. Rendering the unitig whole here instead moved the
-    // filler's target onto the dropout tip and cost closures (MEASURED, ecloacae
-    // GCF053691565v1: 15 -> 10 of 32 closed with G-emit's back-off on). So the resolver
+    // filler's target onto the dropout tip and cost closures (MEASURED, one E. cloacae
+    // genome: 15 -> 10 of 32 closed with emission's back-off on). So the resolver
     // keeps the release layout, which is what the filler sees, and records per gap what an
     // OPEN gap must look like; restoreGapFlanks() applies it after gap filling: the
     // unitig's first k-1 bases back, and the N-run = joinGap - (k-1), the estimated true
     // gap. Two flanks may genuinely overlap by fewer than k-1 bases (a dropout of a few
     // k-mers); an exact suffix/prefix overlap of L >= kMinFlankOverlap bases that the
     // estimate does not contradict is restored once and the gap is one N. An estimate
-    // <= 0 without such an overlap is one N, or, with T20, an unknown-length gap of
+    // <= 0 without such an overlap is one N, or, with fix 20, an unknown-length gap of
     // kUnknownGapN Ns. curPath.gaps carries the open-gap count, so for an open gap FASTA,
     // AGP and the GFA P-line agree (an overlap-case trim of L bases cannot be expressed in
     // a GFA1 P-line; counted as pLineOverspell).
@@ -4710,7 +5246,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     size_t flankNStart = 0;       // where the Ns of that gap begin in seq
     size_t gfGaps = 0, gfKept = 0, gfOverlapGaps = 0, gfOverlapBases = 0, gfFloor1 = 0;
     size_t gfUnknown = 0, gfOverlapRejected = 0;
-    // T24 (TESSERACT_FIX_COV_CONTRIB, default off): shadow sums of both weightings.
+    // fix 24 (TESSERACT_FIX_COV_CONTRIB, default off): shadow sums of both weightings.
     double cvRelW = 0, cvConW = 0;
     size_t cvRelL = 0, cvConL = 0, cvPaths = 0, cvOff10 = 0;
     auto notePathCov = [&]() {
@@ -4724,7 +5260,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     };
 
     ResolvedPath curPath;
-    // PKG-MERGE (GAP x ENDS), build_v3: the overlap bases T03 (TESSERACT_FIX_GAP_FLANK, alias
+    // option package MERGE (GAP x ENDS), 1.4-dev: the overlap bases fix 3 (TESSERACT_FIX_GAP_FLANK, alias
     // TESSERACT_GAP_KEEP_FLANK) trims from the first unitig after a gap when restoreGapFlanks()
     // runs, by curPath index, so endBody() below measures the N-free bases finally emitted.
     std::vector<std::pair<size_t, size_t>> flankDrops;
@@ -4740,7 +5276,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             size_t added = 0;   // bases of this piece appended to seq (Ns excluded)
             if (seq.empty()) { seq = piece; added = piece.size(); }
             else if (flankJoin > 0) {
-                // T03: the first piece after an N-gap (reached only with the fix on). The
+                // fix 3: the first piece after an N-gap (reached only with the fix on). The
                 // A side is seq up to the Ns.
                 size_t L = 0;
                 const size_t lmax = std::min(ov, std::min(flankNStart, piece.size()));
@@ -4755,11 +5291,15 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                         trim = true;
                     else ++gfOverlapRejected;
                 }
+                if (joinOverlap[flankPort] >= 0) {   // judged with the links: shared bases go only where the overlap is proven
+                    L = static_cast<size_t>(joinOverlap[flankPort]);
+                    trim = L > 0 && L <= lmax && seq.compare(flankNStart - L, L, piece, 0, L) == 0;
+                }
                 int nN = 1;
                 if (trim) {
                     ++gfOverlapGaps;
                     gfOverlapBases += L;
-                    // PKG-MERGE GAP x ENDS: after restoreGapFlanks() this piece is emitted less
+                    // option package MERGE GAP x ENDS: after restoreGapFlanks() this piece is emitted less
                     // its L overlap bases; endBody() below subtracts them (flankDrops).
                     flankDrops.emplace_back(curPath.oriented.size() - 1, L);
                 }
@@ -4790,11 +5330,11 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             cvRelL += piece.size();
             cvConW += cov * static_cast<double>(added);
             cvConL += added;
-            // T24 (TESSERACT_FIX_COV_CONTRIB): weight by the bases the piece contributes
-            // (whole first piece, piece-(k-1) after, whole after an N-gap under T03), as
+            // fix 24 (TESSERACT_FIX_COV_CONTRIB): weight by the bases the piece contributes
+            // (whole first piece, piece-(k-1) after, whole after an N-gap under fix 3), as
             // extendByCommonPrefix already does. The release weights by the full length,
             // so a k-long connector that adds one base carries k bases of weight
-            // (nmeningitidis GCA002073235v2 NODE_98: 668x reported vs 62x contributed).
+            // (one N. meningitidis contig: 668x reported vs 62x contributed).
             const size_t w = fixCovContrib ? added : piece.size();
             covWeighted += cov * static_cast<double>(w);
             covLen += w;
@@ -4821,7 +5361,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     // to join it. The owner is computed before any sequence is rendered, so
     // this decision does not depend on output order. Default-off experiment.
     const bool ownedAnchorPrefix = env::on("TESSERACT_OWNED_ANCHOR_PREFIX", false);
-    // ---- evidence-backed terminal extension (combo2/ends, 2026-09-24; default OFF except
+    // ---- evidence-backed terminal extension (option package, 2026-09-24; default OFF except
     //      PREFIX_MIN_BODY, which is reach by default since 1.4.0) ----
     // TESSERACT_PREFIX_MIN_BODY=<bp>|reach  certified starting context: walk an end only when the
     //   N-free path segment it continues carries at least that many bases ('reach' = the insert
@@ -4832,7 +5372,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     //   anchor is a join claim arbitration owns and declined), and a step out of a walked unitig
     //   needs depth(next) >= TESSERACT_CERTIFIED_PREFIX_FLOW (default 0.8) * depth(current): fewer
     //   copies leaving a repeat than entering it means the other copies' exits are not in the graph.
-    // build_v3: read per call through the envflags table (T16), never cached in a static.
+    // 1.4-dev: read per call through the envflags table (fix 16), never cached in a static.
     // 1.4.0: PREFIX_MIN_BODY defaults to reach (src/defaults.h); =0 turns it off (1.3.0).
     const long kPrefixMinBody = defaults::prefixMinBody();   // 0 = off, -1 = fragment reach
     const bool kCertifiedPrefix = env::on("TESSERACT_CERTIFIED_PREFIX", false);
@@ -4844,14 +5384,14 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     const size_t minBodyBp = kPrefixMinBody < 0 ? static_cast<size_t>(reach)
                                                 : static_cast<size_t>(kPrefixMinBody);
     size_t ctpAnchorStops = 0, ctpFlowStops = 0, minBodySkips = 0, minBodyChecked = 0;
-    // PKG-MERGE self-check, JOIN_TRACE + MIN_BODY only (stderr): endBody(tail) vs the N-free tail of seq.
+    // option package MERGE self-check, JOIN_TRACE + MIN_BODY only (stderr): endBody(tail) vs the N-free tail of seq.
     size_t ebTails = 0, ebExact = 0, ebReleaseGapCut = 0, ebOther = 0;
     size_t pathBeforeTailWalk = 0;
     // N-free bases of curPath adjacent to one end, before any walk was appended.
-    // PKG-MERGE: the sum counts one element in full and the rest at addedLen. Behind a scaffold gap
-    // that is the N-free length finally emitted when T03 (TESSERACT_FIX_GAP_FLANK, alias
+    // option package MERGE: the sum counts one element in full and the rest at addedLen. Behind a scaffold gap
+    // that is the N-free length finally emitted when fix 3 (TESSERACT_FIX_GAP_FLANK, alias
     // TESSERACT_GAP_KEEP_FLANK) gives the first unitig after the gap its k-1 bases back
-    // (restoreGapFlanks, after gap filling), less the verified overlap T03 trims there
+    // (restoreGapFlanks, after gap filling), less the verified overlap fix 3 trims there
     // (flankDrops). With the fix off the formula is unchanged, so it still counts the k-1 bases
     // release drops after a gap, and ENDS alone is byte-identical.
     auto endBody = [&](bool head) -> size_t {
@@ -5221,7 +5761,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             const size_t before = curPath.oriented.size();
             renderChain(cur, inPort == 1, seq, covWeighted, covLen);
             if (fixGapFlank && pendingGap > 0) {
-                // T03: the path describes the open-gap layout restoreGapFlanks() gives.
+                // fix 3: the path describes the open-gap layout restoreGapFlanks() gives.
                 pendingGap = flankOpen;
                 const size_t rs = flankNStart + static_cast<size_t>(gapFlank_.back().nWritten);
                 gapFlank_.back().right = seq.substr(rs, std::min(kGapFlankContext, seq.size() - rs));
@@ -5235,14 +5775,14 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 if (joinTrace_ && kPrefixMinBody != 0 && !curPath.oriented.empty()) {
                     const size_t lastN = seq.find_last_of("Nn");
                     size_t actual = lastN == std::string::npos ? seq.size() : seq.size() - lastN - 1;
-                    // T03 keeps the release layout here and restores the flank after gap filling:
+                    // fix 3 keeps the release layout here and restores the flank after gap filling:
                     // compare against the tail as restoreGapFlanks() will emit it.
                     if (fixGapFlank && lastN != std::string::npos && !gapFlank_.empty())
                         actual += gapFlank_.back().restore.size();
                     const size_t eb = endBody(false);
                     ++ebTails;
                     if (eb == actual) ++ebExact;
-                    else if (eb == actual + ov) ++ebReleaseGapCut;   // T03 off, behind a gap
+                    else if (eb == actual + ov) ++ebReleaseGapCut;   // fix 3 off, behind a gap
                     else ++ebOther;
                 }
                 if (!curPath.oriented.empty() && bodyAllowsWalk(false)) {
@@ -5257,7 +5797,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             const uint32_t nextC = partner / 2;
             if (done[nextC] || chains[nextC].empty()) break;
             if (fixGapFlank) {
-                // T03: the next chain's first piece records how this gap is restored.
+                // fix 3: the next chain's first piece records how this gap is restored.
                 flankJoin = joinGap[outPort];
                 flankPort = outPort;
                 flankNStart = seq.size();
@@ -5319,7 +5859,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     }
 
     // Chains inside a scaffold cycle have no free port. Release 1.3.0 renders them here
-    // one by one, dropping every join of the cycle (T13; counted in [scafcycle], and
+    // one by one, dropping every join of the cycle (fix 13; counted in [scafcycle], and
     // TESSERACT_FIX_SCAFFOLD_CYCLE breaks each cycle before the walk above instead).
     for (uint32_t c = 0; c < nc; ++c) {
         if (chains[c].empty() || done[c]) continue;
@@ -5393,7 +5933,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     rc.mirrorRoute = fixMirrorRoute ? 1 : 0;
     rc.mrDisagree = mrDisagree; rc.mrChoseBack = mrChoseBack;
     printResolverCounters(rc);
-    // build_v3: the ENDS counters are printed on every run, zeros included, with a trailing
+    // 1.4-dev: the ENDS counters are printed on every run, zeros included, with a trailing
     // enabled= field (OBJECTIVE A2); the leading fields are the package's own.
     std::fprintf(stderr,
         "[pairprefix] m=%d mode=%s anchors=%zu ends=%zu capped=%zu zero=%zu bp_walk=%zu bp_kept=%zu mates=%zu "
@@ -5499,7 +6039,7 @@ void printResolverCountersNotRun() {
     std::fprintf(stderr,
         "[resolver] run=0 theta=0.0000 repeatThreshold=0.0000 estimator=none legacyMedian=0.0000 population=0\n");
     printResolverCounters(rc);
-    // build_v3: the package resolver counters, run=0 form (same lines, zeros, flag state).
+    // 1.4-dev: the package resolver counters, run=0 form (same lines, zeros, flag state).
     const long long oneSidedLong = env::integer("TESSERACT_ONE_SIDED_TIE_LONG", 2000);
     const long long singleExitLong = env::integer("TESSERACT_TIE_SINGLE_EXIT_LONG", 0);
     std::fprintf(stderr,

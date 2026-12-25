@@ -87,6 +87,17 @@ size_t tipFromCounts(const std::vector<uint32_t>& counts, double lda) {
     return tip;
 }
 
+size_t stretchTip(const FixedCountTable& t, const std::string& outward) {
+    std::vector<uint32_t> inward;   // [j]: the k-mer that ends j bases before the tip
+    for (size_t j = 0; j + kK <= outward.size(); ++j) {
+        const uint64_t c = canon31At(outward, outward.size() - j - kK);
+        inward.push_back(c == UINT64_MAX ? 0 : t.count(c));
+    }
+    const double depth = medianOf(inward);
+    inward.resize(std::min(inward.size(), kEndsTipScan + 1));
+    return tipFromCounts(inward, depth);
+}
+
 EndsAudit::EndsAudit(const EndsInput& in) : in_(in) {
     const std::vector<std::string>& s = *in_.seqs;
     for (size_t i = 0; i < s.size(); ++i) {

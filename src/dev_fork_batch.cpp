@@ -1,3 +1,4 @@
+#include <thread>
 #include "dev_fork_batch.h"
 #include "envflags.h"
 #include "assembler.h"
@@ -263,6 +264,8 @@ ForkBatch::Entry ForkBatch::enter(AssemblyOptions& o,const UnitigGraph& graph,co
     for(size_t i=0;i<arms_.size();++i){
         auto& a=arms_[i];const std::string dir=root_+"/"+a.id;
         if(interrupted){error="developer batch interrupted";anyFailure=true;break;}
+        // A joined thread stays in /proc/self/task for a moment (measured: up to 6 ms on a busy machine), so ask again for 2 s.
+        for(int t=0;t<400&&taskCount()>1;++t)std::this_thread::sleep_for(std::chrono::milliseconds(5));
         if(taskCount()!=1){error="developer fork requires exactly one OS thread";anyFailure=true;break;}
         if(::mkdir(dir.c_str(),0755)!=0){error="cannot create isolated developer output: "+dir;anyFailure=true;break;}
         if(std::fflush(nullptr)!=0){error="cannot flush streams before developer fork";anyFailure=true;break;}

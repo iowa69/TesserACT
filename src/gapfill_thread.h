@@ -65,9 +65,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
+#include "dropout_single.h"
 #include "kmer.h"
 
 namespace ts {
@@ -78,6 +80,12 @@ struct GapFillThreadContext {
     // Windows of single-copy sequence (one per control slot) the virtual gaps are cut from; each
     // at least 2 x flank + gapthread::kMaxVirtualGap bases.
     std::vector<std::string> controls;
+    // TESSERACT_GAPFILL_COPY (src/gapfill_copy.h): longer windows of the same kind, the library's
+    // insert sizes, and where the closures' weak bases go (null = nowhere).
+    std::vector<std::string> copyControls;
+    double insertMean = 0, insertSd = 0;
+    std::vector<dsingle::Junction>* copyJunctions = nullptr;
+    const std::set<uint64_t>* spentFragments = nullptr;   // fragments that support a join of the graph (dropout_bridge.h); null = not kept
 };
 
 namespace gapthread {

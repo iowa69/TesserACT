@@ -1,10 +1,10 @@
-// G-emit emission-stage fixes, unit level (src/emit_post.*):
-//   T37 dedup prefilter          -- decisions identical to the release loop, far fewer finds
-//   T10 boundary-safe trim       -- no lost k-mer classes; equal-length partners cut once
-//   T22 copy guard               -- a segment at two loci keeps two copies, with evidence
-//   T25 split post-processing    -- per-piece coverage, circular tag, 2k floor, dedup
-//   T26 AGP / P-lines v2         -- rows name written records and tile every base
-//   T17 contig statistics        -- describe the written records
+// Emission-stage fixes, unit level (src/emit_post.*):
+//   fix 37 dedup prefilter          -- decisions identical to the release loop, far fewer finds
+//   fix 10 boundary-safe trim       -- no lost k-mer classes; equal-length partners cut once
+//   fix 22 copy guard               -- a segment at two loci keeps two copies, with evidence
+//   fix 25 split post-processing    -- per-piece coverage, circular tag, 2k floor, dedup
+//   fix 26 AGP / P-lines v2         -- rows name written records and tile every base
+//   fix 17 contig statistics        -- describe the written records
 // Every fix is exercised with its switch off (release behaviour asserted) and on.
 #include <algorithm>
 #include <cmath>
@@ -24,7 +24,7 @@
 #include "emit_post.h"
 #include "graph.h"
 #include "report.h"
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 namespace {
 int checks = 0, failures = 0;
@@ -41,7 +41,7 @@ std::string dna(size_t n) {
 }
 std::string rc(const std::string& s) { return ts::reverseComplement(s); }
 
-// ---- T37: the release loop, verbatim, as the oracle ---------------------------------------
+// ---- fix 37: the release loop, verbatim, as the oracle ---------------------------------------
 std::vector<char> releaseDedup(const std::vector<std::string>& seqs, const std::vector<char>& prot) {
     std::vector<char> contained(seqs.size(), 0);
     std::vector<size_t> byLen(seqs.size());
@@ -98,7 +98,7 @@ void testDedup() {
         for (size_t i = 0; i < seqs.size(); ++i) diffs += a[i] != b[i];
         queries += seqs.size();
     }
-    check(diffs == 0, "T37: prefiltered dedup decisions identical to the release loop (" +
+    check(diffs == 0, "fix 37: prefiltered dedup decisions identical to the release loop (" +
                           std::to_string(queries) + " sequences)");
     // Performance: thousands of non-contained contigs against one large text.
     std::vector<std::string> many{dna(2000000)};
@@ -108,7 +108,7 @@ void testDedup() {
     size_t dropped = 0;
     for (char x : c) dropped += x;
     check(st.queried == 3000 && st.exactSearches < 60 && dropped == 0,
-          "T37: 3000 non-contained queries run " + std::to_string(st.exactSearches) +
+          "fix 37: 3000 non-contained queries run " + std::to_string(st.exactSearches) +
               " exact finds (release: 6000)");
 }
 
@@ -157,9 +157,9 @@ void testBoundarySafe() {
         std::vector<std::string> rel = in, fix = in;
         trim(rel, k, false, false);
         trim(fix, k, true, false);
-        check(rel[0] == X && lost(in, rel, k) == 98, "T10 off: release cuts the whole overlap, 98 classes lost");
+        check(rel[0] == X && lost(in, rel, k) == 98, "fix 10 off: release cuts the whole overlap, 98 classes lost");
         check(fix[0].size() == X.size() + 98 && lost(in, fix, k) == 0,
-              "T10 on: the victim keeps k-1 overlap bases, 0 classes lost");
+              "fix 10 on: the victim keeps k-1 overlap bases, 0 classes lost");
     }
     // Case 2: equal lengths -- release cuts the overlap from both partners.
     {
@@ -169,9 +169,9 @@ void testBoundarySafe() {
         trim(rel, k, false, false);
         const ts::TrimStats st = trim(fix, k, true, false);
         check(rel[0] == X && rel[1] == Y && occurrences(rel, R) == 0,
-              "T10 off: equal-length partners both cut, the overlap vanishes");
+              "fix 10 off: equal-length partners both cut, the overlap vanishes");
         check(occurrences(fix, R) == 1 && lost(in, fix, k) == 0 && st.trimmed == 1,
-              "T10 on: one victim per physical overlap, overlap kept once, 0 classes lost");
+              "fix 10 on: one victim per physical overlap, overlap kept once, 0 classes lost");
     }
     // Random fixtures, 4 orientations each.
     size_t relLost = 0, fixLost = 0, fixAbsent = 0;
@@ -190,7 +190,7 @@ void testBoundarySafe() {
         }
     }
     check(relLost > 0 && fixLost == 0 && fixAbsent == 0,
-          "T10: 200 random fixtures, release loses " + std::to_string(relLost) + " classes, fix 0");
+          "fix 10: 200 random fixtures, release loses " + std::to_string(relLost) + " classes, fix 0");
 }
 
 // The copy guard writes one audit line per end to stderr; keep the test output readable.
@@ -244,13 +244,13 @@ void testCopyGuard() {
             }
         } while (std::next_permutation(order.begin(), order.end()));
     } while (std::next_permutation(perm.begin(), perm.end()));
-    check(relOnce > 0, "T22 off: release keeps a 2-locus segment once in " + std::to_string(relOnce) + "/" +
+    check(relOnce > 0, "fix 22 off: release keeps a 2-locus segment once in " + std::to_string(relOnce) + "/" +
                            std::to_string(cases) + " cases");
-    check(guardTwice == cases, "T22 on, supported: two copies kept in " + std::to_string(guardTwice) + "/" +
+    check(guardTwice == cases, "fix 22 on, supported: two copies kept in " + std::to_string(guardTwice) + "/" +
                                    std::to_string(cases));
-    check(noEvidenceSame == cases, "T22 on without evidence: release decisions in every case");
-    check(lowRatioSame == cases, "T22 on, depth says one copy: release decisions in every case");
-    check(lossChecked > 0 && lossless == lossChecked, "T22 on: never loses more k-mer classes than release (" + std::to_string(lossChecked) + " sampled cases)");
+    check(noEvidenceSame == cases, "fix 22 on without evidence: release decisions in every case");
+    check(lowRatioSame == cases, "fix 22 on, depth says one copy: release decisions in every case");
+    check(lossChecked > 0 && lossless == lossChecked, "fix 22 on: never loses more k-mer classes than release (" + std::to_string(lossChecked) + " sampled cases)");
     // Copy-number-1 control: identical to release even with supporting evidence.
     {
         const std::string X = dna(1600), Y = dna(1900);
@@ -258,7 +258,7 @@ void testCopyGuard() {
         std::vector<std::string> rel = in, g = in;
         trim(rel, k, false, false);
         trim(g, k, false, true, &supported);
-        check(g == rel, "T22 on: a one-copy overlap is trimmed exactly as release");
+        check(g == rel, "fix 22 on: a one-copy overlap is trimmed exactly as release");
     }
     // Wrong walk longer than the right one: X R W[:600] against R W. Release cuts the correct
     // copy (the shorter). Evidence against the chimeric end hands the copy to the other side.
@@ -277,9 +277,9 @@ void testCopyGuard() {
         std::vector<std::string> rel = in, g = in;
         trim(rel, k, false, false);
         const ts::TrimStats st = trim(g, k, false, true, &caseEv);
-        check(rel[0] == in[0] && rel[1] == W.substr(600), "T22 off: the correct (shorter) copy is cut");
+        check(rel[0] == in[0] && rel[1] == W.substr(600), "fix 22 off: the correct (shorter) copy is cut");
         check(g[0] == X && g[1] == R + W && st.evidenceSwitched == 1,
-              "T22 on: contradicted chimeric end is cut, the supported copy kept");
+              "fix 22 on: contradicted chimeric end is cut, the supported copy kept");
     }
     // A tandem part-copy of R inside one flank: the assembly already holds more of R than the
     // reads' two copies allow once both entering ends keep theirs -- no rescue.
@@ -290,18 +290,18 @@ void testCopyGuard() {
         trim(rel, k, false, false);
         const ts::TrimStats st = trim(g, k, false, true, &supported);
         check(g == rel && st.guardApplied == 0 && st.evidenceRefused == 1,
-              "T22 on: interior copies push the kept count past the reads' copy number -> release decision");
+              "fix 22 on: interior copies push the kept count past the reads' copy number -> release decision");
     }
-    // Composition with T10: boundary-safe cuts under the guard.
+    // Composition with fix 10: boundary-safe cuts under the guard.
     {
         const std::vector<std::string> in{flank[0] + R, R + flank[1], flank[2] + R, R + flank[3]};
         std::vector<std::string> g = in;
         trim(g, k, true, true, &supported);
-        check(occurrences(g, R) == 2 && lost(in, g, k) == 0, "T10+T22: two copies, no k-mer class lost");
+        check(occurrences(g, R) == 2 && lost(in, g, k) == 0, "fix 10+fix 22: two copies, no k-mer class lost");
     }
 }
 
-// ---- T25 / T26: a tiny graph ----------------------------------------------------------------
+// ---- fix 25 / fix 26: a tiny graph ----------------------------------------------------------------
 ts::UnitigGraph tinyGraph(const std::vector<std::pair<std::string, double>>& unitigs, int k) {
     ts::UnitigGraph g;
     g.setK(k);
@@ -331,30 +331,30 @@ void testSplitPost() {
         ts::splitPostprocess(p0, {scaffold}, {path}, &g, {0}, 150, off);
         check(p0.size() == 2 && p0[0].cov == scafCov && p0[1].cov == scafCov && p0[1].tag == "_unk_circular" &&
                   !p0[0].drop && !p0[1].drop && off.pieces == 2 && off.multiPieceScaffolds == 1,
-              "T25 off: both pieces inherit the scaffold cov and _circular, none dropped");
+              "fix 25 off: both pieces inherit the scaffold cov and _circular, none dropped");
         ts::SplitPostStats on;
         on.enabled = true;
         ts::splitPostprocess(pieces, {scaffold}, {path}, &g, {0}, 150, on);
         check(pieces[0].cov == 60.0 && pieces[1].cov == 180.0 && on.covRelabelled == 2,
-              "T25 on: each piece gets its own segment's coverage (60, 180)");
+              "fix 25 on: each piece gets its own segment's coverage (60, 180)");
         check(pieces[0].tag == "_unk" && pieces[1].tag == "_unk" && on.circularTagsDropped == 2,
-              "T25 on: _circular dropped from the pieces of a multi-piece scaffold");
+              "fix 25 on: _circular dropped from the pieces of a multi-piece scaffold");
         check(!pieces[0].drop && pieces[1].drop == 1 && on.droppedShort == 1 && on.droppedShortBp == 120,
-              "T25 on: the 120-bp piece is below the 150-bp floor and dropped");
+              "fix 25 on: the 120-bp piece is below the 150-bp floor and dropped");
         // The gap-flank fix renders u1 whole; the mapping must still find it.
         const std::string fixedScaffold = u0 + "NN" + u1;
         auto q = ts::splitAtGaps({fixedScaffold}, {"_chr"}, {scafCov});
         ts::SplitPostStats on2;
         on2.enabled = true;
         ts::splitPostprocess(q, {fixedScaffold}, {path}, &g, {0}, 62, on2);
-        check(q[0].cov == 60.0 && q[1].cov == 180.0, "T25 on: coverage mapping also under the whole-flank render");
+        check(q[0].cov == 60.0 && q[1].cov == 180.0, "fix 25 on: coverage mapping also under the whole-flank render");
         // A closed gap merges two segments into one piece: a single piece keeps its label.
         const std::string closedScaffold = u0 + "ACGTACG" + u1.substr(k - 1);
         auto c = ts::splitAtGaps({closedScaffold}, {"_chr"}, {scafCov});
         ts::SplitPostStats on3;
         on3.enabled = true;
         ts::splitPostprocess(c, {closedScaffold}, {path}, &g, {0}, 62, on3);
-        check(c.size() == 1 && c[0].cov == scafCov && on3.covRelabelled == 0, "T25 on: a single piece keeps its label");
+        check(c.size() == 1 && c[0].cov == scafCov && on3.covRelabelled == 0, "fix 25 on: a single piece keeps its label");
         // Two gaps, the first closed: pieces {seg0+seg1, seg2}.
         const std::string u2 = dna(180);
         const ts::UnitigGraph g3 = tinyGraph({{u0, 60.0}, {u1, 180.0}, {u2, 30.0}}, k);
@@ -367,7 +367,7 @@ void testSplitPost() {
         on4.enabled = true;
         ts::splitPostprocess(d, {sc3}, {p3}, &g3, {0}, 62, on4);
         check(d.size() == 2 && std::abs(d[0].cov - scafCov) < 1e-9 && d[1].cov == 30.0,
-              "T25 on: a closed gap's two segments are pooled into one piece's coverage");
+              "fix 25 on: a closed gap's two segments are pooled into one piece's coverage");
     }
     // Case B: a piece that is an exact substring (rc) of a standalone record is dropped,
     // unless its scaffold is a protected call.
@@ -383,12 +383,12 @@ void testSplitPost() {
                                  {0, static_cast<char>(prot)}, 62, on);
             if (!prot)
                 check(pieces.size() == 3 && pieces[2].drop == 2 && on.droppedDup == 1 && on.droppedDupBp == 300,
-                      "T25 on: a 300-bp piece contained (rc) in a standalone record is dropped");
+                      "fix 25 on: a 300-bp piece contained (rc) in a standalone record is dropped");
             else
-                check(pieces[2].drop == 0 && on.droppedDup == 0, "T25 on: a protected scaffold's piece is kept");
+                check(pieces[2].drop == 0 && on.droppedDup == 0, "fix 25 on: a protected scaffold's piece is kept");
         }
     }
-    // Case C: the T02 shape -- a partially overwritten N-run leaves 1- and 3-bp pieces.
+    // Case C: the fix 2 shape -- a partially overwritten N-run leaves 1- and 3-bp pieces.
     {
         const std::string A = dna(400), B = dna(400);
         const std::string sc = A + "N" + "C" + "NNNN" + "TTT" + "N" + B;
@@ -401,7 +401,7 @@ void testSplitPost() {
         size_t tinyOff = 0, tinyOn = 0;
         for (const auto& p : p0) tinyOff += (!p.drop && p.seq.size() <= 3);
         for (const auto& p : pieces) tinyOn += (!p.drop && p.seq.size() <= 3);
-        check(tinyOff == 2 && tinyOn == 0 && on.droppedShort == 2, "T25 on: the 1-bp and 3-bp records are gone");
+        check(tinyOff == 2 && tinyOn == 0 && on.droppedShort == 2, "fix 25 on: the 1-bp and 3-bp records are gone");
     }
 }
 
@@ -489,7 +489,7 @@ void testAgpV2() {
         std::filesystem::remove_all(dir);
         check(ok && c.badSeq == 0 && c.badTile == 0 && c.unknownComp == 0 && c.w == 4 && c.n == 1 &&
                   st.wPartner == 1 && st.wUnlisted == 0 && st.nPaired == 1,
-              std::string("T26 on") + (safe ? " (+T10)" : "") +
+              std::string("fix 26 on") + (safe ? " (+fix 10)" : "") +
                   ": every W row names a written record and matches it base for base; the trimmed "
                   "overlap points at the record still holding it");
     }
@@ -514,10 +514,10 @@ void testAgpV2() {
             }
             if (!whole)
                 check(paths.size() == 1 && paths[0].name == "NODE_1" && st.pEmitted == 1 && st.pDropped == 1 && spelled,
-                      "T26 on: P-line for the piece its walk spells; the k-1-short piece is dropped");
+                      "fix 26 on: P-line for the piece its walk spells; the k-1-short piece is dropped");
             else
                 check(paths.size() == 2 && st.pEmitted == 2 && st.pDropped == 0 && spelled,
-                      "T26 on: with the whole-flank render both pieces get exact P-lines");
+                      "fix 26 on: with the whole-flank render both pieces get exact P-lines");
         }
     }
 }
@@ -527,7 +527,7 @@ void testStats() {
     ts::computeContigStats({"ACGT", "ACGT", "AAAA", "CCC"}, {"ACGTNACGT", "AAAANNNNNNNNNNNCCC"}, rep);
     check(rep.contigPieces == 4 && rep.scaffoldGaps == 2 && rep.contigTotal == 15 && rep.contigLargest == 4 &&
               rep.contigN50 == 4,
-          "T17: stats from the written records; a 1-N run counts as a gap");
+          "fix 17: stats from the written records; a 1-N run counts as a gap");
 }
 
 }  // namespace

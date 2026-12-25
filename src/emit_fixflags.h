@@ -1,4 +1,4 @@
-// Switches for the G-emit defect fixes (combo3, 2026-09-25). Default OFF in build_v3; since
+// Switches for the emission defect fixes (the 1.4 defect list, 2026-09-25). Default OFF in 1.4-dev; since
 // 1.4.0 the umbrella TESSERACT_FIXES is ON by default (src/defaults.h), so every fix below is
 // on unless TESSERACT_FIXES=0 or its own TESSERACT_FIX_<NAME>=0.
 //
@@ -8,16 +8,16 @@
 // one. With nothing set the release code path runs.
 //
 // Values are read on every call -- never cached in a function-local static -- so a batch or
-// library caller that changes the environment between runs gets the value it set (T16).
-// Values are strict: exactly "0" or "1" (GAPFILL_BACKOFF also takes a base count). build_v3:
-// every name is a row of the envflags table (T16), whose readers exit with status 2 on a
+// library caller that changes the environment between runs gets the value it set (fix 16).
+// Values are strict: exactly "0" or "1" (GAPFILL_BACKOFF also takes a base count). 1.4-dev:
+// every name is a row of the envflags table (fix 16), whose readers exit with status 2 on a
 // malformed value; main() validates the whole environment before any work, and validate()
 // below re-reads every switch at the start of Assembler::run for library callers.
 //
-// build_v3 package aliases (the campaign package build_v2_merge carried its own
-// implementations of two of these fixes; build_v3 keeps ONE implementation of each):
-//   TESSERACT_BOUNDARY_SAFE_TRIM=0|1 (Q40)  -> T10, TESSERACT_FIX_BOUNDARY_SAFE_TRIM
-//   TESSERACT_GAPFILL_BACKOFF=<B>, 0..200    -> T11's back-off with B bases (package
+// 1.4-dev package aliases (an earlier option package carried its own
+// implementations of two of these fixes; 1.4-dev keeps ONE implementation of each):
+//   TESSERACT_BOUNDARY_SAFE_TRIM=0|1 (Q40)  -> fix 10, TESSERACT_FIX_BOUNDARY_SAFE_TRIM
+//   TESSERACT_GAPFILL_BACKOFF=<B>, 0..200    -> fix 11's back-off with B bases (package
 //                                               meaning: 1 is one base, 0 is off)
 // Precedence: the fix's own variable, then the package alias, then the umbrella.
 //
@@ -36,17 +36,17 @@ namespace ts {
 namespace emitfix {
 
 constexpr const char* kUmbrella          = "TESSERACT_FIXES";
-constexpr const char* kPolishSkipN       = "TESSERACT_FIX_POLISH_SKIP_N";         // T02
-constexpr const char* kGapfillStrict     = "TESSERACT_FIX_GAPFILL_STRICT_BUDGET"; // T09
-constexpr const char* kGapfillBackoff    = "TESSERACT_FIX_GAPFILL_BACKOFF";       // T11
-constexpr const char* kGapfillSkipInputN = "TESSERACT_FIX_GAPFILL_SKIP_INPUT_N";  // T27
-constexpr const char* kBoundarySafeTrim  = "TESSERACT_FIX_BOUNDARY_SAFE_TRIM";    // T10
-constexpr const char* kTrimCopyGuard     = "TESSERACT_FIX_TRIM_COPY_GUARD";       // T22
-constexpr const char* kSplitPostprocess  = "TESSERACT_FIX_SPLIT_POSTPROCESS";     // T25
-constexpr const char* kAgpGfaV2          = "TESSERACT_FIX_AGP_GFA_V2";            // T26
-// Package aliases (build_v2_merge PKG-MERGE Q40 and PKG-GAP).
-constexpr const char* kPkgBoundarySafeTrim = "TESSERACT_BOUNDARY_SAFE_TRIM";      // -> T10
-constexpr const char* kPkgGapfillBackoff   = "TESSERACT_GAPFILL_BACKOFF";         // -> T11
+constexpr const char* kPolishSkipN       = "TESSERACT_FIX_POLISH_SKIP_N";         // fix 2
+constexpr const char* kGapfillStrict     = "TESSERACT_FIX_GAPFILL_STRICT_BUDGET"; // fix 9
+constexpr const char* kGapfillBackoff    = "TESSERACT_FIX_GAPFILL_BACKOFF";       // fix 11
+constexpr const char* kGapfillSkipInputN = "TESSERACT_FIX_GAPFILL_SKIP_INPUT_N";  // fix 27
+constexpr const char* kBoundarySafeTrim  = "TESSERACT_FIX_BOUNDARY_SAFE_TRIM";    // fix 10
+constexpr const char* kTrimCopyGuard     = "TESSERACT_FIX_TRIM_COPY_GUARD";       // fix 22
+constexpr const char* kSplitPostprocess  = "TESSERACT_FIX_SPLIT_POSTPROCESS";     // fix 25
+constexpr const char* kAgpGfaV2          = "TESSERACT_FIX_AGP_GFA_V2";            // fix 26
+// Package aliases (option packages MERGE and GAP).
+constexpr const char* kPkgBoundarySafeTrim = "TESSERACT_BOUNDARY_SAFE_TRIM";      // -> fix 10
+constexpr const char* kPkgGapfillBackoff   = "TESSERACT_GAPFILL_BACKOFF";         // -> fix 11
 
 constexpr const char* kBinarySwitches[] = {kPolishSkipN, kGapfillStrict, kGapfillSkipInputN,
                                            kBoundarySafeTrim, kTrimCopyGuard, kSplitPostprocess,
@@ -94,7 +94,7 @@ inline bool validate(std::string& error) {
     return true;
 }
 
-// The effective state of every G-emit switch, one line, printed once per run.
+// The effective state of every emission switch, one line, printed once per run.
 inline void logSummary() {
     std::fprintf(stderr,
                  "[fixes-emit] umbrella=%d polish_skip_n=%d gapfill_strict_budget=%d gapfill_backoff=%d "

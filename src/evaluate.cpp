@@ -1200,7 +1200,7 @@ private:
 // count at the junction shows (misassembly_patterns.md 1.4, 4 and 11 R6): the sequence is a
 // mixture of two copies, and no molecule carries the contig's combination of alleles at two
 // neighbouring copy-distinguishing sites while molecules carrying each switched combination
-// are plentiful. The scan follows review/v18/patterns/work2/{scan,chain,phase}.py:
+// are plentiful. The scan follows its prototype scripts:
 //
 //   1. candidate sites: depth >= 20 and a second base carried by >= 5 reads and >= 20%. Sites
 //      closer than 650 bp form a stretch; a stretch with >= 2 sites is walked.
@@ -1419,7 +1419,7 @@ public:
     // v1.8 evaluation-5: every pair of sites of a stretch that is not a chain step (a site or more between them),
     // with at least linkMinInformative templates informative at both: status direct_break (the strict BREAK
     // predicate), direct_linked (RR >= 3 and RA + AR <= 0.3 RR) or direct_mixed. The chain walk goes by the
-    // nearest informative site, and a clip pile between two allele sites (as at 64 NODE_140) can hide their break.
+    // nearest informative site, and a clip pile between two allele sites (as in E. coli library 2, NODE_140) can hide their break.
     std::vector<LinkStep> directPairs() const {
         std::vector<LinkStep> out;
         const std::size_t neigh = static_cast<std::size_t>(std::max(1, t_.linkNeighbours));

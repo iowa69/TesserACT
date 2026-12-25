@@ -1,11 +1,18 @@
 #include "counter.h"
 
 #include "util.h"
+#include "weak_kmer.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <cstdio>
 #include <mutex>
+#include <new>
 #include <thread>
+#include <utility>
+
+#include <sys/mman.h>
 
 namespace ts {
 namespace {
@@ -13,19 +20,6 @@ namespace {
 constexpr double kMaxLoad = 0.6;
 constexpr size_t kMinCapacity = 1024;
 constexpr size_t kHistMax = 100000;
-
-// Per-thread, per-shard staging buffer: the shard mutex is taken once per 512 k-mers.
-// A Kmer is 32 bytes, so with the default 256 shards a whole thread stages 4 MiB.
-constexpr size_t kShardBuffer = 512;
-// T39 (build_v3): bound the staging area independently of -t. The shard count is
-// nextpow2(max(256, 8*T)) and every worker used to stage nShards*512 k-mers, so the total
-// grew as T^2 -- 16 MiB at T=4, 2 GiB at T=128, 8 GiB at T=256, 2 TiB at the CLI maximum
-// of 4096 -- and was allocated (and touched) before the memory guard could run. The shard
-// count is capped and each worker's staging held at the 256-shard size, 4 MiB. For T <= 32
-// both values are unchanged; above that only the flush granularity and the order of
-// insertion into the shard tables change, which the counts do not depend on.
-constexpr size_t kMaxShards = 1024;
-constexpr size_t kStagingKmers = 256 * kShardBuffer;
 
 void rehashTable(std::vector<Kmer>& keys, std::vector<uint32_t>& counts, size_t& mask,
                  size_t newCapacity) {
@@ -119,148 +113,524 @@ void KmerTable::clear() {
     size_ = 0;
 }
 
-struct KmerCounter::Shard {
-    KmerTable table;
-    std::mutex mu;
+namespace {
+
+// Counting layout. Neighbouring k-mers of a read mostly share their minimizer, the m-mer of least
+// hash (either strand). Such a run is stored as one 8-byte reference into the packed reads, filed in
+// a shard chosen by the minimizer, so all copies of a k-mer reach the same shard. Each shard is then
+// counted on its own in a small per-thread table, with keys of only the 64-bit words that k needs
+// (one for k <= 32, four above 96), and kept in arrays of exactly the size needed. Nothing is
+// dropped, and no table for the whole library ever exists.
+constexpr int kMinimizer = 11;
+constexpr unsigned long long kShardInstances = 1 << 18;   // k-mers per shard aimed at
+constexpr size_t kMinShards = 64;
+constexpr size_t kMaxShards = 4096;
+constexpr size_t kStageRuns = 16;                 // runs a thread stages per shard
+constexpr size_t kChunkRuns = 256;                // 2 KiB, the unit in which a shard grows
+constexpr size_t kSlabWords = kChunkRuns * 1024;  // 2 MiB, the unit taken from the system
+
+// A run of k-mers: position of the first base in the packed sequence, and the number of k-mers.
+constexpr int kRunCountBits = 16;
+constexpr uint64_t kMaxRun = (uint64_t{1} << kRunCountBits) - 1;
+
+// Zeroed pages straight from the system, returned to it when released. Heap memory freed by many
+// threads can stay resident in the allocator, which would defeat the purpose here.
+class Pages {
+public:
+    Pages() = default;
+    explicit Pages(size_t bytes) : bytes_(bytes) {
+        if (!bytes_) return;
+        void* p = ::mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) { bytes_ = 0; throw std::bad_alloc(); }
+        p_ = static_cast<uint64_t*>(p);
+    }
+    Pages(Pages&& o) noexcept : p_(o.p_), bytes_(o.bytes_) { o.p_ = nullptr; o.bytes_ = 0; }
+    Pages& operator=(Pages&& o) noexcept {
+        std::swap(p_, o.p_);
+        std::swap(bytes_, o.bytes_);
+        return *this;
+    }
+    ~Pages() { if (p_) ::munmap(p_, bytes_); }
+    uint64_t* words() const { return p_; }
+
+private:
+    uint64_t* p_ = nullptr;
+    size_t bytes_ = 0;
+};
+
+// Hands out chunks and frees them all at once.
+class ChunkArena {
+public:
+    uint64_t* take() {
+        std::lock_guard<std::mutex> lock(mu_);
+        const size_t slab = next_ / kSlabWords;
+        if (slab == slabs_.size()) slabs_.emplace_back(kSlabWords * sizeof(uint64_t));
+        uint64_t* p = slabs_[slab].words() + next_ % kSlabWords;
+        next_ += kChunkRuns;
+        return p;
+    }
+
+private:
+    std::mutex mu_;
+    std::vector<Pages> slabs_;
+    size_t next_ = 0;
+};
+
+// The runs filed in one shard, `used` of them in the last chunk.
+struct RunList {
+    std::vector<uint64_t*> chunks;
+    size_t used = kChunkRuns;
+
+    void append(const uint64_t* p, size_t n, ChunkArena& arena) {
+        while (n) {
+            if (used == kChunkRuns) { chunks.push_back(arena.take()); used = 0; }
+            const size_t m = std::min(n, kChunkRuns - used);
+            std::memcpy(chunks.back() + used, p, m * sizeof(uint64_t));
+            used += m;
+            p += m;
+            n -= m;
+        }
+    }
+};
+
+inline int packedBase(const uint64_t* data, uint64_t pos) {
+    return static_cast<int>((data[pos >> 5] >> ((pos & 31) * 2)) & 3);
+}
+
+// Cuts a sequence into runs of k-mers with one minimizer hash.
+class RunCutter {
+public:
+    explicit RunCutter(int k) : k_(k), m_(std::min(k, kMinimizer)), window_(k - m_ + 1), ring_(static_cast<size_t>(window_)) {}
+
+    // baseAt(p) is a base code, or negative where no k-mer may pass. Calls emit(minimizer hash,
+    // position of the run, k-mers in it).
+    template <typename BaseAt, typename Emit>
+    void cut(size_t len, BaseAt&& baseAt, Emit&& emit) {
+        const uint64_t mask = (uint64_t{1} << (2 * m_)) - 1;
+        const int top = 2 * (m_ - 1);
+        uint64_t fwd = 0, rc = 0, best = 0, runHash = 0, runLen = 0;
+        size_t runAt = 0;
+        int valid = 0, slot = 0, bestAge = 0;
+        auto close = [&]() { if (runLen) emit(runHash, runAt, runLen); runLen = 0; };
+        for (size_t p = 0; p < len; ++p) {
+            const int c = baseAt(p);
+            if (c < 0) { close(); valid = 0; continue; }
+            fwd = ((fwd << 2) | static_cast<uint64_t>(c)) & mask;
+            rc = (rc >> 2) | (static_cast<uint64_t>(3 - c) << top);
+            if (++valid < m_) continue;
+            const uint64_t h = mix64(fwd < rc ? fwd : rc);
+            ring_[static_cast<size_t>(slot)] = h;
+            if (++slot == window_) slot = 0;
+            ++bestAge;
+            if (valid == m_ || h <= best) {
+                best = h;
+                bestAge = 0;
+            } else if (bestAge >= window_) {   // the minimum has left the window: slot is now the oldest
+                best = ~uint64_t{0};
+                for (int i = 0; i < window_; ++i) {
+                    const uint64_t x = ring_[static_cast<size_t>(slot + i < window_ ? slot + i : slot + i - window_)];
+                    if (x <= best) { best = x; bestAge = window_ - 1 - i; }
+                }
+            }
+            if (valid < k_) continue;
+            if (runLen && (best != runHash || runLen == kMaxRun)) close();
+            if (!runLen) { runHash = best; runAt = p + 1 - static_cast<size_t>(k_); }
+            ++runLen;
+        }
+        close();
+    }
+
+private:
+    int k_, m_, window_;
+    std::vector<uint64_t> ring_;
+};
+
+template <int W>
+struct Key {
+    uint64_t w[W];
+    bool operator==(const Key& o) const {
+        for (int i = 0; i < W; ++i) if (w[i] != o.w[i]) return false;
+        return true;
+    }
+    bool operator<(const Key& o) const {
+        for (int i = W - 1; i > 0; --i) if (w[i] != o.w[i]) return w[i] < o.w[i];
+        return w[0] < o.w[0];
+    }
+};
+
+template <int W>
+Kmer widen(const uint64_t* w) {
+    Kmer r;
+    for (int i = 0; i < W; ++i) r.w[i] = w[i];
+    return r;
+}
+
+// kmerHash() of a k-mer whose words from W up are zero.
+template <int W>
+struct Hasher {
+    uint64_t seed = 0;
+    Hasher() { for (int i = kKmerWords - 1; i >= W; --i) seed = mix64(seed); }
+    uint64_t operator()(const uint64_t* w) const {
+        uint64_t h = seed;
+        for (int i = W - 1; i >= 0; --i) h = mix64(w[i] ^ h);
+        return h;
+    }
+};
+
+// Rolling canonical k-mer in W words over a packed sequence; the same values as forEachKmer().
+template <int W>
+class Roller {
+public:
+    explicit Roller(int k) : k_(k), rcShift_(2 * (k - 1) % 64), rcWord_(2 * (k - 1) / 64),
+                             topShift_(64 * W - 2 * k) {}
+    // Loads the k-mer at `pos`. The packed order is that of the reverse strand, first base lowest.
+    void load(const uint64_t* data, uint64_t pos) {
+        const uint64_t first = pos >> 5, last = (pos + static_cast<uint64_t>(k_) - 1) >> 5;
+        const int bits = static_cast<int>(pos & 31) * 2;
+        for (int i = 0; i < W; ++i) {
+            const uint64_t at = first + static_cast<uint64_t>(i);
+            uint64_t v = at <= last ? data[at] >> bits : 0;
+            if (bits && at < last) v |= data[at + 1] << (64 - bits);
+            rc_.w[i] = ~v;
+        }
+        rc_.w[W - 1] &= ~uint64_t{0} >> topShift_;
+        Key<W> r;                               // the forward strand is its reverse complement
+        for (int i = 0; i < W; ++i) r.w[i] = reverse2BitGroups64(~rc_.w[W - 1 - i]);
+        for (int i = 0; i < W; ++i) {
+            fwd_.w[i] = r.w[i] >> topShift_;
+            if (topShift_ && i + 1 < W) fwd_.w[i] |= r.w[i + 1] << (64 - topShift_);
+        }
+    }
+    void push(int c) {
+        for (int i = W - 1; i > 0; --i) fwd_.w[i] = (fwd_.w[i] << 2) | (fwd_.w[i - 1] >> 62);
+        fwd_.w[0] = (fwd_.w[0] << 2) | static_cast<uint64_t>(c);
+        fwd_.w[W - 1] &= ~uint64_t{0} >> topShift_;
+        for (int i = 0; i < W - 1; ++i) rc_.w[i] = (rc_.w[i] >> 2) | (rc_.w[i + 1] << 62);
+        rc_.w[W - 1] >>= 2;
+        rc_.w[rcWord_] |= static_cast<uint64_t>(3 - c) << rcShift_;
+    }
+    const Key<W>& canonical() const { return fwd_ < rc_ ? fwd_ : rc_; }
+
+private:
+    Key<W> fwd_, rc_;
+    int k_, rcShift_, rcWord_;
+    int topShift_;                              // unused high bits of the last word
+};
+
+uint32_t addSaturating(uint32_t a, uint32_t b) {
+    const uint64_t c = static_cast<uint64_t>(a) + b;
+    return c > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(c);
+}
+
+// The table in which one thread counts one shard after another.
+template <int W>
+class ShardTable {
+public:
+    struct Slot { Key<W> key; uint32_t count; };
+
+    void begin() {
+        const size_t cap = capacityFor(size_ + size_ / 8);   // the last shard predicts this one
+        if (cap > slots_.size()) slots_ = std::vector<Slot>(cap);
+        else for (size_t i = 0; i < cap; ++i) slots_[i].count = 0;
+        mask_ = cap - 1;
+        size_ = 0;
+    }
+    void prefetch(uint64_t h) const { __builtin_prefetch(&slots_[h & mask_], 1); }
+    void add(const Key<W>& key, uint64_t h, uint32_t n) {
+        size_t i = h & mask_;
+        while (slots_[i].count != 0) {
+            if (slots_[i].key == key) {
+                slots_[i].count = addSaturating(slots_[i].count, n);
+                return;
+            }
+            i = (i + 1) & mask_;
+        }
+        slots_[i].key = key;
+        slots_[i].count = n;
+        if (++size_ * 5 > (mask_ + 1) * 3) grow();
+    }
+    size_t size() const { return size_; }
+    template <typename Fn>
+    void forEach(Fn&& fn) const {
+        for (size_t i = 0; i <= mask_; ++i) if (slots_[i].count != 0) fn(slots_[i].key, slots_[i].count);
+    }
+
+private:
+    void grow() {
+        const size_t cap = (mask_ + 1) * 2;
+        std::vector<Slot> bigger(cap);
+        forEach([&](const Key<W>& key, uint32_t n) {
+            size_t j = hash_(key.w) & (cap - 1);
+            while (bigger[j].count != 0) j = (j + 1) & (cap - 1);
+            bigger[j].key = key;
+            bigger[j].count = n;
+        });
+        slots_.swap(bigger);
+        mask_ = cap - 1;
+    }
+
+    Hasher<W> hash_;
+    std::vector<Slot> slots_;
+    size_t mask_ = 0;
+    size_t size_ = 0;
+};
+
+// A counted shard: the keys seen more than once, then the keys seen once, then the counts of the
+// former. A k-mer seen once therefore costs only its key.
+struct Sealed {
+    Pages pages;
+    size_t keys = 0;
+    size_t repeated = 0;
+
+    template <int W> const uint64_t* key(size_t i) const { return pages.words() + i * W; }
+    template <int W> uint32_t* counts() const { return reinterpret_cast<uint32_t*>(pages.words() + keys * W); }
+    template <int W, typename Fn>
+    void forEach(Fn&& fn) const {
+        const uint32_t* c = counts<W>();
+        for (size_t i = 0; i < keys; ++i) fn(key<W>(i), i < repeated ? c[i] : 1u);
+    }
+};
+
+template <typename Fn>
+void runThreads(size_t n, Fn&& fn) {
+    if (n <= 1) { fn(size_t{0}); return; }
+    std::vector<std::thread> pool;
+    pool.reserve(n);
+    for (size_t t = 0; t < n; ++t) pool.emplace_back([&fn, t]() { fn(t); });
+    for (auto& th : pool) th.join();
+}
+
+// Slots of the countOf() index for this many k-mers: a power of two, 1.7 to 3.3 per k-mer.
+size_t slotsFor(size_t keys) {
+    size_t cap = 16;
+    while (cap * 3 < keys * 5) cap <<= 1;
+    return cap;
+}
+
+void tally(std::vector<uint64_t>& hist, uint32_t c) { hist[c < kHistMax ? c : kHistMax] += 1; }
+
+}  // namespace
+
+struct KmerCounter::Shards {
+    int words = 1;                // 64-bit words per key
+    std::vector<Sealed> sealed;   // sized by the first count(), so a later one finds its shards
+
+    // Index for countOf(): per shard an open-addressed table of positions + 1 in `sealed`.
+    std::vector<std::vector<uint32_t>> slots;
+    std::mutex indexMu;
+    std::atomic<bool> indexed{false};
+    void dropIndex() { indexed.store(false); std::vector<std::vector<uint32_t>>().swap(slots); }
 };
 
 KmerCounter::~KmerCounter() = default;
 
-KmerCounter::KmerCounter(int k, int threads) : k_(k), threads_(threads > 0 ? threads : 1) {
-    size_t target = std::max<size_t>(256, static_cast<size_t>(8) * static_cast<size_t>(threads_));
-    if (target > kMaxShards) target = kMaxShards;
-    size_t nShards = 1;
-    while (nShards < target) nShards <<= 1;
-    shards_.resize(nShards);
-    for (size_t i = 0; i < nShards; ++i) {
-        shards_[i].reset(new Shard());
-        shards_[i]->table.reserve(4096);
-    }
+KmerCounter::KmerCounter(int k, int threads)
+    : k_(k), threads_(threads > 0 ? threads : 1), shards_(new Shards()) {
+    shards_->words = std::min(kKmerWords, std::max(1, (2 * k + 63) / 64));
 }
 
 void KmerCounter::count(const SequenceStore& store, const std::vector<std::string>& extraSeqs,
                         uint32_t extraWeight) {
-    if (shards_.empty()) return;
-    const size_t nShards = shards_.size();
-    const size_t shardMask = nShards - 1;
-    const size_t perShard = std::max<size_t>(1, std::min(kShardBuffer, kStagingKmers / nShards));
+    if (k_ < 1 || k_ > kMaxK) return;
+    switch (shards_->words) {
+        case 1: countWords<1>(store, extraSeqs, extraWeight); break;
+        case 2: countWords<2>(store, extraSeqs, extraWeight); break;
+        case 3: countWords<3>(store, extraSeqs, extraWeight); break;
+        default: countWords<4>(store, extraSeqs, extraWeight); break;
+    }
+}
+
+template <int W>
+void KmerCounter::countWords(const SequenceStore& store, const std::vector<std::string>& extraSeqs,
+                             uint32_t extraWeight) {
+    std::vector<Sealed>& sealed = shards_->sealed;
+    shards_->dropIndex();
     const size_t nReads = store.size();
     const int k = k_;
+    const bool useExtra = extraWeight > 0 && !extraSeqs.empty();
+    const bool readsOnlyHist = wantReadsHistogram_ && useExtra;
+
+    // The contigs, packed as the reads are; extraAt[i] is where contig i starts.
+    std::vector<uint64_t> extraData, extraAt;
+    if (useExtra) {
+        uint64_t bases = 0;
+        for (const std::string& s : extraSeqs) { extraAt.push_back(bases); bases += s.size(); }
+        extraData.assign((bases + 31) / 32, 0);
+        for (size_t i = 0; i < extraSeqs.size(); ++i) {
+            for (size_t p = 0; p < extraSeqs[i].size(); ++p) {
+                const uint64_t at = extraAt[i] + p;
+                extraData[at >> 5] |= static_cast<uint64_t>(std::max(0, baseCode(extraSeqs[i][p]))) << ((at & 31) * 2);
+            }
+        }
+    }
+
+    if (sealed.empty()) {
+        unsigned long long instances = 0;
+        auto addLength = [&](size_t len) { if (len >= static_cast<size_t>(k)) instances += len - static_cast<size_t>(k) + 1; };
+        for (size_t r = 0; r < nReads; ++r) addLength(store.length(r));
+        if (useExtra) for (const std::string& s : extraSeqs) addLength(s.size());
+        size_t n = kMinShards;
+        while (n < kMaxShards && n * kShardInstances < instances) n <<= 1;
+        sealed.resize(forcedShards_ ? forcedShards_ : n);
+    }
+    const size_t nShards = sealed.size();
 
     // Blocks amortise the atomic hand-out; reads inside a block are contiguous
     // so the packed sequence buffer is walked linearly.
     constexpr size_t kBlock = 1024;
     const size_t nBlocks = (nReads + kBlock - 1) / kBlock;
-    std::atomic<size_t> nextBlock{0};
-    std::atomic<bool> stop{false};
-    std::atomic<size_t> nextExtra{0};
-    std::atomic<uint64_t> totalKmers{0};
-
     size_t nThreads = static_cast<size_t>(threads_);
     if (nThreads > nBlocks + extraSeqs.size()) nThreads = std::max<size_t>(1, nBlocks + extraSeqs.size());
 
-    auto worker = [&](bool doReads, bool doExtra) {
-        std::vector<Kmer> buf(nShards * perShard);
-        std::vector<uint32_t> fill(nShards, 0);
-        uint64_t local = 0;
-        uint32_t weight = 1;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> totalKmers{0};
+    std::atomic<size_t> nextBlock{0}, nextExtra{0}, nextShard{0};
+    auto checkMemory = [&]() {
+        if (memoryLimit_ > 0 && !stop.load(std::memory_order_relaxed)) {
+            const long long rss = util::currentMemoryBytes();
+            if (rss > 0 && rss > memoryLimit_) stop.store(true, std::memory_order_relaxed);
+        }
+        return !stop.load(std::memory_order_relaxed);
+    };
 
-        auto flushShard = [&](size_t s) {
-            const uint32_t n = fill[s];
-            if (n == 0) return;
-            const Kmer* p = &buf[s * perShard];
-            Shard& shard = *shards_[s];
-            std::lock_guard<std::mutex> lock(shard.mu);
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint64_t c = static_cast<uint64_t>(shard.table.get(p[i])) + weight;
-                shard.table.put(p[i], c > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(c));
-            }
+    ChunkArena arena;
+    std::vector<RunList> fromReads(nShards), fromExtra(useExtra ? nShards : 0);
+    std::vector<std::mutex> locks(nShards);
+    std::vector<uint64_t> readsHist(readsOnlyHist ? kHistMax + 1 : 0, 0);
+    std::mutex histMu;
+
+    auto file = [&](bool extra) {
+        std::vector<RunList>& lists = extra ? fromExtra : fromReads;
+        std::vector<uint64_t> buf(nShards * kStageRuns);
+        std::vector<uint8_t> fill(nShards, 0);
+        uint64_t kmers = 0;
+        auto flush = [&](size_t s) {
+            if (fill[s] == 0) return;
+            std::lock_guard<std::mutex> lock(locks[s]);
+            lists[s].append(&buf[s * kStageRuns], fill[s], arena);
             fill[s] = 0;
         };
-
-        // Shard selection uses high hash bits; the tables index with low bits.
-        auto push = [&](Kmer key) {
-            const size_t s = static_cast<size_t>(kmerHash(key) >> 40) & shardMask;
-            buf[s * perShard + fill[s]] = key;
-            if (++fill[s] == perShard) flushShard(s);
-            local += weight;
+        // The least of many hashes is not evenly spread, so it is mixed again to choose the shard.
+        auto add = [&](uint64_t h, uint64_t pos, uint64_t n) {
+            const size_t s = static_cast<size_t>((static_cast<unsigned __int128>(mix64(h)) * nShards) >> 64);
+            buf[s * kStageRuns + fill[s]] = pos << kRunCountBits | n;
+            if (++fill[s] == kStageRuns) flush(s);
+            kmers += n;
         };
-
-        for (; doReads;) {
+        RunCutter cutter(k);
+        while (!extra) {
             const size_t b = nextBlock.fetch_add(1, std::memory_order_relaxed);
             if (b >= nBlocks) break;
             // Checked once per block rather than per k-mer: reading /proc is a
             // syscall, and a block is large enough that overshoot is bounded.
-            if (memoryLimit_ > 0 && !stop.load(std::memory_order_relaxed)) {
-                const long long rss = util::currentMemoryBytes();
-                if (rss > 0 && rss > memoryLimit_) stop.store(true, std::memory_order_relaxed);
-            }
-            if (stop.load(std::memory_order_relaxed)) break;
-            const size_t begin = b * kBlock;
-            const size_t end = std::min(nReads, begin + kBlock);
-            for (size_t r = begin; r < end; ++r) {
-                forEachKmer(store, r, k, [&](Kmer km, uint32_t) { push(km); });
+            if (!checkMemory()) return;
+            const size_t end = std::min(nReads, (b + 1) * kBlock);
+            for (size_t r = b * kBlock; r < end; ++r) {
+                const uint32_t len = store.length(r);
+                if (len < static_cast<uint32_t>(k)) continue;
+                const uint64_t at = store.offsetOf(r);
+                cutter.cut(len, [&](size_t p) { return store.baseAt(r, static_cast<uint32_t>(p)); },
+                           [&](uint64_t h, size_t p, uint64_t n) { add(h, at + p, n); });
             }
         }
-        for (size_t s = 0; s < nShards; ++s) flushShard(s);
-        if (stop.load(std::memory_order_relaxed)) return;
+        while (extra) {
+            const size_t i = nextExtra.fetch_add(1, std::memory_order_relaxed);
+            if (i >= extraSeqs.size()) break;
+            if (!checkMemory()) return;
+            const std::string& seq = extraSeqs[i];
+            cutter.cut(seq.size(), [&](size_t p) { return baseCode(seq[p]); },
+                       [&](uint64_t h, size_t p, uint64_t n) { add(h, extraAt[i] + p, n); });
+        }
+        for (size_t s = 0; s < nShards; ++s) flush(s);
+        totalKmers.fetch_add(kmers * (extra ? extraWeight : 1), std::memory_order_relaxed);
+    };
 
-        // Contigs carried over from a smaller k are trusted evidence, so each of
-        // their k-mers is worth `extraWeight` observations.
-        weight = extraWeight;
-        if (extraWeight > 0 && doExtra) {
-            for (;;) {
-                const size_t i = nextExtra.fetch_add(1, std::memory_order_relaxed);
-                if (i >= extraSeqs.size()) break;
-                const std::string& s = extraSeqs[i];
-                Kmer fwd = 0, rc = 0;
-                int valid = 0;
-                for (size_t p = 0; p < s.size(); ++p) {
-                    const int c = baseCode(s[p]);
-                    if (c < 0) {
-                        valid = 0;
-                        fwd = 0;
-                        rc = 0;
-                        continue;
+    auto countShards = [&]() {
+        ShardTable<W> table;
+        const Hasher<W> hash;
+        Roller<W> roll(k);
+        std::vector<uint64_t> hist(readsHist.size(), 0);
+        auto addRuns = [&](const RunList& list, const uint64_t* data, uint32_t weight) {
+            // The slot of a k-mer is fetched kDelay k-mers before it is needed, and the sequence of
+            // a run a few runs ahead.
+            constexpr size_t kDelay = 8;
+            Key<W> key[kDelay];
+            uint64_t h[kDelay];
+            size_t seen = 0;
+            auto add = [&]() {
+                const size_t j = seen++ % kDelay;
+                if (seen > kDelay) table.add(key[j], h[j], weight);
+                key[j] = roll.canonical();
+                h[j] = hash(key[j].w);
+                table.prefetch(h[j]);
+            };
+            for (size_t c = 0; c < list.chunks.size(); ++c) {
+                const uint64_t* runs = list.chunks[c];
+                const size_t n = c + 1 == list.chunks.size() ? list.used : kChunkRuns;
+                for (size_t i = 0; i < n; ++i) {
+                    if (i + 6 < n) __builtin_prefetch(&data[runs[i + 6] >> (kRunCountBits + 5)]);
+                    uint64_t pos = runs[i] >> kRunCountBits;
+                    roll.load(data, pos);
+                    add();
+                    pos += static_cast<uint64_t>(k);
+                    for (uint64_t left = (runs[i] & kMaxRun) - 1; left; --left) {
+                        roll.push(packedBase(data, pos++));
+                        add();
                     }
-                    fwd = pushBack(fwd, c, k);
-                    rc = pushFrontRc(rc, c, k);
-                    if (++valid >= k) push(fwd < rc ? fwd : rc);
                 }
             }
-            for (size_t s = 0; s < nShards; ++s) flushShard(s);
-        }
+            for (size_t j = seen > kDelay ? seen - kDelay : 0; j < seen; ++j) table.add(key[j % kDelay], h[j % kDelay], weight);
+        };
+        for (;;) {
+            const size_t s = nextShard.fetch_add(1, std::memory_order_relaxed);
+            if (s >= nShards || !checkMemory()) break;
+            Sealed& out = sealed[s];
+            table.begin();
+            out.forEach<W>([&](const uint64_t* w, uint32_t n) {   // from an earlier count()
+                Key<W> key;
+                std::memcpy(key.w, w, sizeof(key.w));
+                table.add(key, hash(w), n);
+            });
+            addRuns(fromReads[s], store.packedData(), 1);
+            if (readsOnlyHist) table.forEach([&](const Key<W>&, uint32_t n) { tally(hist, n); });
+            if (useExtra) addRuns(fromExtra[s], extraData.data(), extraWeight);
+            if (table.size() == 0) continue;
 
-        totalKmers.fetch_add(local, std::memory_order_relaxed);
+            size_t repeated = 0;
+            table.forEach([&](const Key<W>&, uint32_t n) { repeated += n > 1; });
+            Sealed done;
+            done.keys = table.size();
+            done.repeated = repeated;
+            done.pages = Pages(done.keys * W * sizeof(uint64_t) + repeated * sizeof(uint32_t));
+            uint64_t* many = done.pages.words();
+            uint64_t* once = many + repeated * W;
+            uint32_t* counts = done.counts<W>();
+            table.forEach([&](const Key<W>& key, uint32_t n) {
+                uint64_t*& to = n > 1 ? many : once;
+                std::memcpy(to, key.w, sizeof(key.w));
+                to += W;
+                if (n > 1) *counts++ = n;
+            });
+            out = std::move(done);
+        }
+        if (readsOnlyHist) {
+            std::lock_guard<std::mutex> lock(histMu);
+            for (size_t i = 0; i < hist.size(); ++i) readsHist[i] += hist[i];
+        }
     };
 
-    auto runPool = [&](bool doReads, bool doExtra) {
-        if (nThreads <= 1) {
-            worker(doReads, doExtra);
-        } else {
-            std::vector<std::thread> pool;
-            pool.reserve(nThreads);
-            for (size_t t = 0; t < nThreads; ++t) pool.emplace_back(worker, doReads, doExtra);
-            for (auto& th : pool) th.join();
-        }
-        if (stop.load(std::memory_order_relaxed)) exceeded_ = true;
-    };
-    // graph-8: with a carry-over, two phases (reads, then contigs) so that the reads-only
-    // histogram can be taken between them; the final table is the same.
-    if (wantReadsHistogram_ && extraWeight > 0 && !extraSeqs.empty()) {
-        runPool(true, false);
-        if (!exceeded_) {
-            stats_.readsOnlyHistogram = histogramOfShards();
-            while (!stats_.readsOnlyHistogram.empty() && stats_.readsOnlyHistogram.back() == 0)
-                stats_.readsOnlyHistogram.pop_back();
-            runPool(false, true);
-        }
-    } else {
-        runPool(true, true);
+    runThreads(nThreads, [&](size_t) { file(false); });
+    if (useExtra && !stop.load()) runThreads(nThreads, [&](size_t) { file(true); });
+    if (!stop.load()) runThreads(std::min(static_cast<size_t>(threads_), nShards), [&](size_t) { countShards(); });
+    if (stop.load()) exceeded_ = true;
+
+    // The reads alone, before the carry-over was added (graph-8).
+    if (readsOnlyHist && !exceeded_) {
+        while (!readsHist.empty() && readsHist.back() == 0) readsHist.pop_back();
+        stats_.readsOnlyHistogram = std::move(readsHist);
     }
-
     uint64_t distinct = 0;
-    for (const auto& s : shards_) distinct += s->table.size();
+    for (const Sealed& s : sealed) distinct += s.keys;
     stats_.totalKmers = totalKmers.load(std::memory_order_relaxed);
     stats_.distinctKmers = distinct;
 }
@@ -417,43 +787,98 @@ size_t KmerCounter::addTrusted(const std::vector<std::string>& seqs, KmerTable& 
     return added;
 }
 
-std::vector<uint64_t> KmerCounter::histogramOfShards() const {
-    std::vector<uint64_t> hist(kHistMax + 1, 0);
-    const size_t nShards = shards_.size();
+namespace {
 
-    if (nShards) {
-        std::atomic<size_t> nextShard{0};
-        std::mutex mergeMu;
-        size_t nThreads = std::min<size_t>(static_cast<size_t>(threads_), nShards);
-        if (nThreads < 1) nThreads = 1;
-        auto worker = [&]() {
-            std::vector<uint64_t> localHist(kHistMax + 1, 0);
-            for (;;) {
-                const size_t s = nextShard.fetch_add(1, std::memory_order_relaxed);
-                if (s >= nShards) break;
-                shards_[s]->table.forEach([&](Kmer, uint32_t c) {
-                    localHist[c < kHistMax ? c : kHistMax] += 1;
-                });
-            }
-            std::lock_guard<std::mutex> lock(mergeMu);
-            for (size_t i = 0; i <= kHistMax; ++i) hist[i] += localHist[i];
-        };
-        if (nThreads <= 1) {
-            worker();
-        } else {
-            std::vector<std::thread> pool;
-            pool.reserve(nThreads);
-            for (size_t t = 0; t < nThreads; ++t) pool.emplace_back(worker);
-            for (auto& th : pool) th.join();
+// Calls fn(Kmer, count) for every k-mer of a counted shard.
+template <typename Fn>
+void forEachOf(const Sealed& s, int words, Fn&& fn) {
+    switch (words) {
+        case 1: s.forEach<1>([&](const uint64_t* w, uint32_t n) { fn(widen<1>(w), n); }); break;
+        case 2: s.forEach<2>([&](const uint64_t* w, uint32_t n) { fn(widen<2>(w), n); }); break;
+        case 3: s.forEach<3>([&](const uint64_t* w, uint32_t n) { fn(widen<3>(w), n); }); break;
+        default: s.forEach<4>([&](const uint64_t* w, uint32_t n) { fn(widen<4>(w), n); }); break;
+    }
+}
+
+}  // namespace
+
+size_t KmerCounter::shardCount() const { return shards_->sealed.size(); }
+
+void KmerCounter::forEachInShard(size_t s, const std::function<void(const Kmer&, uint32_t)>& fn) const {
+    forEachOf(shards_->sealed[s], shards_->words, fn);
+}
+
+namespace {
+
+// The shard that count() filed this k-mer in: the least m-mer hash, as RunCutter finds it.
+size_t shardOf(const Kmer& key, int k, size_t nShards) {
+    const int m = std::min(k, kMinimizer), top = 2 * (m - 1);
+    const uint64_t mask = (uint64_t{1} << (2 * m)) - 1;
+    uint64_t fwd = 0, rc = 0, best = ~uint64_t{0};
+    for (int i = k - 1, seen = 1; i >= 0; --i, ++seen) {
+        const uint64_t c = (key.w[i >> 5] >> ((i & 31) * 2)) & 3;
+        fwd = ((fwd << 2) | c) & mask;
+        rc = (rc >> 2) | ((3 - c) << top);
+        if (seen >= m) best = std::min(best, mix64(fwd < rc ? fwd : rc));
+    }
+    return static_cast<size_t>((static_cast<unsigned __int128>(mix64(best)) * nShards) >> 64);
+}
+
+template <int W>
+uint32_t lookUp(const Sealed& s, const std::vector<uint32_t>& slots, const Kmer& key) {
+    const size_t mask = slots.size() - 1;
+    const uint32_t* c = s.counts<W>();
+    for (size_t j = kmerHash(key) & mask; slots[j] != 0; j = (j + 1) & mask) {
+        const size_t i = slots[j] - 1;
+        if (std::memcmp(s.key<W>(i), key.w, W * sizeof(uint64_t)) == 0) return i < s.repeated ? c[i] : 1u;
+    }
+    return 0;
+}
+
+}  // namespace
+
+uint32_t KmerCounter::countOf(const Kmer& key) const {
+    Shards& sh = *shards_;
+    if (sh.sealed.empty()) return 0;
+    if (!sh.indexed.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(sh.indexMu);
+        if (!sh.indexed.load(std::memory_order_relaxed)) {
+            sh.slots.resize(sh.sealed.size());
+            std::atomic<size_t> next{0};
+            runThreads(static_cast<size_t>(threads_), [&](size_t) {
+                for (size_t s; (s = next.fetch_add(1)) < sh.sealed.size();) {
+                    const Sealed& from = sh.sealed[s];
+                    std::vector<uint32_t>& slots = sh.slots[s];
+                    if (from.keys == 0) continue;
+                    const size_t cap = slotsFor(from.keys);
+                    slots.assign(cap, 0);
+                    uint32_t at = 0;
+                    forEachOf(from, sh.words, [&](const Kmer& x, uint32_t) {
+                        size_t j = kmerHash(x) & (cap - 1);
+                        while (slots[j] != 0) j = (j + 1) & (cap - 1);
+                        slots[j] = ++at;
+                    });
+                }
+            });
+            sh.indexed.store(true, std::memory_order_release);
         }
     }
-
-    return hist;
+    const size_t s = shardOf(key, k_, sh.sealed.size());
+    const std::vector<uint32_t>& slots = sh.slots[s];
+    if (slots.empty()) return 0;
+    switch (sh.words) {
+        case 1: return lookUp<1>(sh.sealed[s], slots, key);
+        case 2: return lookUp<2>(sh.sealed[s], slots, key);
+        case 3: return lookUp<3>(sh.sealed[s], slots, key);
+        default: return lookUp<4>(sh.sealed[s], slots, key);
+    }
 }
 
 void KmerCounter::extractSolid(uint32_t forcedCutoff, KmerTable& out) {
-    std::vector<uint64_t> hist = histogramOfShards();
-    const size_t nShards = shards_.size();
+    std::vector<uint64_t> hist(kHistMax + 1, 0);
+    for (const Sealed& s : shards_->sealed) {
+        forEachOf(s, shards_->words, [&](const Kmer&, uint32_t c) { tally(hist, c); });
+    }
 
     double peak = 0;
     double fittedErr = 0;
@@ -464,18 +889,59 @@ void KmerCounter::extractSolid(uint32_t forcedCutoff, KmerTable& out) {
     uint64_t solid = 0;
     for (size_t c = cutoff; c <= kHistMax; ++c) solid += hist[c];
 
-    out.clear();
-    out.reserve(solid);
-    for (size_t s = 0; s < nShards; ++s) {
-        shards_[s]->table.forEach([&](Kmer key, uint32_t c) {
-            if (c >= cutoff) out.put(key, c);
-        });
-        // Released one shard at a time: the compact table and the sharded ones
-        // are never both fully resident.
-        shards_[s].reset();
+    std::vector<weakk::Admitted> weak;
+    // The index countOf() builds comes on top of the counted shards. Where the budget does not hold it the rung
+    // goes on without this step, as with the flag off.
+    bool indexFits = true;
+    if (weakMode_ > 0 && weakReads_ && memoryLimit_ > 0) {
+        long long index = 0;
+        for (const Sealed& s : shards_->sealed) if (s.keys) index += static_cast<long long>(slotsFor(s.keys) * sizeof(uint32_t));
+        const long long rss = util::currentMemoryBytes();
+        indexFits = rss <= 0 || rss + index <= memoryLimit_;
+        if (!indexFits)
+            std::fprintf(stderr, "  k=%-3d [weak_kmer] skipped: the k-mer index needs %.2f GB on top of %.2f GB, more than --max-memory\n", k_,
+                         static_cast<double>(index) / 1073741824.0, static_cast<double>(rss) / 1073741824.0);
     }
-    shards_.clear();
-    shards_.shrink_to_fit();
+    if (weakMode_ > 0 && weakReads_ && !shards_->sealed.empty() && indexFits) {
+        if (weakRates_.all <= 0)
+            weakRates_ = weakk::measureErrorRates(*this, *weakReads_, k_, cutoff, threads_, weakk::errorRate(hist, cutoff, k_));
+        weakk::Stats ws;
+        weak = weakk::findWitnessed(*this, *weakReads_, k_, cutoff, threads_, weakMode_, ws);
+        // The first count is the one of the uncorrected reads; without a join it says nothing.
+        if (weakRates_.rawFalseShare <= 0 && ws.joins > 0) weakRates_.rawFalseShare = ws.falseShare;
+        std::fprintf(stderr, "  k=%-3d [weak_kmer] mode=%d cutoff=%u vacant=%zu clean=%zu witnesses=%zu onto_tip=%zu "
+                             "onto_occupied=%zu joins=%zu false_share=%.2e admit=%zu no_calibration=%zu "
+                             "false_share_refused=%zu several_partners=%zu same_end=%zu several_sequences=%zu "
+                             "weak_rival=%zu unsure_bases=%zu minority_read=%zu kmers=%zu error_rate=%.2e own_flank=%zu\n",
+                     k_, weakMode_, cutoff, ws.vacantEnds, ws.cleanEnds, ws.witnesses, ws.landTip, ws.landOccupied,
+                     ws.joins, ws.falseShare, ws.verdicts[0], ws.verdicts[1], ws.verdicts[2], ws.verdicts[3],
+                     ws.verdicts[4], ws.verdicts[5], ws.verdicts[6], ws.verdicts[7], ws.verdicts[8], ws.kmersAdmitted, weakRates_.all, ws.ownFlank);
+        if (weakMode_ != 1) weak.clear();
+    }
+    shards_->dropIndex();
+
+    out.clear();
+    out.reserve(solid + weak.size());
+    std::vector<std::pair<Kmer, uint32_t>> batch;   // prefetched together, then inserted
+    batch.reserve(32);
+    auto insertBatch = [&]() {
+        for (const auto& e : batch) out.put(e.first, e.second);
+        batch.clear();
+    };
+    for (Sealed& s : shards_->sealed) {
+        forEachOf(s, shards_->words, [&](const Kmer& key, uint32_t c) {
+            if (c < cutoff) return;
+            out.prefetch(key);
+            batch.emplace_back(key, c);
+            if (batch.size() == 32) insertBatch();
+        });
+        // Released one shard at a time: the compact table and the counted shards
+        // are never both fully resident.
+        s = Sealed();
+    }
+    insertBatch();
+    for (const weakk::Admitted& a : weak) out.put(a.key, a.count);
+    shards_->sealed.clear();
 
     size_t used = kHistMax + 1;
     while (used > 0 && hist[used - 1] == 0) --used;

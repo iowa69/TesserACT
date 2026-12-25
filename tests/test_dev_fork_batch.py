@@ -51,7 +51,7 @@ def semantic(value):
 
 def same_outputs(x,y,config_fields=()):
     # config_fields: report keys that describe the configuration in force rather than the
-    # assembly (build_v3 T35: repeat_resolution.theta_estimator); compared separately.
+    # assembly (1.4-dev fix35: repeat_resolution.theta_estimator); compared separately.
     for f in ['contigs.fasta','scaffolds.fasta','scaffolds.agp','assembly_graph.gfa','unitigs.fasta']:
         check((x/f).exists()==(y/f).exists(),f+' presence')
         if (x/f).exists(): check((x/f).read_bytes()==(y/f).read_bytes(),f+' bytes')
@@ -84,11 +84,11 @@ check(batch['parent_tesseract_environment']['TESSERACT_OBSERVED_GRAPH_COVERAGE']
 for arm in ['first','last']:
     same_outputs(new,out/arm)
 # explicit_off turns the default-on WEIGHTED_RESOLVER_COVERAGE off: identical assembly on this
-# repeat-free genome, but since build_v3 (T35) report.json names the theta estimator in force.
+# repeat-free genome, but since 1.4-dev (fix35) report.json names the theta estimator in force.
 same_outputs(new,out/'explicit_off',config_fields=[('repeat_resolution','theta_estimator')])
 check(json.loads((out/'explicit_off'/'report.json').read_text())['repeat_resolution']['theta_estimator']=='unweighted'
       and json.loads((new/'report.json').read_text())['repeat_resolution']['theta_estimator']=='weighted',
-      'explicit_off child really ran the unweighted estimator (T35 field)')
+      'explicit_off child really ran the unweighted estimator (fix35 field)')
 for arm in ['first','owned','observed','explicit_off','last']:
     child=json.loads((out/arm/'fork_child.json').read_text())
     check(child['status']=='complete' and child['mode']=='fork-child','child completion provenance')

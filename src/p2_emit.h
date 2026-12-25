@@ -1,5 +1,5 @@
-// Phase 2, wave W1, workstream emit-A (om2/design/EVAL_PLAN_P2.md; design inputs
-// work/backward/FINAL.md R2, R3, F5 and work/backward/finishing/DESIGN.md). Every feature here
+// Phase 2, wave W1, workstream emit-A (EVAL_PLAN_P2.md; design inputs
+// FINAL.md R2, R3, F5 and DESIGN.md). Every feature here
 // is behind its own TESSERACT_P2_* flag, default off; with all of them unset the assembler's
 // four output files are the release's byte for byte, report.json gains only the "p2" block
 // (enabled=0, zero counters), and the counter lines print zeros.
@@ -8,7 +8,7 @@
 //                                      measured and applied inside the paired resolver).
 //   R3  TESSERACT_P2_CIRC=close|verify exact circles. For every record the pair-based call
 //                                      tagged `_circular`, the record's own graph walk is closed
-//                                      the way backward/finishing/scripts/graph_close.py does
+//                                      the way graph_close.py does
 //                                      (self / via / repeat_end), giving the circle without the
 //                                      duplicated (k-1) end or the missing connector bases.
 //                                      `verify` also makes `_circular` a verified claim: the
@@ -16,7 +16,7 @@
 //                                      it is graph-isolated (I), reads span the closed join (J)
 //                                      and few mates near the join leave the record (X) -- the
 //                                      frozen rule of EVAL_PLAN_P2 s7.4. A candidate that fails
-//                                      is written LINEAR and duplicate-free (owner decision D9).
+//                                      is written LINEAR and duplicate-free (decision D9).
 //                                      `close` applies the closure but keeps the release tag rule
 //                                      (EVAL_PLAN_P2 s12 row W1-4 fallback).
 //   F5  TESSERACT_P2_SPIKEIN=1         PhiX174 spike-in screen: a record with >= 90 % of its
@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "circle_lr.h"
 #include "emit_post.h"
 #include "gfa.h"
 #include "graph.h"
@@ -48,6 +49,7 @@ struct EmitConfig {
     bool libGuard = false;          // TESSERACT_P2_LIBGUARD
     CircMode circ = CircMode::Off;  // TESSERACT_P2_CIRC
     bool spikein = false;           // TESSERACT_P2_SPIKEIN
+    int circleLr = 0;               // TESSERACT_CIRCLE_LR: 0 off, 1 act, 2 audit (circle_lr.h)
     bool recordStage() const { return circ != CircMode::Off || spikein; }
     bool any() const { return libGuard || recordStage(); }
 };
@@ -92,6 +94,21 @@ struct ClosureResult {
 // spelling `s` exactly), `g` the final graph. Mirrors graph_close.py decision for decision.
 ClosureResult closeWalk(const std::string& s, const std::vector<uint64_t>& walk, const UnitigGraph& g);
 
+// Every way the final graph closes `walk` (TESSERACT_CIRCLE_LR). The segments reachable from the walk's last
+// segment before its first one must form a closed region: nothing enters or leaves it, it has no cycle and it
+// shares no segment with the walk. Each route through it is one candidate circle.
+struct ClosureRoutes {
+    bool closed = false;
+    struct Route {
+        std::string circle, name;    // name: "<seg><sign>,..." or "self"
+        double depth = 0;            // of its shallowest segment
+        size_t segments = 0;
+    };
+    std::vector<Route> routes;       // deepest first
+    const char* why = "";
+};
+ClosureRoutes closureRoutes(const std::string& s, const std::vector<uint64_t>& walk, const UnitigGraph& g);
+
 // Largest o in [lo, min(hi, |s| - 1)] with prefix(o) == suffix(o); 0 if none (circ_census.py).
 size_t terminalSelfOverlap(const std::string& s, size_t lo = 20, size_t hi = 3000);
 // Largest (k - 1), k in `ladder`, with prefix(k-1) == suffix(k-1) and |s| > 2(k-1); 0 if none.
@@ -114,6 +131,7 @@ struct VerifyBatch {
     // Candidate c tests circle candCircle[c] in place of records[candRecord[c]].
     std::vector<size_t> candRecord;
     std::vector<std::string> candCircle;
+    int k1 = 1;                  // k - 1 of the final graph (the likelihood test's control geometry)
 };
 struct VerifyRunStats {
     size_t readsPlaced = 0;
@@ -121,11 +139,30 @@ struct VerifyRunStats {
     int windowLo = 0, windowHi = 0;   // library window (p0.5 / p99.5 of FR template lengths)
     size_t windowPairs = 0;
 };
+// The likelihood test of each candidate (circle_lr.h), run on the same read placements.
+struct CircleLrCandidate {
+    size_t recordLen = 0;
+    std::vector<std::string> circles;    // starting at the record's first base; circles[0] is the one placed on
+    // results
+    circlelr::AlleleChoice allele;
+    circlelr::Evidence evidence;
+    circlelr::Verdict verdict;
+    size_t ownSites = 0;
+    bool tested = false;                 // false: nothing to calibrate on, today's rule stands
+    bool circular() const { return allele.decided && verdict.circular(); }
+};
+struct CircleLrRun {
+    std::vector<CircleLrCandidate> cand;   // one per VerifyBatch candidate; no circles = not tested
+    circlelr::ErrorModel model;
+    circlelr::SlipCounts slips;
+    circlelr::Background reads, pairs, pairsLost;   // pairsLost: mates placed nowhere counted as elsewhere
+    double cv2 = 0, shallow = 0;           // over-dispersion and 5 % quantile of the control sites
+};
 // One placement pass of every read over the records, each candidate replaced by its
 // half-rotated circle (junction_verify.py with minimap2 replaced by unique 31-mer placement and a
 // gapless local score, match +2 / mismatch -8, standing in for the aligner's soft clipping).
 std::vector<JunctionStats> verifyJunctions(const VerifyBatch& batch, const SequenceStore& reads,
-                                           int threads, VerifyRunStats& run);
+                                           int threads, VerifyRunStats& run, CircleLrRun* lr = nullptr);
 bool passJ(const JunctionStats& j, const VerifyThresholds& t);
 bool passX(const JunctionStats& j, const VerifyThresholds& t);
 
@@ -143,6 +180,7 @@ struct RecordRow {
     bool candidate = false;      // carried `_circular` from the pair call
     ClosureResult closure;
     JunctionStats junction;
+    std::string lr;              // TESSERACT_CIRCLE_LR: the test's evidence, one line; empty = not run
     bool passG = false, passI = false, passJ = false, passX = false;
     std::string verdict;         // verified | failed_<first missing part> | close | spikein | -
     std::string topology;        // circular | linear
@@ -178,10 +216,14 @@ struct RecordStageIn {
     std::vector<int> ladder;
     int threads = 1;
     VerifyThresholds thresholds;
+    // TESSERACT_DEEP_VISIBLE=1: a verified circle is a whole molecule, so it loses its plasmid group
+    // number (`_plas_2_circular` -> `_plas_circular`): nothing else can lie on it.
+    bool ungroupVerified = false;
 };
 struct RecordStageResult {
     std::vector<RecordRow> rows;                // one per written piece, in output order
     std::vector<EditRow> edits;
+    std::string circleLrLibrary;                // calibration line of TESSERACT_CIRCLE_LR
     std::vector<size_t> scaffoldsChanged;       // scaffold sequence or tag changed
     RecordStageStats st;
 };
@@ -192,6 +234,8 @@ RecordStageResult applyRecordStage(RecordStageIn& in);
 
 // Replicon tag with the `_circular` suffix removed or added.
 std::string dropCircular(const std::string& tag);
+// `_plas_<n>...` without the group number; any other tag as it is.
+std::string dropGroup(const std::string& tag);
 
 // Side files (after the caller named the pieces).
 bool writeRepliconsTsv(const std::string& path, const RecordStageResult& r,
@@ -208,6 +252,8 @@ bool writeEditLog(const std::string& path, const std::vector<std::string>& rows,
 // Counter lines, printed on every run (zeros when the flag is off).
 std::string formatLibGuardCounters(const LibGuardStats& s);
 std::string formatCircCounters(const EmitConfig& c, const RecordStageStats& s);
+// "[circle-lr] ..." lines of TESSERACT_CIRCLE_LR: the calibration, then one per candidate; empty when off.
+std::vector<std::string> formatCircleLr(const RecordStageResult& r, const std::vector<EmitPiece>& pieces);
 std::string formatSpikeinCounters(const EmitConfig& c, const RecordStageStats& s);
 // The report.json "p2" object (raw JSON text). With every flag off it holds only enabled=0 and
 // zero counters.

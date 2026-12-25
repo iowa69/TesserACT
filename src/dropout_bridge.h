@@ -1,5 +1,5 @@
 // Bridging facing dead ends across read-coverage dropouts (TESSERACT_DROPOUT_BRIDGE; default
-// OFF in build_v3, ON since 1.4.0 -- src/defaults.h; =0 turns it off; combo2 PKG-BRIDGE).
+// OFF in 1.4-dev, ON since 1.4.0 -- src/defaults.h; =0 turns it off; option package).
 //
 // A de Bruijn graph breaks wherever the reads are too thin for the k-mers to pass the
 // solidity cutoff, even though individual reads still run straight across the thin
@@ -21,12 +21,28 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <string>
+#include <vector>
 
+#include "dropout_single.h"
 #include "graph.h"
 #include "seqio.h"
 
 namespace ts {
+
+// OF: one decided pair, as printed in its "[dropout-single]" line.
+struct SingleDecisionRow {
+    uint32_t unitigA = 0, unitigB = 0;
+    int endA = 0, endB = 0;
+    size_t reads = 0;             // reads of the one fragment that cross
+    size_t inserted = 0, weak = 0;
+    size_t flankWeak = 0;         // flank bases the crossing read contradicts
+    int support = 0;              // other reads leaving a tip that follow the bridge
+    std::string gapBases;         // the inserted bases, a -> b
+    dsingle::Candidate candidate;
+    dsingle::Decision decision;
+};
 
 struct DropoutBridgeStats {
     int k = 0;
@@ -57,17 +73,40 @@ struct DropoutBridgeStats {
     double rssDeltaMb = 0;
     double seconds = 0;
     std::string error;            // non-empty only if the graph failed validate() afterwards
-    bool enabled = false;         // build_v3: false for the idle line a run without the flag prints
+    bool enabled = false;         // 1.4-dev: false for the idle line a run without the flag prints
+    // OF (TESSERACT_DROPOUT_SINGLE; src/dropout_single.h). Zero and empty when the flag is 0; none of
+    // it is part of the counter line.
+    int singleMode = 0;
+    size_t singleCandidates = 0;  // end pairs that exactly one fragment nominates
+    size_t singleApproved = 0;    // of those, the ones the decision joins (mode 2: would join)
+    size_t singleBridged = 0;     // bridges made (mode 1); they are counted in `bridged` too
+    std::vector<dsingle::Junction> singleJunctions;   // the bridges made, for the weak-base marking
+    std::vector<SingleDecisionRow> singleDecisions;   // every decided pair, in the order of the log
+    dsingle::Calibration singleCalibration;
+    // the controls: cuts that one fragment crosses and how many the rule recovers; false one-fragment
+    // nominations between control ends and how many the posterior would join
+    size_t singleControlOnce = 0, singleControlRecovered = 0;
+    size_t singleControlFalse = 0, singleControlFalseJoined = 0;
+    double singleExpectedFalse = 0;   // expected false one-fragment nominations among all dead ends (upper bound)
 };
 
 // Bridges dropouts in `g` in place. `threads` workers scan the reads. `minReads` is the
 // evidence floor (distinct pairs and distinct fragment starts). With `trace`, prints one
 // "[dropoutbridge-join]" line per bridge and one "[dropoutbridge-refused]" line per end
 // pair that reached minReads distinct pairs but was refused.
+//
+// OF (TESSERACT_DROPOUT_SINGLE = 1 decide, 2 audit; default 0): end pairs that exactly ONE fragment
+// nominates are decided by dsingle::decide() on a calibration taken from the same read scan, and
+// every decision is printed as a "[dropout-single] ..." line. Mode 2 prints and changes nothing.
+//
+// One fragment supports one join: while TESSERACT_SINGLE_GUARD or TESSERACT_TIPS acts (1), a fragment that
+// crosses a join already made, or whose mates vouched for one, is no evidence for another. `spent` (may be
+// null) takes the ids of these fragments, for the stages that follow (tip_overlap.h). A bridge that one
+// fragment crosses and TIPS proposes needs SINGLE's tests as well while TESSERACT_SINGLE_GUARD acts.
 DropoutBridgeStats bridgeDropouts(UnitigGraph& g, const SequenceStore& reads, int threads,
-                                  uint32_t minReads, bool trace);
+                                  uint32_t minReads, bool trace, std::set<uint64_t>* spent = nullptr);
 
-// The single "[dropoutbridge] ..." counter line (no trailing newline). build_v3: printed on
+// The single "[dropoutbridge] ..." counter line (no trailing newline). 1.4-dev: printed on
 // every run (OBJECTIVE A2); a run without TESSERACT_DROPOUT_BRIDGE=1 prints the zero line with
 // the trailing field enabled=0.
 std::string formatDropoutBridgeStats(const DropoutBridgeStats& s);

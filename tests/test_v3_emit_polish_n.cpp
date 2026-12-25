@@ -1,4 +1,4 @@
-// G-emit T02: the consensus polisher must not write read bases over scaffold N-runs when
+// emission fix 2: the consensus polisher must not write read bases over scaffold N-runs when
 // TESSERACT_FIX_POLISH_SKIP_N=1 (or the umbrella TESSERACT_FIXES=1) is set.
 //
 // Case A (merge): truth L + X(50) + R, scaffold L + N + R (a gap estimate <= 1 becomes one N,
@@ -22,7 +22,7 @@
 
 #include "polish.h"
 #include "seqio.h"
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 namespace {
 int failures = 0, checks = 0;

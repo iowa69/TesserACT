@@ -1,5 +1,5 @@
 // v1.8 PORT 5.3 and 5.4: TESSERACT_SPADES_TIP_TOPOLOGY and TESSERACT_SPADES_TIP_REQUEUE
-// (review/v18/spades/PORT_SPEC.md; UnitigGraph::removeTipsSpades, src/graph_spades.cpp).
+// (the port specification; UnitigGraph::removeTipsSpades, src/graph_spades.cpp).
 //
 // 5.3 TIP_TOPOLOGY. SPAdes' tip topology: one end dead, and at the other end a sibling on the
 // junction, whatever the number of trunks. removeTips requires exactly one link at the

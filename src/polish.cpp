@@ -162,7 +162,7 @@ PolishStats polishContigs(std::vector<std::string>& contigs, const SequenceStore
     stats.quality.provenanceAvailable = reads.hasOriginalQualities();
     stats.quality.originalBytes = reads.originalQualityBytes();
     const bool qualityEnabled = stats.quality.enabled && stats.quality.provenanceAvailable;
-    // T02: a scaffold N is an adjacency asserted without sequence. A read placed ungapped
+    // fix 2: a scaffold N is an adjacency asserted without sequence. A read placed ungapped
     // across it says nothing about which base, if any, sits there when the gap estimate is
     // wrong -- and joinGap = max(1, gap) writes every gap <= 1 as a single N, which a read
     // overhanging by a few bases can overwrite, turning an unverified join into contiguous

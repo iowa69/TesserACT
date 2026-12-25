@@ -52,7 +52,7 @@ fi
 
 # The package test calls `python`; a system with only python3 still has to run it.
 SHIM=$TMP/shim; mkdir -p "$SHIM"
-# build_v3: decide on the PATH the package test really gets (a `python` elsewhere on the
+# 1.4-dev: decide on the PATH the package test really gets (a `python` elsewhere on the
 # caller's PATH, e.g. a conda base, is not on TPATH and used to leave run_test.sh without one).
 PATH="$P/bin:/usr/bin:/bin" command -v python >/dev/null 2>&1 || ln -s "$(command -v python3)" "$SHIM/python"
 TPATH="$P/bin:$SHIM:/usr/bin:/bin"

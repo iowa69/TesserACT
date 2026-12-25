@@ -9,6 +9,7 @@
 
 #include <sys/stat.h>
 
+#include "rules.h"
 #include "assembler.h"
 #include "defaults.h"
 #include "envflags.h"
@@ -191,20 +192,20 @@ void usage() {
         "  (checks on the reads as sequenced), and -c 1 (keep k-mers seen once).\n"
         "\n"
         "DEFAULTS (1.4.0)\n"
-        "  1.4.0 makes the misassembly-first configuration of the combo3 campaign (F2) the\n"
+        "  1.4.0 makes the misassembly-first configuration of the 1.4 tuning (F2) the\n"
         "  default. Relative to 1.3.0: --tie-ratio 3.0 (was 1.02); the common-prefix walk at\n"
         "  chain ends is 250 bp (was 3000) and starts only from ends whose body reaches the\n"
         "  insert size; the three fallback joins are withdrawn; a lone join candidate needs\n"
         "  pair support; a repeat that supports every destination loses its votes; the\n"
         "  coverage-dropout bridge is on; and the 21 output-changing defect fixes are on\n"
-        "  (TESSERACT_FIXES), among them the carry-read gate (T01) and the revisit guard (T07).\n"
+        "  (TESSERACT_FIXES), among them the carry-read gate (fix 1) and the revisit guard (fix 7).\n"
         "  Every run prints the values in force on one [defaults] line of its log.\n"
-        "  The cost, measured against the campaign's previous best settings (K2) on two fresh\n"
+        "  The cost, measured against the previous best settings (K2) on two fresh\n"
         "  panels: more contigs (+3.3 per isolate on 140 ESKAPEE isolates; +9.7 mean, +3\n"
         "  median on 82 isolates of 28 other species) and a lower NGA50 (geometric mean\n"
-        "  x0.94 and x0.93). The revisit guard (T07) alone costs NGA50 x0.96 on the\n"
+        "  x0.94 and x0.93). The revisit guard (fix 7) alone costs NGA50 x0.96 on the\n"
         "  development panel and removes no extensive misassembly. On a low-coverage library\n"
-        "  the carry-read gate (T01) can cost genome fraction: -2.6 points on one\n"
+        "  the carry-read gate (fix 1) can cost genome fraction: -2.6 points on one\n"
         "  S. maltophilia isolate (k-mer depth 25), where it removed 15 of 18 misassemblies.\n"
         "\n"
         "REPRODUCING 1.3.0\n"
@@ -215,7 +216,7 @@ void usage() {
         "  TESSERACT_GAPFILL_MULTIK=0 TESSERACT_GAPFILL_OVERLAP=0 TESSERACT_GAPFILL_ORIGINAL=0 \\\n"
         "    tesseract-asm --tie-ratio 1.02 ...\n"
         "  One fix alone is turned off with TESSERACT_FIX_<NAME>=0, for example\n"
-        "  TESSERACT_FIX_REVISIT_GUARD=0 (T07) or TESSERACT_FIX_CARRY_READ_GATE=0 (T01).\n"
+        "  TESSERACT_FIX_REVISIT_GUARD=0 (fix 7) or TESSERACT_FIX_CARRY_READ_GATE=0 (fix 1).\n"
         "\n"
         "EXAMPLES\n"
         "  tesseract-asm -1 R1.fq.gz -2 R2.fq.gz -o asm -t 16\n"
@@ -265,6 +266,8 @@ static bool sameFile(const std::string& a, const std::string& b) {
 }
 
 int main(int argc, char** argv) {
+    // One button: the rules of this version act unless the user says otherwise (rules.h).
+    ts::rules::apply();
     // Recorded verbatim so the reports can say what produced them.
     std::string invocation;
     for (int i = 0; i < argc; ++i) {
@@ -473,7 +476,7 @@ int main(int argc, char** argv) {
     // A malformed value (1e9 for an integer, "true" for a switch, -1 for a length) is a
     // hard error here rather than a silent 0 an hour into the run.
     if (env::validateEnvironment(stderr) != 0) return 2;
-    // N9: the gap-flank restore (T03) is only defined together with the polisher's N-skip (T02).
+    // N9: the gap-flank restore (fix 3) is only defined together with the polisher's N-skip (fix 2).
     if (checkFixCoupling(stderr) != 0) return 2;
     // 1.4.0 (RELEASE_PLAN step 3.3): the eight settings whose default changed, as this run
     // resolves them -- defaults, environment and command line, --mode applied -- on every run.
@@ -621,7 +624,7 @@ int main(int argc, char** argv) {
                  st.gcPercent);
 
     if (scaffolded) {
-        // build_v3 (T17 hand-off from G-emit): these rows describe the records contigs.fasta
+        // 1.4-dev (fix 17 hand-off from emission): these rows describe the records contigs.fasta
         // holds -- the scaffolds split at EVERY N-run (report.json scaffold_gaps counts runs of
         // any length) and after the terminal-overlap trim -- not a 10+ N split.
         std::fprintf(stderr,

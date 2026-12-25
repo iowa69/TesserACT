@@ -1128,7 +1128,7 @@ CloseStats runCloseStage(const CloseInputs& in, const CloseOptions& opt, std::ve
         }
         if (j.wrap && (!j.route.sites.empty() || !j.route.exhaustive)) { j.reason = "wrap_not_unique"; continue; }
         // A unique wrap walk through a repeat unitig cannot tell a circle from a segment the same
-        // repeat flanks on both sides (IS-X-IS; MEASURED on S. aureus GCF000010465v1: a 2.5 kb
+        // repeat flanks on both sides (IS-X-IS; MEASURED on one S. aureus genome: a 2.5 kb
         // chromosomal record closed through its flanking 965 bp repeat). The adjacency must be
         // forced by the graph, spanned by fragments, or the walk repeat-free.
         if (j.wrap && !(j.forced || j.spanThread + j.spanPair >= opt.minSpan || !j.route.usesRepeat)) {
@@ -1418,7 +1418,7 @@ CloseStats runCloseStage(const CloseInputs& in, const CloseOptions& opt, std::ve
         const int64_t F = fe - fs;
         // C4 (om2_clonal): a clonal join is sized by the isolate's own walk at the relatives' distance; a fill of
         // another length is another route (typically through a different copy of the element, the exact walk being
-        // blocked by a placed node) and would assert the wrong sequence (MEASURED, dev E. coli GCF051549665v1:
+        // blocked by a placed node) and would assert the wrong sequence (MEASURED, one development E. coli genome:
         // N 2069 = true gap, filled with a 3134 bp route). Such a fill is refused; the sized gap stays.
         if (j.c1 && (j.c1->source == Source::Clonal || j.c1->clonalSized) && !j.wrap &&
             std::llabs(F - j.claimedN) > std::max<int64_t>(300, j.claimedN / 20)) {

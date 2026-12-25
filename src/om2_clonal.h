@@ -101,7 +101,7 @@
 //                                        isolate and a relative (span on the relative within max(10 kb, 5%) + 250 kb of the
 //                                        record length, same direction): a record joined across a site where the relative
 //                                        carries a 43-122 kb island this isolate lacks keeps its end placements (dev Kp
-//                                        GCF001022035v1, CAPWALK on: 2 of 5 relatives lost both ends of a 1.24 Mb record)
+//                                        one Kp genome, CAPWALK on: 2 of 5 relatives lost both ends of a 1.24 Mb record)
 //   TESSERACT_OM2_CLONAL_CAPWALK=0|1     C1's cap rule (a capped layout gap whose walks neither agree nor match the panel
 //                                        gap is broken: cap_break) sizes the gap at the isolated shortest walk instead
 //                                        (cap_walk_c1; read by SeamConfig, needs TESSERACT_OM2_CLONAL=1). Dev Kp round 2:

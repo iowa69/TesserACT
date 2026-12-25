@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "ladder_learn.h"
 #include "defaults.h"
 #include "graph.h"
 #include "libqc.h"
@@ -81,7 +82,7 @@ struct AssemblyOptions {
     // 0.00/1.00 buys one more contiguity win and gives back misassemblies for it, so the
     // knob is set one notch short of its limit rather than at it.
     double linkSupportPerX = 0.02;
-    // Winning branch must beat the runner-up by this. 1.4.0: 3.0 (the combo3 F2 default,
+    // Winning branch must beat the runner-up by this. 1.4.0: 3.0 (the default of the 1.4 tuning,
     // src/defaults.h); 1.3.0 shipped the 1.02 tuned above (--tie-ratio 1.02 restores it).
     double tieRatio = defaults::kDefaultTieRatio;
     double bubbleCoverageLimit = 0.35;   // see UnitigGraph::simplify
@@ -197,9 +198,11 @@ private:
     // Coverage peak of the first k (no carry-over) and that k, used to project how
     // thin the later rungs will be without letting the boost feed back on itself.
     double basePeak_ = 0.0;
+    weakk::ErrorRates weakErrorRates_;   // per base, from the uncorrected reads (weak_kmer.h)
     int baseK_ = 0;
     int finalK_ = 0;   // largest k in the ladder, set before the loop
     // ---- v1.8 WP-G ----
+    ladder::Model ladderModel_;  // TESSERACT_LADDER_LEARN: learned once from the library, used at every rung
     double ecBoundRatio_ = 0.0;   // TESSERACT_SPADES_EC_BOUND: the last accepted fit's bound / reference depth
     // ---- end v1.8 WP-G ----
 

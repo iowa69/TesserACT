@@ -1,6 +1,6 @@
 // Phase 2, emit-B: canonical 31-mer helpers and the two count tables the end-of-run read pass fills.
 //
-// Encoding (identical to the kqa prototype, backward/novel/tools/kqa.cpp, and to forEachMarkerKmer in
+// Encoding (identical to the kqa prototype, kqa.cpp, and to forEachMarkerKmer in
 // organism.h): A=0 C=1 G=2 T=3, the newest base in the low bits, canonical = min(forward, reverse
 // complement); any other character (N, IUPAC) breaks the run. Lower-case bases count as their upper-case
 // base, so a contigs.fasta record with lower-case tips gives the same k-mers as the upper-case record.

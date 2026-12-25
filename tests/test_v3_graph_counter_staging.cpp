@@ -1,8 +1,8 @@
-// T39 (build_v3, G-graph): KmerCounter staging buffers must not grow with T^2.
+// fix 39 (1.4-dev, graph): KmerCounter staging buffers must not grow with T^2.
 //
 // Each counting worker used to stage nShards * 512 k-mers (32 bytes each), with
 // nShards = nextpow2(max(256, 8T)), allocated and touched before the memory guard could
-// run: 16 MiB in total at T=4, 512 MiB at T=64, 2 GiB at T=128. build_v3 caps the shard
+// run: 16 MiB in total at T=4, 512 MiB at T=64, 2 GiB at T=128. 1.4-dev caps the shard
 // count and holds each worker's staging at 4 MiB. Counts do not depend on sharding.
 //
 //  1. Counts at T=64 are identical to T=4 (solid-table digest, histogram, cutoff).

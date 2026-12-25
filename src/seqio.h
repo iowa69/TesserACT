@@ -91,6 +91,10 @@ public:
         return static_cast<int>((word >> ((bit & 31) * 2)) & 3);
     }
 
+    // The bases as packed, two bits each, and the position of a read's first base in them.
+    const uint64_t* packedData() const { return data_.data(); }
+    uint64_t offsetOf(size_t read) const { return offsets_[read]; }
+
     void decode(size_t read, std::string& out) const;
     std::string decode(size_t read) const {
         std::string s;
@@ -112,6 +116,15 @@ public:
     void setBase(size_t read, uint32_t pos, int code);
     // Frees the uncorrected copy (originalBaseAt then returns -1 everywhere).
     void dropOriginals();
+    // TIPS: the copy stays, but only sequencedBaseAt / sequencedQualityAt see it. Every other stage works
+    // as if it had not been kept, so that TIPS cannot change what they decide or mark.
+    void hideOriginals() { originalsHidden_ = originalQualitiesRetained_; }
+    bool originalsHidden() const { return originalsHidden_; }
+
+    // TIPS on a deep library: reads the input files again and keeps, hidden as above, the bases and qualities as
+    // loaded, for a caller that dropped them while memory was short. Qualities are packed (6 bits, above Q62 as Q62).
+    // False (with a line on stderr, and nothing kept) when the files no longer hold the reads of load().
+    bool reloadOriginals(const std::vector<Library>& libs, int threads);
 
     // Marks [from, to) of a read ambiguous so every k-mer spanning it is
     // skipped. The corrector uses this to discard stretches it cannot vouch
@@ -121,8 +134,24 @@ public:
     // grow the ambiguity bitmap, and setBase clears the ambiguity bit for the
     // position it writes. Call it serially, as correctReads does.
     void maskRange(size_t read, uint32_t from, uint32_t to);
+    // Withdraws the ambiguity marks of [from, to): the stored bases count again. Only for a caller
+    // that knows what was marked there before (DeepHold, deep_norm.h). Not thread-safe.
+    void unmaskRange(size_t read, uint32_t from, uint32_t to);
 
     uint32_t maxReadLength() const { return maxLen_; }
+
+    // TESSERACT_POLISH_LOCUS: from this call on, setBase and maskRange remember what they replace,
+    // so asSequenced() can give the read back as loaded. Costs one entry per corrected base and one
+    // per ambiguous input base; the reads themselves are not copied.
+    void rememberInput();
+    // The read as loaded: codes 0..3, -1 for a base ambiguous in the input. As stored when
+    // rememberInput() was not called.
+    // Call sortReplaced() once after the last setBase and before the first asSequenced().
+    void sortReplaced();
+    // Bytes held for this, and their release; asSequenced() then gives the read as stored.
+    size_t rememberedBytes() const { return replacedBases_.capacity() * sizeof(Replaced) + inputAmbiguous_.capacity() * sizeof(uint64_t); }
+    void forgetInput();
+    void asSequenced(size_t read, std::vector<int8_t>& out) const;
 
     // Must be set before load() to have any effect.
     void setQualityTrim(const QualityTrim& qt) { qtrim_ = qt; }
@@ -131,20 +160,37 @@ public:
     // Present only when TESSERACT_POLISH_ORIGINAL_QUALITY was exactly "1"
     // during load(). Input calls/Q retain the existing trimmed coordinates;
     // subsequent EC mutations and masks never change this provenance.
-    bool hasOriginalQualities() const { return originalQualitiesRetained_; }
-    int originalBaseAt(size_t read, uint32_t pos) const {
+    bool hasOriginalQualities() const { return originalQualitiesRetained_ && !originalsHidden_; }
+    int originalBaseAt(size_t read, uint32_t pos) const { return originalsHidden_ ? -1 : sequencedBaseAt(read, pos); }
+    int originalQualityAt(size_t read, uint32_t pos) const { return originalsHidden_ ? -1 : sequencedQualityAt(read, pos); }
+    bool hasSequencedQualities() const { return originalQualitiesRetained_; }
+    int sequencedBaseAt(size_t read, uint32_t pos) const {
         if (!originalQualitiesRetained_) return -1;
         const uint64_t bit = offsets_[read] + pos;
         if ((originalAmbiguous_[bit >> 6] >> (bit & 63)) & 1ULL) return -1;
         return static_cast<int>((originalData_[bit >> 5] >> ((bit & 31) * 2)) & 3);
     }
-    int originalQualityAt(size_t read, uint32_t pos) const {
+    int sequencedQualityAt(size_t read, uint32_t pos) const {
         if (!originalQualitiesRetained_) return -1;
+        if (!packedQualities_.empty()) {
+            const uint64_t at = offsets_[read] + pos;
+            return static_cast<int>((packedQualities_[at / kPerWord] >> (6 * (at % kPerWord))) & 63) - 1;
+        }
         const uint8_t q = originalQualities_[offsets_[read] + pos];
         return q == 255 ? -1 : static_cast<int>(q);
     }
+    // One bit per base: sequenced at kConfidentQ or better. Kept only under TESSERACT_WEAK_KMER, which
+    // measures the error rate of each class on the library itself; the threshold only separates two
+    // classes, it claims nothing about either.
+    static constexpr int kConfidentQ = 30;
+    bool hasConfidence() const { return !confident_.empty(); }
+    bool confidentAt(size_t read, uint32_t pos) const {
+        const uint64_t bit = offsets_[read] + pos;
+        return (confident_[bit >> 6] >> (bit & 63)) & 1ULL;
+    }
     size_t originalQualityBytes() const {
-        return (originalData_.capacity() + originalAmbiguous_.capacity()) * sizeof(uint64_t) + originalQualities_.capacity();
+        return (originalData_.capacity() + originalAmbiguous_.capacity()) * sizeof(uint64_t) + originalQualities_.capacity() +
+               packedQualities_.capacity() * sizeof(uint64_t);
     }
 
 private:
@@ -164,8 +210,17 @@ private:
     std::vector<uint64_t> originalData_;
     std::vector<uint64_t> originalAmbiguous_;
     std::vector<uint8_t> originalQualities_; // numerical Q0..93;255 unavailable
+    static constexpr uint64_t kPerWord = 10;
+    std::vector<uint64_t> packedQualities_;  // instead of the bytes after reloadOriginals(): Q + 1, 0 unavailable
+    bool originalsOnly_ = false;             // a store that load() fills for reloadOriginals()
     bool originalQualitiesRetained_ = false;
+    bool originalsHidden_ = false;
+    std::vector<uint64_t> confident_;   // see confidentAt(); empty without the flag or without qualities
     LoadStats loadStats_;
+    bool rememberInput_ = false;
+    std::vector<uint64_t> inputAmbiguous_;                    // ambiguous positions at rememberInput(), ascending
+    struct Replaced { uint64_t at, change; };                 // position; order of change << 2 | base before it
+    std::vector<Replaced> replacedBases_;
 };
 
 struct MateRescueStats {

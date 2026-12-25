@@ -45,6 +45,11 @@ struct LibGuardStats {
     double frFit = 0;           // frObservations / pairs
     bool outwardEvaluable = false;
     int reason = 0;             // bit 0: outward > 0.50; bit 1: FR fit < 0.25
+    // TESSERACT_DEEP_VISIBLE (deep_norm.h), all 0 when it is off. `pairs` above is what the share was
+    // divided by; these say what the library held.
+    int deepVisible = 0;
+    size_t inputPairs = 0, thinnedPairs = 0;
+    double visibleTail = 1;     // deepNormGuardPairs().tail
 };
 
 namespace libguard {

@@ -1,10 +1,10 @@
-// Environment flags for the build_v3 G-graph defect fixes (T01, T08, T28, T29, T30).
+// Environment flags for the 1.4-dev graph defect fixes (fix 1, fix 8, fix 28, fix 29, fix 30).
 //
-// Rules these helpers enforce, from combo3 triage T16 and OBJECTIVE amendment A2:
+// Rules these helpers enforce, from the 1.4 defect list (fix 16) and OBJECTIVE amendment A2:
 //   * read on every call, never cached in a function-local static, so a library or
 //     multi-configuration driver sees the value in force when the stage runs;
 //   * parsed strictly: an unset variable means "not set"; anything else, the empty string
-//     included (build_v3: the envflags table contract), must be exactly 0 or 1 (or an
+//     included (1.4-dev: the envflags table contract), must be exactly 0 or 1 (or an
 //     integer in [0, 2] for the carry gate), or the process exits with status 2 and names
 //     the variable -- a typo must never silently mean "off";
 //   * every output-changing fix is behind TESSERACT_FIX_<NAME>, and the umbrella
@@ -15,9 +15,9 @@
 // Callers pass the full literal variable name so that the name is present in the binary
 // and the wrappers' `strings -a BIN | grep -qx NAME` guard can find it.
 //
-// build_v3 (integration): folded onto src/envflags.h (T16, G-xcut). Every name is a row of
+// 1.4-dev (integration): folded onto src/envflags.h (fix 16, flag-table). Every name is a row of
 // the flag table; the readers there are strict and per call (a malformed value exits with
-// status 2 naming the variable, the release T16 contract).
+// status 2 naming the variable, the release fix 16 contract).
 #pragma once
 
 #include "defaults.h"

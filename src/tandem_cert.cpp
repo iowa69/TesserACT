@@ -10,6 +10,7 @@
 
 #include "graph.h"
 #include "seqio.h"
+#include "tandem_count.h"
 
 namespace ts {
 namespace tandem {
@@ -495,19 +496,135 @@ std::vector<Locus> findLoci(const UnitigGraph& g) {
     return loci;
 }
 
+double contraryTail(double contrary, double fragments, double noise, double stray, double carried) {
+    const long c = std::max(0L, std::lround(contrary));
+    if (c <= 0) return 1.0;
+    if (!(fragments > 0) || !(noise > 0)) return 0.0;
+    // Plug-in: Poisson with mean noise * fragments.
+    const double m = noise * fragments;
+    double below = 0, term = std::exp(-m);
+    for (long k = 0; k < c; ++k) { below += term; term *= m / static_cast<double>(k + 1); }
+    const double plugIn = std::min(1.0, std::max(0.0, 1.0 - below));
+    if (!(carried > 0)) return plugIn;
+    // Marginal: negative binomial with shape a = stray + 1/2 and odds fragments / (carried + 1).
+    const double a = std::max(0.0, stray) + 0.5, b = carried + 1.0;
+    const double q = fragments / (b + fragments);
+    double logp = a * std::log1p(-q);   // P(X = 0)
+    below = 0;
+    for (long k = 0; k < c; ++k) {
+        below += std::exp(logp);
+        logp += std::log((static_cast<double>(k) + a) / (static_cast<double>(k) + 1.0)) + std::log(q);
+    }
+    const double marginal = std::min(1.0, std::max(0.0, 1.0 - below));
+    return std::min(plugIn, marginal);
+}
+
+namespace {
+Verdict decideOnce(const Evidence& e, const Params& p);
+double pairTail(const std::vector<double>& known, double gain);
+double pairMargin(const PairSpan& s, const std::vector<double>& threads, int best, int over, int N);
+std::vector<double> threadLikelihood(const Evidence& e, const Params& p);
+}
+
 Verdict decide(const Evidence& e, const Params& p) {
-    Verdict v;
+    if (p.count == 2) {
+        // Audit: the decision without the pairs stands; what mode 1 would have decided is carried along.
+        Params off = p, act = p;
+        off.count = 0;
+        act.count = 1;
+        Verdict v = decide(e, off);
+        const Verdict w = decide(e, act);
+        v.pairMargin = w.pairMargin;
+        v.pairFitP = w.pairFitP;
+        v.pairMisfitP = w.pairMisfitP;
+        v.pairBest = w.pairBest;
+        v.byPairs = w.byPairs;
+        v.countedCopies = w.copies;
+        v.countedReason = w.reason;
+        return v;
+    }
+    if (p.count == 1) {
+        // The reads decide as without the lengths. The lengths may certify a count of their own, or refuse this one.
+        Params off = p;
+        off.count = 0;
+        Verdict v = decide(e, off);
+        if (!e.pairs.have) return v;
+        const Verdict w = decideOnce(e, p);
+        const int N = std::max(2, p.maxCopies);
+        const double bar = std::log((1.0 - p.alpha) / p.alpha);
+        const char* refused = nullptr;
+        if (v.copies >= 0) {
+            const double odd = pairTail(e.pairs.freeGainWithoutLoudest, pairFreeGainWithoutLoudest(e.pairs, e.pairs.repeat + v.copies * e.pairs.period));
+            if (odd < kFitP) refused = "pair_lengths_misfit";
+            else if (w.best != v.copies && (w.copies >= 0 || pairMargin(e.pairs, threadLikelihood(e, p), w.best, v.copies, N) >= bar))
+                refused = "pair_lengths_other_count";
+            v.pairMisfitP = odd;
+        }
+        if (!refused && w.copies >= 0) {
+            Verdict out = w;
+            out.contraryCopies = v.contraryCopies;
+            out.contraryReason = v.contraryReason;
+            return out;
+        }
+        v.pairMargin = w.pairMargin;
+        v.pairFitP = w.pairFitP;
+        if (v.copies < 0) v.pairMisfitP = w.pairMisfitP;
+        v.pairBest = w.pairBest;
+        v.byPairs = w.byPairs;
+        if (refused) { v.copies = -1; v.reason = refused; }
+        return v;
+    }
+    if (p.contrary != 2) return decideOnce(e, p);
+    // Audit: the release decision stands; what mode 1 would have decided is carried along.
+    Params release = p, act = p;
+    release.contrary = 0;
+    act.contrary = 1;
+    Verdict v = decideOnce(e, release);
+    const Verdict w = decideOnce(e, act);
+    v.contrary = w.contrary;
+    v.contraryP = w.contraryP;
+    v.contraryCalibrated = w.contraryCalibrated;
+    if (v.reason == std::string("contrary_reads")) { v.contraryCopies = w.copies; v.contraryReason = w.reason; }
+    return v;
+}
+
+namespace {
+// How often a hidden known join shows a gain of at least this much; `known` is not empty.
+double pairTail(const std::vector<double>& known, double gain) {
+    const auto beyond = std::count_if(known.begin(), known.end(), [&](double x) { return x >= gain; });
+    return (1.0 + static_cast<double>(beyond)) / (1.0 + static_cast<double>(known.size()));
+}
+
+// The log odds of `best` over `over`, or with over = -1 the smallest over any other n: each without the pair that
+// speaks loudest for `best`, and at the worst of no local shift of the lengths and PairSpan::shift either way. Over
+// a larger n the lengths stand alone: a copy that the reads of R do not show is what they are asked about. Over a
+// smaller n the reads count too, `threads` being their log likelihoods: they show the body or they do not.
+// 0 with fewer than two pairs: one fragment never decides.
+double pairMargin(const PairSpan& s, const std::vector<double>& threads, int best, int over, int N) {
+    if (s.ae.size() < 2) return 0;
+    const size_t b = static_cast<size_t>(best);
+    double margin = std::numeric_limits<double>::infinity();
+    for (const int shift : {0, s.shift, -s.shift}) {
+        if (shift == 0 && std::isfinite(margin)) break;   // no shift to try
+        const std::vector<double> least = pairOddsWithoutLoudest(s, best, N, shift);
+        for (int n = 0; n <= N; ++n) {
+            if (n == best || (over >= 0 && n != over)) continue;
+            const size_t i = static_cast<size_t>(n);
+            margin = std::min(margin, s.weight * least[i] + (n < best ? threads[b] - threads[i] : 0.0));
+        }
+    }
+    return margin;
+}
+
+// Threads: Poisson counts with a shared gamma rate, the rate integrated out (terms equal for
+// every n dropped).
+std::vector<double> threadLikelihood(const Evidence& e, const Params& p) {
     const int N = std::max(2, p.maxCopies);
-    v.posterior.assign(static_cast<size_t>(N) + 1, 0.0);
-    if (e.threadWindows < p.minWindows || !(e.lambda > 0)) { v.reason = "no_calibration"; return v; }
     const double eta = std::min(0.5, std::max(1e-6, e.noise > 0 ? e.noise : p.noise));
     const double r = std::min(kMaxRateShape, std::max(kMinRateShape, e.rateShape));
     const double scale = e.scale > 0 ? e.scale : 1.0;
     const double beta = r / (scale * e.lambda);
     const double C = e.ab + e.be + e.bb + e.ae;
-
-    // Threads: Poisson counts with a shared gamma rate, the rate integrated out (terms equal for
-    // every n dropped).
     std::vector<double> lt(static_cast<size_t>(N) + 1, 0.0);
     for (int n = 0; n <= N; ++n) {
         const double eab = n >= 1 ? 1.0 : eta;
@@ -517,6 +634,19 @@ Verdict decide(const Evidence& e, const Params& p) {
         lt[static_cast<size_t>(n)] = e.ab * std::log(eab) + e.be * std::log(ebe) + e.bb * std::log(ebb) +
                                      e.ae * std::log(eae) - (r + C) * std::log(beta + eab + ebe + ebb + eae);
     }
+    return lt;
+}
+
+Verdict decideOnce(const Evidence& e, const Params& p) {
+    Verdict v;
+    const int N = std::max(2, p.maxCopies);
+    v.posterior.assign(static_cast<size_t>(N) + 1, 0.0);
+    if (e.threadWindows < p.minWindows || !(e.lambda > 0)) { v.reason = "no_calibration"; return v; }
+    const double eta = std::min(0.5, std::max(1e-6, e.noise > 0 ? e.noise : p.noise));
+    const double r = std::min(kMaxRateShape, std::max(kMinRateShape, e.rateShape));
+    const double scale = e.scale > 0 ? e.scale : 1.0;
+    const double C = e.ab + e.be + e.bb + e.ae;
+    std::vector<double> lt = threadLikelihood(e, p);
     // Depth: the ratio B / R against what n copies show, in units of the library's spread.
     // `obs` is the log ratio relative to one copy.
     std::vector<double> ll = lt;
@@ -535,6 +665,16 @@ Verdict decide(const Evidence& e, const Params& p) {
         const double floor = top - std::log(kDepthOddsCap);
         for (int n = 0; n <= N; ++n) ll[static_cast<size_t>(n)] += std::max(ld[static_cast<size_t>(n)], floor);
     }
+    // TC: the lengths of the pairs that hold the array, as far as they can be trusted here (PairSpan::weight).
+    const bool pairs = p.count != 0 && e.pairs.have;
+    const std::vector<double> readsOnly = lt;
+    if (pairs) {
+        const std::vector<double> lp = pairLogLikelihood(e.pairs, N);
+        for (int n = 0; n <= N; ++n) {
+            ll[static_cast<size_t>(n)] += e.pairs.weight * lp[static_cast<size_t>(n)];
+            lt[static_cast<size_t>(n)] += e.pairs.weight * lp[static_cast<size_t>(n)];
+        }
+    }
     auto normalise = [](const std::vector<double>& l) {
         std::vector<double> out(l.size(), 0.0);
         double top = l[0], sum = 0;
@@ -550,6 +690,15 @@ Verdict decide(const Evidence& e, const Params& p) {
         else if (v.runnerUp < 0 || x > v.pRunnerUp) { v.runnerUp = n; v.pRunnerUp = x; }
     }
     v.pThreads = normalise(lt)[static_cast<size_t>(v.best)];
+
+    if (pairs) {
+        v.pairBest = v.best;
+        v.pairMargin = pairMargin(e.pairs, readsOnly, v.best, -1, N);
+        const int core = e.pairs.repeat + v.best * e.pairs.period;
+        v.pairFitP = pairTail(e.pairs.freeGain, pairFreeGain(e.pairs, core));
+        v.pairMisfitP = pairTail(e.pairs.freeGainWithoutLoudest, pairFreeGainWithoutLoudest(e.pairs, core));
+        v.byPairs = v.best >= 1 && v.pairMargin >= std::log((1.0 - p.alpha) / p.alpha) && v.pairFitP >= kFitP;
+    }
 
     // How well the locus fits what `best` says.
     if (ratio) {
@@ -593,9 +742,38 @@ Verdict decide(const Evidence& e, const Params& p) {
     if (!(v.pBest >= 1.0 - p.alpha)) { v.reason = "posterior_not_decisive"; return v; }
     if (v.best >= N) { v.reason = "copy_number_at_bound"; return v; }
     if (v.best > p.maxCertified) { v.reason = "copies_above_limit"; return v; }
+    if (pairs && v.pairMisfitP < kFitP) { v.reason = "pair_lengths_misfit"; return v; }
     if (!(v.pThreads >= kThreadFloor)) { v.reason = "depth_carried"; return v; }
     const double contrary = v.best == 0 ? e.ab + e.be + e.bb : v.best == 1 ? e.bb + e.ae : e.ae;
-    if (contrary > std::min(static_cast<double>(kMaxContrary), std::floor(eta * C))) { v.reason = "contrary_reads"; return v; }
+    bool contraryRefused = contrary > std::min(static_cast<double>(kMaxContrary), std::floor(eta * C));
+    if (p.contrary != 0) {
+        // CT (TESSERACT_TANDEM_CONTRARY). The release allowance floor(eta * C) is 0 below 1 / eta
+        // classified fragments (250 to 1000 at the exposures libraries show), so one stray fragment
+        // always vetoed. Mode 1 asks instead how often noise alone shows this many, with the
+        // uncertainty of eta. Only an exposure calibrated on this library, with its counts and on
+        // enough control windows, is used; otherwise the release allowance stands.
+        v.contrary = contrary;
+        v.contraryCalibrated = e.noise > 0 && e.noiseCarried > 0 && e.haveNear && e.nearWindows >= p.minWindows;
+        v.contraryP = contraryTail(contrary, C, eta, e.noiseStray, e.noiseCarried);
+        if (p.contrary == 1 && v.contraryCalibrated)
+            contraryRefused = contrary > static_cast<double>(kMaxContrary) || !(v.contraryP >= p.alpha);
+    }
+    if (contraryRefused) { v.reason = "contrary_reads"; return v; }
+    if (pairs) {
+        // TC: here the lengths certify or nobody does; what the reads decide alone, decide() has asked them.
+        if (!v.byPairs) { v.reason = "pair_lengths_not_decisive"; return v; }
+        // A fragment can be read across R and hold the array as well, so the two counts are not added.
+        const double held = std::max(e.ab + e.be, static_cast<double>(e.pairs.ae.size()));
+        if (e.ab < kMinAttachSide || e.be < kMinAttachSide || held < kMinAttach || (v.best >= 2 && e.bb < 1)) { v.reason = "thin_evidence"; return v; }
+        // The depth ratio and the variant census ask whether R or B hides a further copy; the lengths have excluded
+        // that, and R and B may well occur elsewhere in the genome. They do not exclude that a written copy of R is
+        // in truth the variant. Then the exact reads of that copy are missing: on one side, or on both.
+        if (v.totalP < kFitP) { v.reason = "thread_total_misfit"; return v; }
+        if (v.balanceP < kFitP) { v.reason = "thread_balance_misfit"; return v; }
+        v.copies = v.best;
+        v.reason = "certified_by_pairs";
+        return v;
+    }
     const bool attached = v.best == 0 ? e.ae >= kMinAttach
                                       : e.ab >= kMinAttachSide && e.be >= kMinAttachSide && e.ab + e.be >= kMinAttach &&
                                         (v.best < 2 || e.bb >= 1);
@@ -611,6 +789,7 @@ Verdict decide(const Evidence& e, const Params& p) {
     v.reason = "certified";
     return v;
 }
+}  // namespace
 
 void Table::index() {
     byRepeat_.clear();
@@ -731,6 +910,10 @@ Table build(const UnitigGraph& g, const SequenceStore& reads, const std::vector<
     std::vector<NearCounts> nearCounts;
     scanReads(g, reads, pats, flanks, seedLen, nearPats, nearSeedLen, threads, counts, classes, nearCounts);
 
+    std::vector<PairSpan> spans;   // TC
+    SpanLibrary spanLibrary;
+    if (params.count != 0) spanLibrary = collectSpans(g, reads, loci, singleCopy, theta, threads, spans);
+
     auto sumOf = [&](size_t first, size_t n) {
         uint64_t s = 0;
         for (size_t j = 0; j < n; ++j) s += counts[first + j];
@@ -785,6 +968,8 @@ Table build(const UnitigGraph& g, const SequenceStore& reads, const std::vector<
             e.haveNear = windows >= static_cast<size_t>(params.minWindows);
             e.nearP = (1.0 + static_cast<double>(atLeast)) / (1.0 + static_cast<double>(windows));
             if (carried > 0) e.noise = (static_cast<double>(stray) + 0.5) / (static_cast<double>(carried) + 1.0);
+            e.noiseCarried = static_cast<double>(carried);   // CT: the counts behind the estimate
+            e.noiseStray = static_cast<double>(stray);
             if (exactAll > 0) e.nearRate = (static_cast<double>(nearAll) + 0.5) / (static_cast<double>(exactAll) + 1.0);
         }
 
@@ -830,6 +1015,10 @@ Table build(const UnitigGraph& g, const SequenceStore& reads, const std::vector<
             }
         }
 
+        if (params.count != 0) {
+            calibrateSpan(spanLibrary, e.scale, params.alpha, std::max(params.minWindows, kMinSpanJoins), spans[i]);
+            e.pairs = std::move(spans[i]);
+        }
         res.verdict = decide(e, params);
         table.loci.push_back(std::move(res));
     }

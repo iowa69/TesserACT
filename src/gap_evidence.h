@@ -17,7 +17,7 @@ std::set<std::pair<uint64_t, uint64_t>> nominateOrientedGapJoins(
     const UnitigGraph& graph, const SequenceStore& reads, size_t maxDistToTip,
     int probeK, uint32_t minVotes, size_t* votedOut = nullptr);
 
-// What the gap-close nominator did on one call (T08/T15 counters).
+// What the gap-close nominator did on one call (fix 8/fix 15 counters).
 struct GapNominatorStats {
     int fix = 0;                 // TESSERACT_FIX_GAP_NOMINATOR level in force
     int oriented = 0;            // 1 when TESSERACT_GAP_ORIENTED=1 routed the call
@@ -30,7 +30,7 @@ struct GapNominatorStats {
 
 // The paired-read nominator the gap closer calls (defined in assembler.cpp). Routes to
 // nominateOrientedGapJoins when TESSERACT_GAP_ORIENTED=1; otherwise runs the legacy walk,
-// corrected by TESSERACT_FIX_GAP_NOMINATOR=1 (T08; default off).
+// corrected by TESSERACT_FIX_GAP_NOMINATOR=1 (fix 8; default off).
 // `threads` workers scan the read pairs (A1); the result and the counters do not depend on it.
 std::set<std::pair<uint64_t, uint64_t>> nominateGapJoins(
     const UnitigGraph& g, const SequenceStore& reads, size_t maxDistToTip, int probeK,

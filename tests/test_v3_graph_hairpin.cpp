@@ -1,6 +1,6 @@
-// T28 (build_v3, G-graph): mergeInto and hairpin links; TESSERACT_FIX_HAIRPIN_KEEP.
+// fix 28 (1.4-dev, graph): mergeInto and hairpin links; TESSERACT_FIX_HAIRPIN_KEEP.
 //
-// Ported from the T28 verification test (combo3/verify/T28). A unitig end whose terminal
+// Ported from the fix 28 verification test (its own test case). A unitig end whose terminal
 // (k-1)-mer is a reverse-complement palindrome carries a hairpin link to itself. When
 // compaction absorbs the node that carries it, the release drops the hairpin; when the
 // carrier absorbs its neighbour instead, the hairpin survives. So node numbering decides

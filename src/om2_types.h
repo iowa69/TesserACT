@@ -8,7 +8,7 @@
 // Nothing in this header does anything by itself. Every om2 code path is reached only when
 // a TESSERACT_OM2_* flag is set, so with the flags unset the release output is unchanged.
 //
-// Interface change log: om2/design/INTERFACE_CHANGES.md (C1 appended Source::LayoutButt1,
+// Interface change log: INTERFACE_CHANGES.md (C1 appended Source::LayoutButt1,
 // the layout's 1-N butt, which the frozen list had folded into Source::Layout).
 #pragma once
 
@@ -115,7 +115,7 @@ struct Ledger {
     Ledger() { for (int64_t& x : rotateOffset) x = -1; }
 };
 
-// ---- integration additions (build_om2; logged in om2/design/INTERFACE_CHANGES.md) --------------
+// ---- integration additions (model code; logged in INTERFACE_CHANGES.md) --------------
 
 // The ledger row behind one N-run of a set of records: C1 locates its junctions in any record set
 // (graph-unique anchors, far probes, then the exact 32-bp flanks), and hands that location to C2

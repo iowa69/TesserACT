@@ -1,5 +1,5 @@
 // v1.8, package WP-G part A: randomized checks of the SPAdes-port graph rules on graphs made
-// by UnitigGraph::build() (review/v18/spades/PORT_SPEC.md 5.1-5.8; src/graph_spades.cpp).
+// by UnitigGraph::build() (the port specification 5.1-5.8; src/graph_spades.cpp).
 //
 // The unit tests fix each rule's decision on a graph built for it. This one checks what must
 // hold on ANY graph, over a few hundred de Bruijn graphs with repeats (junctions with several

@@ -1,4 +1,4 @@
-// TesserACT v1.8, TESSERACT_SPADES_EC_BOUND (review/v18/spades/PORT_SPEC.md 5.9): the
+// TesserACT v1.8, TESSERACT_SPADES_EC_BOUND (the port specification 5.9): the
 // erroneous-connection bound fitted from a reads-only k-mer histogram, with the guard SPAdes
 // does not have.
 //

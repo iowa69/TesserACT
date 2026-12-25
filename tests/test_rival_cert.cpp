@@ -1,6 +1,6 @@
 // R2 LR (TESSERACT_LOOP_RIVAL) and CR (TESSERACT_CHAIN_RIVAL): the rival certificates,
 // src/rival_cert.{h,cpp}. The statistics and the decisions, on hand-made fragments and on the
-// evidence measured at the loci the rules were built on (review/v18/fast/r2).
+// evidence measured at the loci the rules were built on.
 //
 // LR  wrap fragments: isWrap(), wrapCount(), the virtual junction of the controls, the noise count;
 //     decideLoop(): a single-copy body of 527 bp behind a 511 bp loop with no wrap fragment is

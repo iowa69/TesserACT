@@ -1,4 +1,4 @@
-// v1.8 PORT 5.8: TESSERACT_SPADES_UNITS (review/v18/spades/PORT_SPEC.md section 3 and 5.8;
+// v1.8 PORT 5.8: TESSERACT_SPADES_UNITS (the port specification section 3 and 5.8;
 // UnitigGraph::spadesLengthBound, src/graph_spades.cpp, and the bounds in
 // UnitigGraph::simplifyRun, src/graph.cpp).
 //
@@ -6,7 +6,7 @@
 // integer and rounds the scaled bound half up. With the flag the tip, connection and isolated
 // length bounds of simplify() are SPAdes' bounds: bound in k-mers + (k - 1) bases.
 //
-//   1. spadesLengthBound: k = 99, RL = 151 gives 263 (not 264); the values of PORT_SPEC
+//   1. spadesLengthBound: k = 99, RL = 151 gives 263 (not 264); the values of the port specification
 //      section 3 at k = 127, RL = 301 (441, 1260, connection 1259).
 //   2. A tip of exactly the bound in k-mers is clipped and one more is not (k = 21, RL = 100:
 //      100 k-mers = 120 bases; and k = 99, RL = 151: 263 k-mers = 361 bases). Without the flag

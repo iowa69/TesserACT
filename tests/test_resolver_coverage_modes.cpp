@@ -41,7 +41,7 @@ int main(){
     check(selected(stress,"1","1")==18,"eligible experiment has explicit precedence");
     check(selected(stress,"1","0")==2,"zero eligible flag leaves all-node selection");
     // Only the literals 0 and 1 are accepted. 1.3.0 read "true" as off for the eligible
-    // flag and as on for the all-node flag; since build_v3 both are a hard error (exit 2).
+    // flag and as on for the all-node flag; since 1.4-dev both are a hard error (exit 2).
     for(const char* bad:{"true","2",""}){
         check(exitsWithEnvError("TESSERACT_WEIGHTED_ELIGIBLE_COVERAGE",[&]{selected(stress,"1",bad);}),"eligible flag rejects anything but 0/1");
         check(exitsWithEnvError("TESSERACT_WEIGHTED_RESOLVER_COVERAGE",[&]{selected(stress,bad,nullptr);}),"all-node flag rejects anything but 0/1");

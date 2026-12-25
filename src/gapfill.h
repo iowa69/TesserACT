@@ -24,6 +24,7 @@
 namespace ts {
 
 struct GapFillThreadContext;   // src/gapfill_thread.h
+namespace fillcheck { struct Context; }   // src/fill_check.h
 
 struct GapFillStats {
     size_t gapsSeen = 0;
@@ -32,7 +33,7 @@ struct GapFillStats {
     size_t gapsNoPath = 0;         // nothing spanned it
     size_t gapsThinPool = 0;       // too few (or absurdly many) reads recruited
     size_t gapsOutOfBudget = 0;    // search gave up before exhausting the space
-    // T09: the search that decided a gap stopped at the expansion budget while branches
+    // fix 9: the search that decided a gap stopped at the expansion budget while branches
     // were still unexplored, so its solution set is a prefix of the space, not the space.
     // Counted on every run; TESSERACT_FIX_GAPFILL_STRICT_BUDGET=1 refuses such closures.
     bool strictBudget = false;
@@ -41,10 +42,10 @@ struct GapFillStats {
     size_t gapsTruncatedRefused = 0;   // closures withheld by the strict flag
     size_t gapsCapped = 0;             // release-anchor deciding search stopped at kMaxSolutions
     size_t gapsCappedAccepted = 0;     // closures accepted from a capped search (measured only)
-    size_t searches = 0;               // walks run, all floors and anchors (T38: no repeated floor)
+    size_t searches = 0;               // walks run, all floors and anchors (fix 38: no repeated floor)
     size_t seedBelowFloor = 0;     // left anchor absent from the local pool
     size_t targetBelowFloor = 0;   // right anchor absent from the local pool
-    // T11: TESSERACT_FIX_GAPFILL_BACKOFF=<B>. Tried only where the release anchors left a
+    // fix 11: TESSERACT_FIX_GAPFILL_BACKOFF=<B>. Tried only where the release anchors left a
     // gap open and an anchor sat below the floor; every release closure is unchanged.
     int backoff = 0;                   // B in bases, 0 = off
     size_t seedBackedOff = 0;          // gaps where a moved left anchor was tried
@@ -53,7 +54,7 @@ struct GapFillStats {
     size_t closedAfterBackoff = 0;     // closures that needed a moved anchor
     size_t trimmedBp = 0;              // flank-tip bases re-spelled by those closures
     size_t backoffCancelled = 0;       // back-off closures dropped for overlapping a neighbour
-    // T27: TESSERACT_FIX_GAPFILL_SKIP_INPUT_N=1. A read that carried a non-ACGT base in the
+    // fix 27: TESSERACT_FIX_GAPFILL_SKIP_INPUT_N=1. A read that carried a non-ACGT base in the
     // input is read with its N positions skipped instead of as 'A'.
     bool skipInputN = false;
     bool inputNProvenance = false;     // the caller supplied which reads had an input N
@@ -91,11 +92,14 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
 // same, with the assembly's k and its single-copy control windows, which calibrate the thread
 // word floor and the dominance audit. With both flags unset `threadCtx` is never read, and
 // with it null the two rules run on their priors.
+// `check` (TESSERACT_WEAK_KMER; src/fill_check.h): withdraws a closure that contradicts bases the
+// graph had already assembled at the gap; null or mode 0 = no check.
 GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& reads,
                        int threads, int k, int flank,
                        const std::vector<uint8_t>* inputAmbiguousReads,
                        const std::vector<uint8_t>* allow, size_t* blocked,
-                       const GapFillThreadContext* threadCtx);
+                       const GapFillThreadContext* threadCtx,
+                       const fillcheck::Context* check = nullptr);
 
 // One entry per read, nonzero where the read has any ambiguous position. Called right after
 // loading and before read correction, the ambiguity bits are exactly the input Ns: the
@@ -106,17 +110,17 @@ std::vector<uint8_t> readsWithInputAmbiguity(const SequenceStore& reads, int thr
 // does not execute, so its counter lines are still printed.
 GapFillStats gapFillIdleStats();
 
-// The always-on counter lines of the G-emit gap-filler fixes ([gapfill-budget] T09,
-// [gapfill-backoff] T11, [gapfill-inputn] T27), zeros included.
+// The always-on counter lines of the emission gap-filler fixes ([gapfill-budget] fix 9,
+// [gapfill-backoff] fix 11, [gapfill-inputn] fix 27), zeros included.
 void logGapFillCounters(const GapFillStats& s);
 
-// Internal to closeGaps (the T11 back-off), exposed for tests (build_v3: the campaign
-// package's PKG-GAP test drives it). One gap's closure: the stretch [repStart, repStart +
+// Internal to closeGaps (the fix 11 back-off), exposed for tests (1.4-dev: the campaign
+// package's own test drives it). One gap's closure: the stretch [repStart, repStart +
 // repLen) of `contig` it replaces, in gap order (contig, then position). Walking each contig
 // left to right, a closure's stretch must end at or before the next closure's seed k-mer
 // starts (repStart - k). A back-off closure that breaks this is dropped (closed = false) --
 // the later one when both are -- and release closures never are. Returns the number dropped.
-// The rule is the package's, kept verbatim by G-emit.
+// The rule is the package's, kept verbatim by emission.
 struct GapClosure {
     uint32_t contig = 0;
     uint32_t repStart = 0;

@@ -311,7 +311,7 @@ Decision SeamContext::judge(const JudgeRequest& rq) {
     if (contra && X.pairCall < 0) J.verdict = Verdict::ContraPairsOk;
     // Pairs veto a junction only where the graph connects its flanks. At a SILENT junction the
     // flanks are graph dead ends, most often a coverage dropout, and a dropout starves the
-    // crossing count too: on dev E. coli GCF013376575v1 (insert 186 +- 115) the pilot rule
+    // crossing count too: on one development E. coli genome (insert 186 +- 115) the pilot rule
     // denied 55 seams, 53 SILENT and all 53 truly adjacent, while the 6 true deletions were
     // all graph-connected (PASS_WALK / RESIZE / BREAK). Silence is not a veto.
     if (!contra && X.pairCall > 0 &&
@@ -601,7 +601,7 @@ void SeamContext::recordResolverGaps(const std::vector<std::string>& pieces) {
 }
 
 int SeamContext::probeScore(const std::string& sq, long a, long b, uint32_t id, char orient) const {
-    // A probe counts when it occurs within +-150 bp of where the junction puts it (T03 restores
+    // A probe counts when it occurs within +-150 bp of where the junction puts it (fix 3 restores
     // up to k-1 bases next to a resolver gap after closeGaps, shifting everything by that much).
     const long kTol = 150;
     const long n = static_cast<long>(sq.size());

@@ -1,8 +1,8 @@
-// T20 (build_v3 G-resolve): the scaffold gap of a join was the estimate of whichever port has
+// fix 20 (1.4-dev resolver): the scaffold gap of a join was the estimate of whichever port has
 // the lower index (the median over ITS members' pairs to the partner's ENTRY unitig), so the
 // N-run changed with node numbering; forced insert bounds without a fitted mean
 // (TESSERACT_QC_INSERT, fewer than 1000 same-unitig pairs) estimated every gap from mean = 0;
-// and (with T03, test_v3_resolve_gapflank) an estimate <= 0 without a verified overlap was
+// and (with fix 3, test_v3_resolve_gapflank) an estimate <= 0 without a verified overlap was
 // written as a 1-N adjacency claim.
 //
 // P: A | gap | B1 (a short entry unitig) -> B2, the same reads under two node numberings.
@@ -16,7 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 using namespace v3r;
 
@@ -178,5 +178,5 @@ int main() {
                "Q fixed: forced bounds without a fitted mean -> scaffolding skipped and counted");
     }
     releaseDefaults();
-    return finish("test_v3_resolve_gapest (T20)");
+    return finish("test_v3_resolve_gapest (fix 20)");
 }

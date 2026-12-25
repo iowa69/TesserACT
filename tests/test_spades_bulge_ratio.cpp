@@ -1,11 +1,11 @@
-// v1.8 PORT 5.2: TESSERACT_SPADES_BULGE_RATIO (review/v18/spades/PORT_SPEC.md).
+// v1.8 PORT 5.2: TESSERACT_SPADES_BULGE_RATIO (the port specification).
 //
 // SPAdes' bulge rule with a one-unitig alternative (UnitigGraph::removeBulgesSpades,
 // src/graph_spades.cpp): B goes iff a parallel unitig A of nearly the same length exists and
 // cov(B) <= ratio * cov(A). Purely relative -- the absolute cap popBubbles applies is not
 // consulted -- with TesserACT's 0.95 identity guard kept, lowest coverage first, and junctions
-// with extra trunks or exits qualifying. The ratio is a parameter (PORT_SPEC proposes 0.5,
-// PLAN says no more than 0.2 on sample 64); the tests fix the mechanism, not the value.
+// with extra trunks or exits qualifying. The ratio is a parameter (the port specification proposes 0.5,
+// PLAN says no more than 0.2 on E. coli library 2); the tests fix the mechanism, not the value.
 //
 //   1. A bubble between a two-trunk junction and a two-exit junction, sides 60x and 20x:
 //      popped, and the flanks stay branch points. popBubbles never pops it.

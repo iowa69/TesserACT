@@ -1,9 +1,9 @@
-// T16 (build_v3, group G-xcut), phase 3: after the call-site retrofit every TESSERACT_* flag
+// fix 16 (1.4-dev, group flag-table), phase 3: after the call-site retrofit every TESSERACT_* flag
 // is read through the strict readers, per call, and never cached.
 //
 // 1. Strict source scan (tests/env_scan.h): no raw getenv outside envflags.cpp, no static
 //    caches a flag value, every registered flag is read.
-// 2. End to end through the real PairedResolver on the T16 fallback fixture (chain end
+// 2. End to end through the real PairedResolver on the fix 16 fallback fixture (chain end
 //    A -> repeat R -> {C, D}, no linking pairs, so TESSERACT_MIN_FALLBACK_DEST decides whether
 //    A and C are joined):
 //      - valid values give the release results;
@@ -44,7 +44,7 @@ void clearTesseractEnvironment() {
     for (const std::string& n : names) ::unsetenv(n.c_str());
 }
 
-// ---- 2. no caching, end to end through the real resolver (T16 fixture) ----------------------
+// ---- 2. no caching, end to end through the real resolver (fix 16 fixture) ----------------------
 
 std::string dna(size_t n, unsigned seed) {
     std::mt19937 r(seed);
@@ -144,7 +144,7 @@ void resolverNoCaching() {
     ::setenv("TESSERACT_REQUIRE_SUPPORT_SINGLE", "0", 1);
     ::setenv("TESSERACT_EXCLUDE_SHARED_REPEAT_SUPPORT", "0", 1);
 
-    // Valid values give the release results (repro_output.txt, verify/T16). Unset is the
+    // Valid values give the release results (recorded before the change). Unset is the
     // default: 0 (fallbacks on) in 1.3.0, 1000000000 (fallbacks withdrawn) since 1.4.0.
     struct V { const char* value; bool joined; long long shortDest; };
     for (const V& v : std::vector<V>{{nullptr, false, 4}, {"0", true, 0}, {"250", true, 0},

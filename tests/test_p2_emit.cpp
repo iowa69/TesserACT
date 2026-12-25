@@ -295,7 +295,7 @@ void testRecordStage() {
         paths[1].oriented = {fwd(0)}; paths[1].gaps = {0};
         paths[2].oriented = {fwd(2)}; paths[2].gaps = {0};
     };
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 5; ++mode) {   // 3, 4: verify with and without reads, TESSERACT_DEEP_VISIBLE
         std::vector<ts::EmitPiece> pieces;
         std::vector<std::string> scaf, tags;
         std::vector<ts::GfaPath> paths;
@@ -309,20 +309,24 @@ void testRecordStage() {
         in.scaffoldPaths = &paths;
         in.graph = &g;
         const ts::SequenceStore none;
-        in.reads = mode == 1 ? &none : &reads;   // mode 1: no reads, so J cannot pass
+        in.reads = mode == 1 || mode == 4 ? &none : &reads;   // modes 1, 4: no reads, so J cannot pass
         in.ladder = {21, 31};
         in.threads = 2;
+        in.ungroupVerified = mode > 2;
         const ts::p2::RecordStageResult r = ts::p2::applyRecordStage(in);
         const std::string closed = A.substr(0, A.size() - K1);
-        const std::string label = mode == 0 ? "verify" : mode == 1 ? "verify, no reads" : "close";
+        const std::string label = mode == 0 ? "verify" : mode == 1 ? "verify, no reads" : mode == 2 ? "close" : mode == 3 ? "verify, ungroup" : "verify, ungroup, no reads";
         check(pieces[2].tag == "_spikein" && pieces[2].seq == phixRec && tags[2] == "_spikein",
               "F5 (" + label + "): the phiX record is labelled _spikein, bases untouched, never _plas/_circular");
         check(r.st.candidates == 1, "R3 (" + label + "): the spike-in is no circle candidate");
         check(pieces[1].seq == closed && scaf[1] == closed && pieces[1].objEnd == closed.size(),
               "R3 (" + label + "): the record and its scaffold lose the duplicated end");
-        if (mode == 1) {
+        if (mode == 1 || mode == 4) {
             check(pieces[1].tag == "_plas_1" && tags[1] == "_plas_1" && r.st.writtenLinear == 1,
                   "R3 (verify, no reads): unverified -> written linear, duplicate-free (D9)");
+        } else if (mode == 3) {
+            check(pieces[1].tag == "_plas_circular" && tags[1] == "_plas_circular" && r.st.writtenCircular == 1,
+                  "R3 (verify, ungroup): a verified circle is a molecule of its own");
         } else {
             check(pieces[1].tag == "_plas_1_circular" && tags[1] == "_plas_1_circular" && r.st.writtenCircular == 1,
                   "R3 (" + label + "): the circle keeps its _circular claim");
@@ -332,7 +336,7 @@ void testRecordStage() {
             if (e.operation.rfind("trim_end", 0) == 0 && e.bases == K1 && e.start == closed.size()) ++trims;
             if (e.operation.rfind("rename", 0) == 0) ++renames;
         }
-        check(trims == 1 && renames == (mode == 1 ? 2u : 1u), "R3/F5 (" + label + "): every edit is logged");
+        check(trims == 1 && renames == (mode == 1 || mode > 2 ? 2u : 1u), "R3/F5 (" + label + "): every edit is logged");
         check(pieces[0].seq == chr && pieces[0].tag == "_chr", "R3/F5 (" + label + "): other records untouched");
         const std::vector<size_t> want = {1, 2};
         check(r.scaffoldsChanged == want, "R3/F5 (" + label + "): the changed scaffolds are listed");
@@ -360,6 +364,23 @@ void testReportFlagsOff() {
           "counter lines print with enabled=0");
 }
 
+void testDeepVisibleReport() {
+    check(ts::p2::dropGroup("_plas_12_circular") == "_plas_circular" && ts::p2::dropGroup("_plas_3") == "_plas" &&
+              ts::p2::dropGroup("_plas_circular") == "_plas_circular" && ts::p2::dropGroup("_chr_circular") == "_chr_circular" &&
+              ts::p2::dropGroup("_plas_") == "_plas_" && ts::p2::dropGroup("") == "", "dropGroup: the number goes, nothing else");
+    ts::LibGuardStats lg;
+    lg.enabled = true; lg.pairs = 1000; lg.frObservations = 900;
+    ts::libguard::decide(lg);
+    const std::string off = ts::p2::reportJson({}, lg, nullptr, nullptr);
+    check(off.find("deep_visible") == std::string::npos, "report: nothing new without the flag");
+    lg.deepVisible = 1; lg.inputPairs = 5000; lg.thinnedPairs = 4000; lg.visibleTail = 1e-9;
+    const std::string on = ts::p2::reportJson({}, lg, nullptr, nullptr);
+    check(on.find("\"deep_visible\": {\"mode\": 1, \"input_pairs\": 5000, \"thinned_pairs\": 4000, \"visible_pairs\": 1000, "
+                  "\"tail\": 1e-09, \"pairs_are\": \"visible\"}") != std::string::npos, "report: which pairs the share is over");
+    lg.pairs = 5000;
+    check(ts::p2::reportJson({}, lg, nullptr, nullptr).find("\"pairs_are\": \"input\"") != std::string::npos, "report: every pair without proof");
+}
+
 void testConfig() {
     unsetenv("TESSERACT_P2_LIBGUARD"); unsetenv("TESSERACT_P2_CIRC"); unsetenv("TESSERACT_P2_SPIKEIN");
     check(!ts::p2::readConfig().any(), "config: every emit-A flag is off when unset");
@@ -384,6 +405,7 @@ int main() {
     testVerify();
     testRecordStage();
     testReportFlagsOff();
+    testDeepVisibleReport();
     testConfig();
     std::printf("test_p2_emit: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -98,7 +98,7 @@ struct CloseInputs {
     std::string modelPath;             // the loaded organism model, for the sidecar md5 pins
     int threads = 1;
     bool verbose = false;
-    // Integration (build_om2), all optional; null reproduces the standalone component.
+    // Integration (model code), all optional; null reproduces the standalone component.
     //   c1      C1's junction ledger. An N-run C1 recorded is not recorded again: its C1 row takes
     //           C2's fill (in the row's own orientation), allocation labels, contig-grade flag and
     //           closeGaps decision, and C1's verdict gates the bridge (see om2_close.cpp step 6).

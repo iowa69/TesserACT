@@ -26,7 +26,7 @@ struct QualityPolishStats {
     size_t belowDepth = 0, oneOrientation = 0, belowPosterior = 0, tied = 0, overflow = 0;
 };
 
-// T02 (TESSERACT_FIX_POLISH_SKIP_N): what the pass did, or would have done, to scaffold
+// fix 2 (TESSERACT_FIX_POLISH_SKIP_N): what the pass did, or would have done, to scaffold
 // N-runs. Computed on every call whether or not the fix is on.
 struct PolishNStats {
     bool skipN = false;

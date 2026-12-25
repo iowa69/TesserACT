@@ -44,7 +44,7 @@
 //   control       S and PP expected at the local read depth from the run's own read-length and
 //                 fragment-length distributions
 //
-// Verdicts (starting values of PLAN section 3 and review/v18/patterns/DECISION_MATRIX.md JOIN.0,
+// Verdicts (starting values of PLAN section 3 and DECISION_MATRIX.md JOIN.0,
 // all in Thresholds below; to be calibrated):
 //
 //   REFUTED     min(PA, AP) >= 3 and PP <= max(1, 0.12 x (PA + AP))                 (veto), or

@@ -428,11 +428,18 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
     std::vector<uint64_t>().swap(originalData_);
     std::vector<uint64_t>().swap(originalAmbiguous_);
     std::vector<uint8_t>().swap(originalQualities_);
+    std::vector<uint64_t>().swap(packedQualities_);
     originalQualitiesRetained_ = false;
+    originalsHidden_ = false;
+    std::vector<uint64_t>().swap(confident_);
+    const bool wantConfidence = !originalsOnly_ && env::integer("TESSERACT_WEAK_KMER", 0) > 0;
+    std::atomic<bool> qualitiesSeen{false};
     loadStats_ = LoadStats();
     // TESSERACT_GAPFILL_ORIGINAL: the gap filler's floor-1 checks read the bases as sequenced.
     // Retaining them does not change polishing, which uses them only under its own flag.
-    const bool retainOriginalQuality = quality_consensus::enabled() || defaults::gapfillOriginal();
+    const bool sharedOriginals = quality_consensus::enabled() || defaults::gapfillOriginal();
+    const bool retainOriginalQuality = sharedOriginals || env::integer("TESSERACT_TIPS", 0) != 0 ||
+                                       env::integer("TESSERACT_LADDER_LEARN", 0) != 0;   // these two alone: kept for them only
 
     std::vector<FileSlot> slots;
     std::vector<LibPlan> plans;
@@ -642,7 +649,12 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
 
     data_.assign(static_cast<size_t>((totalBases_ + 31) / 32), 0);
     ambiguous_.assign(static_cast<size_t>((totalBases_ + 63) / 64), 0);
-    if (retainOriginalQuality) originalQualities_.assign(static_cast<size_t>(totalBases_), 255);
+    if (originalsOnly_) packedQualities_.assign(static_cast<size_t>(totalBases_ / kPerWord + 1), 0);
+    else if (retainOriginalQuality) originalQualities_.assign(static_cast<size_t>(totalBases_), 255);
+
+    // Files share boundary words of the bitmap, so its bits are set atomically.
+    std::vector<std::atomic<uint64_t>> confident(wantConfidence ? static_cast<size_t>((totalBases_ + 63) / 64) : 0);
+    for (auto& w : confident) w.store(0, std::memory_order_relaxed);
 
     // Pass 2: file-parallel packing into offsets that are already known.
     uint64_t* data = data_.data();
@@ -667,11 +679,31 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
                               return false;
                           }
                           packSequence(data, amb, start, seq, static_cast<uint32_t>(len));
-                          if (retainOriginalQuality && qual) {
+                          if (originalsOnly_ && qual) {
+                              for (size_t p = 0; p < len; ++p) {      // files share the words at their boundaries
+                                  const int q = static_cast<unsigned char>(qual[p]) - qtrim_.phredOffset;
+                                  const uint64_t at = start + p;
+                                  if (q >= 0 && q <= 93) __atomic_fetch_or(&packedQualities_[at / kPerWord], static_cast<uint64_t>(std::min(q, 62) + 1) << (6 * (at % kPerWord)), __ATOMIC_RELAXED);
+                              }
+                          } else if (retainOriginalQuality && qual) {
                               // Files own disjoint complete bytes here.
                               for (size_t p = 0; p < len; ++p) {
                                   const int q = static_cast<unsigned char>(qual[p]) - qtrim_.phredOffset;
                                   if (q >= 0 && q <= 93) originalQualities_[start + p] = static_cast<uint8_t>(q);
+                              }
+                          }
+                          if (wantConfidence && qual) {
+                              qualitiesSeen.store(true, std::memory_order_relaxed);
+                              for (size_t p = 0; p < len;) {
+                                  const uint64_t bit = start + p;
+                                  const size_t n = std::min<size_t>(len - p, 64 - (bit & 63));
+                                  uint64_t word = 0;
+                                  for (size_t i = 0; i < n; ++i) {
+                                      const int q = static_cast<unsigned char>(qual[p + i]) - qtrim_.phredOffset;
+                                      if (q >= kConfidentQ) word |= uint64_t{1} << ((bit & 63) + i);
+                                  }
+                                  confident[bit >> 6].fetch_or(word, std::memory_order_relaxed);
+                                  p += n;
                               }
                           }
                           ++j;
@@ -695,10 +727,21 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
             return false;
         }
     }
+    if (qualitiesSeen.load()) {
+        confident_.resize(confident.size());
+        for (size_t i = 0; i < confident.size(); ++i) confident_[i] = confident[i].load(std::memory_order_relaxed);
+    }
+    if (originalsOnly_) {
+        originalData_ = std::move(data_);
+        originalAmbiguous_ = std::move(ambiguous_);
+        originalQualitiesRetained_ = true;
+        return true;
+    }
     if (retainOriginalQuality) {
         originalData_ = data_;
         originalAmbiguous_ = ambiguous_;
         originalQualitiesRetained_ = true;
+        if (!sharedOriginals) hideOriginals();
         std::fprintf(stderr, "[qualitypolish] retained_original=1 reads=%zu bases=%zu bytes=%zu phred_offset=%d missing_quality=255\n",
                      size(), totalBases(), originalQualityBytes(), qtrim_.phredOffset);
     }
@@ -734,16 +777,78 @@ void SequenceStore::dropOriginals() {
     std::vector<uint64_t>().swap(originalData_);
     std::vector<uint64_t>().swap(originalAmbiguous_);
     std::vector<uint8_t>().swap(originalQualities_);
+    std::vector<uint64_t>().swap(packedQualities_);
     originalQualitiesRetained_ = false;
+    originalsHidden_ = false;
+}
+
+bool SequenceStore::reloadOriginals(const std::vector<Library>& libs, int threads) {
+    dropOriginals();
+    SequenceStore again;
+    again.qtrim_ = qtrim_;
+    again.originalsOnly_ = true;
+    std::string why;
+    const bool loaded = again.load(libs, threads, why);
+    if (!loaded || again.offsets_ != offsets_) {
+        std::fprintf(stderr, "[originals] warning: not reloaded: %s\n", loaded ? "the files hold other reads than before" : why.c_str());
+        return false;
+    }
+    originalData_ = std::move(again.originalData_);
+    originalAmbiguous_ = std::move(again.originalAmbiguous_);
+    packedQualities_ = std::move(again.packedQualities_);
+    originalQualitiesRetained_ = true;
+    hideOriginals();
+    std::fprintf(stderr, "[originals] reloaded reads=%zu bases=%zu bytes=%zu\n", size(), totalBases(), originalQualityBytes());
+    return true;
 }
 
 void SequenceStore::setBase(size_t read, uint32_t pos, int code) {
     const uint64_t bit = offsets_[read] + pos;
     const unsigned shift = static_cast<unsigned>(bit & 31) * 2;
     uint64_t& word = data_[bit >> 5];
+    if (rememberInput_) replacedBases_.push_back({bit, (static_cast<uint64_t>(replacedBases_.size()) << 2) | ((word >> shift) & 3)});
     word = (word & ~(static_cast<uint64_t>(3) << shift)) |
            (static_cast<uint64_t>(code & 3) << shift);
     if (!ambiguous_.empty()) ambiguous_[bit >> 6] &= ~(1ULL << (bit & 63));
+}
+
+void SequenceStore::rememberInput() {
+    rememberInput_ = true;
+    inputAmbiguous_.clear();
+    replacedBases_.clear();
+    for (size_t w = 0; w < ambiguous_.size(); ++w)
+        for (uint64_t bits = ambiguous_[w]; bits; bits &= bits - 1)
+            inputAmbiguous_.push_back((static_cast<uint64_t>(w) << 6) + static_cast<uint64_t>(__builtin_ctzll(bits)));
+}
+
+void SequenceStore::sortReplaced() {
+    // In place: the order of change is part of the key. Only the first change of a position is kept.
+    std::sort(replacedBases_.begin(), replacedBases_.end(), [](const Replaced& a, const Replaced& b) {
+        return a.at != b.at ? a.at < b.at : a.change < b.change; });
+    replacedBases_.erase(std::unique(replacedBases_.begin(), replacedBases_.end(),
+                                     [](const Replaced& a, const Replaced& b) { return a.at == b.at; }), replacedBases_.end());
+}
+
+void SequenceStore::forgetInput() {
+    rememberInput_ = false;
+    std::vector<uint64_t>().swap(inputAmbiguous_);
+    std::vector<Replaced>().swap(replacedBases_);
+}
+
+void SequenceStore::asSequenced(size_t read, std::vector<int8_t>& out) const {
+    const uint32_t len = length(read);
+    const uint64_t start = offsets_[read];
+    out.resize(len);
+    for (uint32_t p = 0; p < len; ++p)
+        out[p] = static_cast<int8_t>(rememberInput_ ? rawBaseAt(read, p) : baseAt(read, p));
+    if (!rememberInput_) return;
+    for (auto e = std::lower_bound(replacedBases_.begin(), replacedBases_.end(), start,
+                                   [](const Replaced& x, uint64_t v) { return x.at < v; });
+         e != replacedBases_.end() && e->at < start + len; ++e)
+        out[static_cast<size_t>(e->at - start)] = static_cast<int8_t>(e->change & 3);
+    for (auto a = std::lower_bound(inputAmbiguous_.begin(), inputAmbiguous_.end(), start);
+         a != inputAmbiguous_.end() && *a < start + len; ++a)
+        out[static_cast<size_t>(*a - start)] = -1;
 }
 
 void SequenceStore::maskRange(size_t read, uint32_t from, uint32_t to) {
@@ -760,6 +865,14 @@ void SequenceStore::maskRange(size_t read, uint32_t from, uint32_t to) {
     for (uint32_t p = from; p < to; ++p) {
         const uint64_t bit = base + p;
         ambiguous_[bit >> 6] |= 1ULL << (bit & 63);
+    }
+}
+
+void SequenceStore::unmaskRange(size_t read, uint32_t from, uint32_t to) {
+    to = std::min(to, length(read));
+    if (ambiguous_.empty()) return;
+    for (uint64_t bit = offsets_[read] + from; bit < offsets_[read] + to; ++bit) {
+        ambiguous_[bit >> 6] &= ~(1ULL << (bit & 63));
     }
 }
 

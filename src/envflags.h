@@ -1,6 +1,6 @@
 // Strict, validated reading of the TESSERACT_* environment flags.
 //
-// Until build_v3 every flag was read with getenv + atoi/atof at its point of use, most of
+// Until 1.4-dev every flag was read with getenv + atoi/atof at its point of use, most of
 // them into a function-local static. Three things went wrong silently:
 //
 //   * a malformed value became 0: TESSERACT_MIN_FALLBACK_DEST=1e9 parsed as 1 (guard off),
@@ -81,7 +81,7 @@ double real(const char* name, double def);           // Kind::Real
 bool on(const char* name, bool def);                 // Kind::Switch or Kind::Binary
 bool present(const char* name);                      // Kind::Presence or Kind::One
 const char* text(const char* name);                  // Kind::Text or Kind::Choice; nullptr if unset
-// build_v3: whether a registered flag is set at all (any kind). The fix switches use it to
+// 1.4-dev: whether a registered flag is set at all (any kind). The fix switches use it to
 // tell "unset, follow the umbrella" from an explicit value. It never parses the value; the
 // matching reader does.
 bool isSet(const char* name);

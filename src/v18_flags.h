@@ -7,8 +7,8 @@
 // never per node. A malformed value exits with status 2 and names the flag, as for every other
 // flag.
 //
-// Rule ids are those of review/v18/understand/PLAN.md (G1-G3, S1, D1, R1, R4-R6, M1-M11);
-// "PORT 5.n" is the section of review/v18/spades/PORT_SPEC.md that specifies a SPAdes port.
+// Rule ids are those of the 1.8 plan (G1-G3, S1, D1, R1, R4-R6, M1-M11);
+// "PORT 5.n" is the section of the port specification that specifies a SPAdes port.
 // A package that implements a rule reads its field here; it does not add a second reader of
 // the same variable and does not edit src/envflags.cpp.
 //
@@ -58,8 +58,8 @@
 //   --- decision matrix (src/decision_matrix.{h,cpp}, package WP-DM) ---------------------
 //   see the block "v1.8 WP-DM flags" at the end of this header
 //
-// The two bulge ratios are parameters on purpose: PORT_SPEC proposes the SPAdes isolate value
-// 0.5, PLAN's simulation says a plain ratio above 0.2 removes real sequence on sample 64. The
+// The two bulge ratios are parameters on purpose: the port specification proposes the SPAdes isolate value
+// 0.5, PLAN's simulation says a plain ratio above 0.2 removes real sequence on E. coli library 2. The
 // validation arms decide the value; neither is a default here.
 #pragma once
 
@@ -251,7 +251,7 @@ constexpr int kJoinGuardFlagCount = 10;
 }  // namespace ts
 // ---- end v1.8 WP-R part C ----
 
-// ---- v1.8 evaluation-completion flags (Opus review evaluation-4 ... evaluation-9) ----
+// ---- v1.8 evaluation-completion flags (review items 4 to 9) ----
 //   linkAll         TESSERACT_EVAL_LINK_ALL         0/1   evaluation-4  linkage pass on all reads, unscaled floors
 //   parityUnknown   TESSERACT_EVAL_PARITY_UNKNOWN   0/1   evaluation-4  "parity unknown" when a step is unmeasured
 //   r10             TESSERACT_EVAL_R10              0/1   evaluation-4  census R10: REFUTED (break) against FLAGGED

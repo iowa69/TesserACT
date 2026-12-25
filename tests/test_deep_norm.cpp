@@ -8,9 +8,19 @@
 // 3. Apply on real reads: off touches nothing; on, only deep pairs are selected, thinned
 //    reads are masked whole with their mates, and the medians do not depend on the threads.
 // 4. The counter line, idle and active.
+// 5. TESSERACT_DEEP_VISIBLE: the exact binomial tail against enumeration; the visible pairs are
+//    the guard's denominator only on proof; the wrong release rate stays under alpha; sound and
+//    unsound libraries with a large plasmid at 0.3x, 1x, 10x and 100x. Hidden reads come back
+//    exactly as they were.
+// 6. Two separate plasmids at 100x with chimeric pairs between them: never one group; a small
+//    circle that thinning starved of junction pairs is still nominated.
 #include "deep_norm.h"
 #include "counter.h"
 #include "kmer.h"
+#include "p2_libguard.h"
+#include "organism.h"
+#include "pairends.h"
+#include "replicon.h"
 #include "seqio.h"
 #include "test_env.h"
 
@@ -207,6 +217,45 @@ void apply() {
         for (size_t i = 0; i < 600; i += 2)
             check(fullyMasked(r, i) == !(drawOf(i / 2) < 2.0 * peak / 5000.0), tag + "pair verdict by its index");
     }
+    {   // TESSERACT_DEEP_VISIBLE: the thinned reads are listed, hidden, and given back unchanged
+        ts::SequenceStore plain = load(), kept = load(), before = load();
+        ts::DeepNormConfig c; c.sel = 30; c.both = true;
+        std::vector<uint32_t> held;
+        const ts::DeepNormStats a = ts::deepNormApply(plain, t, k, 2, peak, c);
+        const ts::DeepNormStats b = ts::deepNormApply(kept, t, k, 2, peak, c, &held);
+        check(a.maskedReads() == b.maskedReads() && held.size() == b.maskedReads(), "held reads = thinned reads");
+        // Marks from before (input N, corrector) and a base the corrector changed must survive.
+        const uint32_t r = held.front();
+        auto mark = [&](ts::SequenceStore& x) {
+            x.setBase(r, 7, (x.baseAt(r, 7) + 1) & 3);
+            x.maskRange(r, 0, 3); x.maskRange(r, 50, 51); x.maskRange(r, 90, x.length(r));
+        };
+        mark(kept); mark(before);
+        auto equal = [&](const ts::SequenceStore& x, const ts::SequenceStore& y) {
+            for (size_t i = 0; i < x.size(); ++i)
+                for (uint32_t p = 0; p < x.length(i); ++p) if (x.baseAt(i, p) != y.baseAt(i, p)) return false;
+            return true;
+        };
+        check(equal(kept, before), "listing alone hides nothing");
+        ts::DeepHold hold;
+        hold.hide(kept, held);
+        check(hold.size() == held.size() && equal(kept, plain), "while hidden: exactly the reads thinning leaves");
+        hold.release(kept);
+        check(equal(kept, before), "after release: every read as it was, earlier marks included");
+        check(hold.size() == 0, "nothing held any more");
+        kept.maskRange(0, 0, 5);
+        hold.release(kept);
+        check(kept.baseAt(0, 0) < 0, "a second release does nothing");
+        ts::SequenceStore none = load();
+        ts::DeepHold empty;
+        empty.hide(none, {}); empty.release(none);
+        bool all = true;
+        for (size_t i = 0; i < none.size(); ++i) all = all && untouched(none, i);
+        check(all, "nothing thinned: nothing changes");
+        // Two repeated ids, as a pair listed from both mates would give.
+        hold.hide(before, {r, r}); hold.release(before);
+        check(before.baseAt(r, 1) < 0 && before.baseAt(r, 10) >= 0 && before.baseAt(r, 50) < 0, "an id listed twice");
+    }
     {   // the dn8 rule selects the repeat-flank pairs once the flank mate reaches 1/6 of the bar
         ts::KmerTable t2(200000);
         putKmers(t2, chrom, k, 300);      // flank now at 300 >= 250
@@ -253,6 +302,183 @@ void counterLine() {
           "b3b6d41 rule named with its fraction");
 }
 
+void binomialTail() {
+    // Enumeration in long double, by Pascal's recurrence on the distribution itself.
+    for (double p : {0.25, 0.5, 0.9}) {
+        std::vector<long double> f{1.0L};
+        for (size_t n = 1; n <= 120; ++n) {
+            std::vector<long double> g(n + 1, 0.0L);
+            for (size_t x = 0; x < n; ++x) { g[x] += f[x] * (1.0L - p); g[x + 1] += f[x] * p; }
+            f.swap(g);
+            long double tail = 0;
+            for (size_t x = n + 1; x-- > 0;) {
+                tail += f[x];
+                const double got = ts::binomialUpperTail(x, n, p);
+                check(std::fabs(got - static_cast<double>(tail)) <= 1e-9 * std::max(1e-3, static_cast<double>(tail)),
+                      "tail n=" + std::to_string(n) + " x=" + std::to_string(x));
+            }
+        }
+    }
+    check(ts::binomialUpperTail(0, 0, 0.25) == 1.0 && ts::binomialUpperTail(1, 0, 0.25) == 0.0, "tail of an empty sample");
+    // Library-sized samples: the median of the distribution, and a share far above and far below.
+    check(std::fabs(ts::binomialUpperTail(500000, 2000000, 0.25) - 0.5) < 0.002, "tail at the mean of two million");
+    check(ts::binomialUpperTail(1369829, 1461256, 0.25) < 1e-300, "tail far above the mean");
+    check(ts::binomialUpperTail(20000, 1461256, 0.25) > 1 - 1e-12, "tail far below the mean");
+}
+
+bool guardFires(size_t denominator, size_t fits) {
+    ts::LibGuardStats s;
+    s.enabled = true; s.pairs = denominator; s.inward = s.frObservations = fits;
+    ts::libguard::decide(s);
+    return s.fired;
+}
+
+void guardPairs() {
+    const double bar = ts::libguard::kMinFrFit;
+    // Nothing thinned, everything thinned, no pairs: today's denominator, whatever the fits.
+    for (size_t fits : {size_t(0), size_t(300), size_t(1000)}) {
+        const ts::GuardPairs g = ts::deepNormGuardPairs(1000, 0, fits, bar);
+        check(g.denominator == 1000 && !g.proven, "nothing thinned: every pair counts");
+    }
+    check(ts::deepNormGuardPairs(1000, 1000, 0, bar).denominator == 1000, "all thinned: every pair counts");
+    check(ts::deepNormGuardPairs(0, 0, 0, bar).denominator == 0, "no pairs");
+    // Counts measured on two libraries with a 200 kb plasmid at 100x.
+    check(guardFires(5752728, 1369829), "the rule in place refuses the sound library");
+    const ts::GuardPairs e = ts::deepNormGuardPairs(5752728, 4291472, 1369829, bar);
+    check(e.proven && e.denominator == 1461256 && !guardFires(e.denominator, 1369829), "the visible pairs release it");
+    // Thin evidence: 3 of 4 visible pairs fit, and even 4 of 4, prove nothing; 5 of 5 do (0.25^5 < 1e-3).
+    check(!ts::deepNormGuardPairs(100, 96, 3, bar).proven && !ts::deepNormGuardPairs(100, 96, 4, bar).proven, "four pairs prove nothing");
+    check(ts::deepNormGuardPairs(100, 96, 4, bar).denominator == 100, "without proof every pair counts");
+    check(ts::deepNormGuardPairs(100, 95, 5, bar).proven, "five of five reject a share of a quarter");
+    // Exact size of the test: with the true share AT the bar a release happens with probability <= alpha.
+    for (size_t n : {5, 20, 60, 120, 400, 2000}) {
+        double worst = 0; bool seen = false, monotone = true;
+        for (size_t x = 0; x <= n; ++x) {
+            const bool p = ts::deepNormGuardPairs(10 * n, 9 * n, x, bar).proven;
+            if (p && !seen) { seen = true; worst = ts::binomialUpperTail(x, n, bar); }
+            monotone = monotone && (p || !seen);
+        }
+        check(seen && monotone && worst <= ts::kGuardPairsAlpha, "wrong release rate at n=" + std::to_string(n));
+    }
+    // The guard can be released, never set off.
+    std::mt19937_64 rng(5);
+    size_t released = 0;
+    for (int i = 0; i < 20000; ++i) {
+        const size_t pairs = 1 + rng() % 5000, held = rng() % (pairs + 1), fits = rng() % (pairs - held + 1);
+        const bool was = guardFires(pairs, fits), now = guardFires(ts::deepNormGuardPairs(pairs, held, fits, bar).denominator, fits);
+        check(was || !now, "a guard that was silent stays silent");
+        released += was && !now;
+    }
+    check(released > 1000, "the comparison above saw releases");
+    // A 4 % share of the genome on a plasmid at each level, thinned by the rule itself. Sound
+    // library: 93 % of visible pairs fit. Unsound: 1 %, 10 % or 20 % do, as in the deep part.
+    ts::DeepNormConfig c; c.sel = 30; c.both = true;
+    const double peak = 55;
+    for (double level : {0.3, 1.0, 10.0, 100.0}) {
+        const size_t chrom = 40000, deep = static_cast<size_t>(1600 * level);
+        const float m = static_cast<float>(level * peak);
+        size_t held = 0;
+        std::vector<char> visible(chrom + deep, 1);
+        for (size_t u = 0; u < deep; ++u)
+            if (ts::deepNormDecide(c, peak, m, m, true, chrom + u) == ts::DeepNormVerdict::Thin) { visible[chrom + u] = 0; ++held; }
+        for (double share : {0.93, 0.20, 0.10, 0.01}) {
+            size_t fits = 0;
+            for (char v : visible) fits += v && static_cast<double>(rng() >> 11) / 9007199254740992.0 < share;
+            const ts::GuardPairs g = ts::deepNormGuardPairs(chrom + deep, held, fits, bar);
+            const bool was = guardFires(chrom + deep, fits), now = guardFires(g.denominator, fits);
+            const std::string at = " at " + std::to_string(level) + "x, share " + std::to_string(share);
+            check(now == (share < bar), "verdict" + at);
+            if (level < 30) check(held == 0 && g.denominator == chrom + deep && now == was, "unchanged" + at);
+            if (level == 100.0 && share > bar) check(was, "the rule in place refuses" + at);
+        }
+    }
+}
+
+// Two unrelated circular plasmids (4 and 6 kb) at `level` x a 30x chromosome, chimeric pairs at
+// `rate`. Returns the groups under the thinned links alone, with every pair as grouping links (the
+// fault) and with every pair for circles only (the rule).
+struct Grouping { size_t thinLinks = 0, allLinks = 0; bool base = false, naive = false, rule = false; int circlesBase = 0, circlesRule = 0; size_t thinned = 0; };
+Grouping twoPlasmids(double level, double rate, unsigned seed, double target = 2.0) {
+    rng.seed(seed);
+    const size_t len = 100, frag = 300;
+    std::vector<std::string> g{randomSeq(60000), randomSeq(4000), randomSeq(6000)};
+    std::vector<double> depth{30, 30 * level, 30 * level}, w;
+    for (size_t i = 0; i < g.size(); ++i) w.push_back(depth[i] * static_cast<double>(g[i].size()));
+    std::discrete_distribution<size_t> pick(w.begin(), w.end());
+    const size_t n = static_cast<size_t>((w[0] + w[1] + w[2]) / (2.0 * len));
+    auto fragment = [&](size_t i) {
+        const size_t p = rng() % (i ? g[i].size() : g[i].size() - frag);
+        std::string f;
+        for (size_t x = 0; x < frag; ++x) f.push_back(g[i][(p + x) % g[i].size()]);
+        return rng() & 1 ? rc(f) : f;
+    };
+    char tmpl[] = "/tmp/deepgrp.XXXXXX";
+    const std::string dir = mkdtemp(tmpl);
+    {
+        std::ofstream a(dir + "/1.fa"), b(dir + "/2.fa");
+        for (size_t i = 0; i < n; ++i) {
+            const std::string f = fragment(pick(rng));
+            const bool chimera = static_cast<double>(rng()) / 4294967296.0 < rate;
+            const std::string h = chimera ? fragment(pick(rng)) : f;
+            a << ">" << i << "\n" << f.substr(0, len) << "\n";
+            b << ">" << i << "\n" << rc(h).substr(0, len) << "\n";
+        }
+    }
+    ts::SequenceStore st;
+    ts::Library lib; lib.r1 = dir + "/1.fa"; lib.r2 = dir + "/2.fa";
+    std::string err;
+    check(st.load({lib}, 2, err), "two-plasmid library loads");
+    std::remove(lib.r1.c_str()); std::remove(lib.r2.c_str()); rmdir(dir.c_str());
+    ts::KmerTable trusted(200000);
+    for (size_t i = 0; i < g.size(); ++i) putKmers(trusted, g[i], 21, static_cast<uint32_t>(depth[i] * 0.8));
+    ts::DeepNormConfig c; c.sel = 30; c.both = true; c.target = target;
+    std::vector<uint32_t> held;
+    ts::deepNormApply(st, trusted, 21, 2, 24, c, &held);
+    ts::InsertModel m;
+    m.mean = 300; m.stddev = 10; m.observations = 100000; m.minPlausible = 200; m.maxPlausible = 400; m.usable = true;
+    ts::DeepHold hold;
+    hold.hide(st, held);
+    const ts::ContigEndLinks thin(g, st, m, 2);
+    hold.release(st);
+    const ts::ContigEndLinks all(g, st, m, 2);
+    // Both deep plasmids end at about twice the chromosome after thinning, whatever they were.
+    const std::vector<double> covs{30, 63, 66};
+    const ts::OrganismModel none;
+    Grouping r;
+    r.thinned = held.size() / 2;
+    r.thinLinks = thin.linkWeight(1, 2); r.allLinks = all.linkWeight(1, 2);
+    auto one = [&](const ts::RepliconAssignment& a) { return a.calls[1].group > 0 && a.calls[1].group == a.calls[2].group; };
+    auto circles = [&](const ts::RepliconAssignment& a) { return int(a.calls[1].circular) + int(a.calls[2].circular); };
+    const auto base = ts::assignReplicons(g, covs, {}, none, &thin, false);
+    const auto rule = ts::assignReplicons(g, covs, {}, none, &thin, false, &all);
+    r.base = one(base); r.naive = one(ts::assignReplicons(g, covs, {}, none, &all, false)); r.rule = one(rule);
+    r.circlesBase = circles(base); r.circlesRule = circles(rule);
+    check(!rule.calls[0].circular, "the linear chromosome is no circle");
+    return r;
+}
+
+void separatePlasmids() {
+    int naive = 0;
+    for (double level : {0.3, 1.0, 10.0, 100.0})
+        for (double rate : {0.0, 1e-4, 1e-3})
+            for (unsigned seed : {1u, 2u, 3u}) {
+                const Grouping r = twoPlasmids(level, rate, seed);
+                const std::string at = " at " + std::to_string(level) + "x, chimeric " + std::to_string(rate);
+                check(!r.rule || r.base, "every pair adds no group" + at);
+                check(!r.rule, "two separate plasmids are not one" + at + " (" + std::to_string(r.thinLinks) + " links seen, " + std::to_string(r.allLinks) + " in all)");
+                check(r.circlesRule >= r.circlesBase, "no circle nomination is lost" + at);
+                if (level < 30) check(r.thinned == 0 && r.circlesRule == r.circlesBase && r.thinLinks == r.allLinks, "nothing thinned, nothing changes" + at);
+                if (level == 100.0) { check(r.thinned > 0 && r.circlesRule == 2, "both circles nominated" + at); naive += r.naive; }
+            }
+    // Thinned until the junction pairs fall under the floor, as in a small circle: only the hidden pairs
+    // can still nominate it.
+    for (unsigned seed : {1u, 2u, 3u}) {
+        const Grouping r = twoPlasmids(100.0, 1e-3, seed, 0.02);
+        check(r.circlesBase == 0 && r.circlesRule == 2 && !r.rule, "circles starved by thinning are nominated by every pair, and stay apart");
+    }
+    check(naive >= 3, "grouping by every pair would have joined them (" + std::to_string(naive) + " of 9)");
+}
+
 }  // namespace
 
 int main() {
@@ -261,6 +487,9 @@ int main() {
     decision();
     apply();
     counterLine();
+    binomialTail();
+    guardPairs();
+    separatePlasmids();
     std::printf("test_deep_norm: %d checks passed\n", checks);
     return 0;
 }

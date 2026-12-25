@@ -1121,8 +1121,8 @@ fi
 #
 # Each runs with TESSERACT_FIXES=1, which enables every default-off fix, and checks the
 # corrected behaviour; the owning group turns its XFAIL into a PASS when the fix lands.
-# T18 truncated gzip accepted; T32 conflicting read options / bad -k lists accepted;
-# T33 benign FASTQ variants rejected; T34 a reused -o keeps stale outputs.
+# fix18 truncated gzip accepted; fix32 conflicting read options / bad -k lists accepted;
+# fix33 benign FASTQ variants rejected; fix34 a reused -o keeps stale outputs.
 # ---------------------------------------------------------------------------
 D=$TMP/t17; mkdir -p "$D"
 S6=$TMP/t6
@@ -1131,13 +1131,13 @@ fixed() { TESSERACT_FIXES=1 $TIMEOUT "$TESSERACT" "$@" -q >"$LOG" 2>&1; }
 
 gen truncgz "$S6/s_s.fq.gz" "$D/trunc.fq.gz" 4000 >/dev/null
 rm -rf "$D/o1"; fixed -s "$D/trunc.fq.gz" -o "$D/o1" -t 4; st=$?
-known "truncated gzip rejected" T18 $([ $st -ne 0 ] && [ $st -ne 124 ] && echo 0 || echo 1) \
+known "truncated gzip rejected" fix18 $([ $st -ne 0 ] && [ $st -ne 124 ] && echo 0 || echo 1) \
       "exit=$st $(tail -1 "$LOG" | cut -c1-80)"
 
 rejects() { # rejects LABEL ASM_ARGS... -- the option combination must be refused
     local label=$1; shift
     rm -rf "$D/o2"; fixed "$@" -o "$D/o2" -t 4; local st=$?
-    known "$label" T32 $([ $st -ne 0 ] && [ $st -ne 124 ] && [ -s "$LOG" ] && echo 0 || echo 1) \
+    known "$label" fix32 $([ $st -ne 0 ] && [ $st -ne 124 ] && [ -s "$LOG" ] && echo 0 || echo 1) \
           "exit=$st $(tail -1 "$LOG" | cut -c1-80)"
 }
 rejects "reject repeated -1" -1 "$S6/r_1.fq.gz" -1 "$S6/r_2.fq.gz"
@@ -1151,12 +1151,12 @@ rejects "reject fractional -k (21.9,55)" -1 "$S6/r_1.fq.gz" -2 "$S6/r_2.fq.gz" -
 cp "$S6/p_1.fq" "$D/b_1.fq"; cp "$S6/p_2.fq" "$D/b_2.fq"; echo >> "$D/b_1.fq"; echo >> "$D/b_2.fq"
 rm -rf "$D/o3"; fixed -1 "$D/b_1.fq" -2 "$D/b_2.fq" -o "$D/o3" -t 4; st=$?
 rc=1; [ $st -eq 0 ] && gen sameset "$S6/paired/contigs.fasta" "$D/o3/contigs.fasta" >/dev/null && rc=0
-known "FASTQ with a trailing blank line accepted" T33 $rc "exit=$st $(tail -1 "$LOG" | cut -c1-80)"
+known "FASTQ with a trailing blank line accepted" fix33 $rc "exit=$st $(tail -1 "$LOG" | cut -c1-80)"
 
 gen dotnames "$S6/p_1.fq" "$D/d_1.fq" 1 >/dev/null; gen dotnames "$S6/p_2.fq" "$D/d_2.fq" 2 >/dev/null
 rm -rf "$D/o4"; fixed -1 "$D/d_1.fq" -2 "$D/d_2.fq" -o "$D/o4" -t 4; st=$?
 rc=1; [ $st -eq 0 ] && gen sameset "$S6/paired/contigs.fasta" "$D/o4/contigs.fasta" >/dev/null && rc=0
-known "'.1'/'.2' mate suffixes accepted" T33 $rc "exit=$st $(tail -1 "$LOG" | cut -c1-80)"
+known "'.1'/'.2' mate suffixes accepted" fix33 $rc "exit=$st $(tail -1 "$LOG" | cut -c1-80)"
 
 # A gap-free run into a directory holding an earlier run's optional outputs: none of them
 # may survive into the new result (deleted or rewritten).
@@ -1164,13 +1164,13 @@ rm -rf "$D/o5"; mkdir -p "$D/o5"
 for f in scaffolds.fasta scaffolds.agp unitigs.fasta; do printf '>stale\nACGT\n' > "$D/o5/$f"; done
 fixed -1 "$S6/r_1.fq.gz" -2 "$S6/r_2.fq.gz" -o "$D/o5" -t 4; st=$?
 stale=$(grep -l '^>stale' "$D/o5/scaffolds.fasta" "$D/o5/scaffolds.agp" "$D/o5/unitigs.fasta" 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')
-known "reused -o leaves no stale outputs" T34 $([ $st -eq 0 ] && [ -z "$stale" ] && echo 0 || echo 1) \
+known "reused -o leaves no stale outputs" fix34 $([ $st -eq 0 ] && [ -z "$stale" ] && echo 0 || echo 1) \
       "exit=$st stale=[${stale% }]"
 
 # ---------------------------------------------------------------------------
 # 18. 1.4.0 defaults (RELEASE_PLAN 1.4.0 step 5.2)
 #
-# A run with nothing set uses the combo3 F2 configuration and says so on its counter lines.
+# A run with nothing set uses the F2 configuration and says so on its counter lines.
 # The documented opt-out list restores release 1.3.0 byte for byte: tests/golden_130.md5
 # holds what release 1.3.0 (work/tesseract-1.3.0, md5 4af92d1f) wrote on the t5 and t15d
 # fixtures above, generated once. On t15d (the scaffold gap) the 1.4.0 defaults write

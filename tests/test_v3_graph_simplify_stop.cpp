@@ -1,6 +1,6 @@
-// T29 (build_v3, G-graph): simplify() convergence and TESSERACT_FIX_SIMPLIFY_COUNT_ALL.
+// fix 29 (1.4-dev, graph): simplify() convergence and TESSERACT_FIX_SIMPLIFY_COUNT_ALL.
 //
-// Ported from the T29 verification test (combo3/verify/T29). The stop rule counted tips,
+// Ported from the fix 29 verification test (its own test case). The stop rule counted tips,
 // bubbles, erroneous connections and isolated unitigs, but not locally-weak removals, so
 // a round whose only deletion came from removeLocallyWeak ended the loop and the tip that
 // deletion exposed was never evaluated.

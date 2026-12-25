@@ -1,4 +1,4 @@
-// Test helper (header only; not a test of its own). Since build_v3 a malformed TESSERACT_*
+// Test helper (header only; not a test of its own). Since 1.4-dev a malformed TESSERACT_*
 // value is a hard error: the reader prints "error: NAME='value' is not valid: ..." and the
 // process exits with status 2. That cannot be observed in-process, so the body runs in a
 // forked child whose stderr is captured.

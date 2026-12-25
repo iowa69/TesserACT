@@ -303,7 +303,7 @@ bool isAllocation(Basis b) {
     return b == Basis::PriorAllocated || b == Basis::Multiplicity || b == Basis::Consensus;
 }
 // sourceName, verdictName, tierName, admitName and endClassName are defined once, in
-// om2_evidence.cpp (C1), since the integration (build_om2): C1 and C3 each carried a copy.
+// om2_evidence.cpp (C1), since the integration (model code): C1 and C3 each carried a copy.
 // C1's spelling is kept: the calibration class keys (om2_seams.tsv `cls`) are built from it.
 
 TagInfo parseTag(const std::string& name) {
@@ -1260,7 +1260,7 @@ SurfaceStats writeSurface(const SurfaceInput& in, std::string& om2Json) {
             "TesserACT Organism Model 2.0 -- genome view (genome/)\n"
             "=====================================================\n\n"
             "This directory is the OWNER view of the assembly. It is written in addition to, never instead of,\n"
-            "the two other views, and each view has its own misassembly budget (om2/design/EVAL_PLAN.md s5.1):\n\n"
+            "the two other views, and each view has its own misassembly budget (EVAL_PLAN.md s5.1):\n\n"
             "  contigs.fasta    strict / training view: split at every N-run; only data-proven sequence.\n"
             "                   Genus models are trained on this file.\n"
             "  scaffolds.fasta  verified view: joins whose evidence class is admitted to scaffolds; no\n"

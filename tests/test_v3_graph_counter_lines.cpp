@@ -1,12 +1,12 @@
-// T15 and the A2 counter lines of every G-graph fix (build_v3), end to end.
+// fix 15 and the A2 counter lines of every graph fix (1.4-dev), end to end.
 //
 // Runs the real Assembler on a small synthetic paired library, once per configuration,
 // each in a forked child (the release caches several flags in function-local statics, so
 // one process can only ever see one configuration), with stderr captured. Every rung must
 // print, zeros included:
-//   [carrygate]  (T01)      [gapclose]  (T15/T08)      [hairpin_keep]  (T28)
-//   [simplify_count_all] (T29)                         [joindeadends]  (T36)
-// and the run prints [ec_cap_mask] (T30) once. With TESSERACT_GAPCLOSE set, the legacy
+//   [carrygate]  (fix 1)      [gapclose]  (fix 15/fix 8)      [hairpin_keep]  (fix 28)
+//   [simplify_count_all] (fix 29)                         [joindeadends]  (fix 36)
+// and the run prints [ec_cap_mask] (fix 30) once. With TESSERACT_GAPCLOSE set, the legacy
 // "gap close:" line must appear on every rung too: release 1.3.0 printed it only when a
 // rung had voted or closed something, so an idle rung looked like an absent feature.
 // Uses only release APIs, so the same source fails on release 1.3.0.
@@ -75,7 +75,7 @@ void writeLibrary() {
 }
 
 // A circular replicon with no repeat: once cleaned, every rung is one closed unitig with no
-// dead end, so the gap closer has nothing to vote on -- the idle case T15 is about.
+// dead end, so the gap closer has nothing to vote on -- the idle case fix 15 is about.
 void writeCircularLibrary() {
     std::mt19937 rng(151);
     std::string genome(12000, 'A');

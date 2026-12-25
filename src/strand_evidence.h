@@ -28,7 +28,7 @@
 // (the default), original reads otherwise. The graph's k-mer counts were made from this very store,
 // so the strand counts and the coverage the rules compare are measurements of the same bases.
 // Original bases are retained only with quality consensus or TESSERACT_GAPFILL_ORIGINAL (about
-// +0.44 GB on sample 64, defaults.h), and the corrector changes 0.1 % of bases of 64, so the
+// +0.44 GB on E. coli library 2, defaults.h), and the corrector changes 0.1 % of its bases, so the
 // decision here is: use the store as it is, and say so in the report ("bases=corrected|original").
 #pragma once
 

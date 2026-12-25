@@ -1,5 +1,5 @@
 // TesserACT v1.8, package WP-G part A: the SPAdes graph ports of
-// review/v18/spades/PORT_SPEC.md sections 5.1-5.8.
+// the port specification sections 5.1-5.8.
 //
 //   flag (src/v18_flags.h, all default off)     what it switches                     here
 //   TESSERACT_SPADES_EC_ORDER        5.1   connections in ascending coverage     removeErroneousConnectionsOrdered

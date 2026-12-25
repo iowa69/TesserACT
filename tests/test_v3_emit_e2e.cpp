@@ -1,12 +1,12 @@
-// G-emit end to end (Assembler::run on a small synthetic isolate with a repeat at two loci and a
+// emission end to end (Assembler::run on a small synthetic isolate with a repeat at two loci and a
 // coverage dropout that leaves a scaffold gap):
-//   T34  a re-run into a directory holding another run's optional outputs removes them
-//   T17  report.json contig_* / scaffold_gaps describe contigs.fasta / scaffolds.fasta, and
+//   fix 34  a re-run into a directory holding another run's optional outputs removes them
+//   fix 17  report.json contig_* / scaffold_gaps describe contigs.fasta / scaffolds.fasta, and
 //        report.json carries the gap-filler statistics
-//   T26  with TESSERACT_FIX_AGP_GFA_V2=1 every AGP W row names a contigs.fasta record and
+//   fix 26  with TESSERACT_FIX_AGP_GFA_V2=1 every AGP W row names a contigs.fasta record and
 //        matches it base for base, and every P-line spells the record it names
-//   A2   every G-emit counter line is printed, flags off and on
-// Against the release sources the T34 and T17 assertions fail (stale files survive; the report
+//   A2   every emission counter line is printed, flags off and on
+// Against the release sources the fix 34 and fix 17 assertions fail (stale files survive; the report
 // counts runs of 10+ N in untrimmed scaffolds and has no gap_fill object).
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +22,7 @@
 
 #include "assembler.h"
 #include "graph.h"
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 namespace fs = std::filesystem;
 
@@ -151,10 +151,10 @@ void checkReport(const std::string& out, const char* label) {
     check(jsonInt(json, "contig_count") == static_cast<long long>(contigs.size()) &&
               jsonInt(json, "contig_total_length") == static_cast<long long>(total) &&
               jsonInt(json, "scaffold_gaps") == static_cast<long long>(gaps),
-          std::string("T17 ") + label + ": report.json contig_count/total/scaffold_gaps match the written files (" +
+          std::string("fix 17 ") + label + ": report.json contig_count/total/scaffold_gaps match the written files (" +
               std::to_string(contigs.size()) + " records, " + std::to_string(gaps) + " gaps)");
     check(json.find("\"gap_fill\"") != std::string::npos && jsonInt(json, "gaps_seen") >= 0,
-          std::string("T17 ") + label + ": report.json carries the gap_fill object");
+          std::string("fix 17 ") + label + ": report.json carries the gap_fill object");
 }
 }  // namespace
 
@@ -166,7 +166,7 @@ int main() {
     const std::string markers[] = {"scaffolds.fasta", "scaffolds.agp", "unitigs.fasta", "assembly_graph.gfa",
                                    "report.html"};
 
-    // ---- T34 + T17 + counters, switches off ---------------------------------------------------
+    // ---- fix 34 + fix 17 + counters, switches off ---------------------------------------------------
     fs::create_directories(outA);
     for (const std::string& m : markers) std::ofstream(outA + "/" + m) << ">STALE\nACGT\n";
     bool ok;
@@ -178,10 +178,10 @@ int main() {
     size_t stale = 0;
     for (const std::string& m : markers)
         if (fs::exists(outA + "/" + m) && slurp(outA + "/" + m).find("STALE") != std::string::npos) ++stale;
-    check(stale == 0, "T34: no optional output from the earlier run survives (" + std::to_string(stale) + " stale)");
+    check(stale == 0, "fix 34: no optional output from the earlier run survives (" + std::to_string(stale) + " stale)");
     check(!fs::exists(outA + "/unitigs.fasta") && !fs::exists(outA + "/assembly_graph.gfa") &&
               !fs::exists(outA + "/report.html"),
-          "T34: outputs this run did not write are absent");
+          "fix 34: outputs this run did not write are absent");
     check(fs::exists(outA + "/scaffolds.fasta"), "fixture: the dropout left a scaffold gap");
     checkReport(outA, "off");
     const std::string errA = slurp(d.dir + "/a.err");
@@ -208,7 +208,7 @@ int main() {
                              "[gapfill-inputn] enabled=1 provenance=1", "[splitpost] enabled=1",
                              "[boundarytrim] enabled=1", "[trimguard] enabled=1", "[agpgfa] enabled=1"})
         check(errB.find(line) != std::string::npos, std::string("A2 on: counter line '") + line + "' present");
-    // T26: the AGP describes contigs.fasta.
+    // fix 26: the AGP describes contigs.fasta.
     {
         const auto contigs = readFasta(outB + "/contigs.fasta");
         const auto scaf = readFasta(outB + "/scaffolds.fasta");
@@ -245,7 +245,7 @@ int main() {
         }
         for (const auto& kv : scaf) if (next[kv.first] != kv.second.size()) ++bad;
         check(w > 0 && wIn == w && bad == 0 && nRows > 0 && alignGenus == 0,
-              "T26: every AGP W row names a contigs.fasta record and matches it; tiling complete; no "
+              "fix 26: every AGP W row names a contigs.fasta record and matches it; tiling complete; no "
               "align_genus without a model");
         // P-lines spell the record they name.
         ts::UnitigGraph dummy;
@@ -283,7 +283,7 @@ int main() {
             auto it = contigs.find(name);
             if (it == contigs.end() || it->second != spelled) ++pBad;
         }
-        check(pBad == 0, "T26: every P-line (" + std::to_string(pLines) + ") names a contigs.fasta record and spells it");
+        check(pBad == 0, "fix 26: every P-line (" + std::to_string(pLines) + ") names a contigs.fasta record and spells it");
     }
     clearEnv();
     fs::remove_all(d.dir);

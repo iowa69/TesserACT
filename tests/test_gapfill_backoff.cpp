@@ -1,4 +1,4 @@
-// Component tests for PKG-GAP (combo2 DESIGN.md section 4), both default off:
+// Component tests for option package GAP (option package DESIGN.md section 4), both default off:
 //   TESSERACT_GAP_KEEP_FLANK=1   the first unitig after a scaffold gap is emitted whole;
 //   TESSERACT_GAPFILL_BACKOFF=B  the gap filler steps a below-floor anchor back by <= B
 //                                bases and re-spells the stepped-over tip from the reads.
@@ -6,16 +6,16 @@
 // synthetic genomes with deterministic read tilings; parsing of both flags.
 // T-G5/T-G6/T-G7 are run on real isolates (see the tree's README.md).
 //
-// build_v3 (integration): build_v3 keeps ONE implementation of each fix these flags carried.
-//   TESSERACT_GAP_KEEP_FLANK=1   is an alias of TESSERACT_FIX_GAP_FLANK (G-resolve T03, the
+// 1.4-dev (integration): 1.4-dev keeps ONE implementation of each fix these flags carried.
+//   TESSERACT_GAP_KEEP_FLANK=1   is an alias of TESSERACT_FIX_GAP_FLANK (resolver fix 3, the
 //                                record-and-restore design; test_v3_resolve_gapflank holds its
-//                                own fixtures). T-G0 now checks the alias wiring and T03's
+//                                own fixtures). T-G0 now checks the alias wiring and fix 3's
 //                                open-gap result on the package fixtures; the package's
 //                                render-whole expectations (N count unchanged, "=all", the
 //                                one-mismatch overlap) describe the retired implementation.
-//   TESSERACT_GAPFILL_BACKOFF=B  is an alias of T11's back-off (G-emit) with B bases; the
+//   TESSERACT_GAPFILL_BACKOFF=B  is an alias of fix 11's back-off (emission) with B bases; the
 //                                T-G1..T-G4 fixtures run unchanged against it.
-// Malformed values are rejected by the envflags table (exit 2 at startup, T16) instead of
+// Malformed values are rejected by the envflags table (exit 2 at startup, fix 16) instead of
 // reading as "off"; the parsing checks test the table directly.
 #include <algorithm>
 #include <cstdio>
@@ -108,7 +108,7 @@ Closed closeWith(const std::vector<std::string>& contigs, const ts::SequenceStor
                  const char* backoff, int flank = 300) {
     if (backoff) setenv("TESSERACT_GAPFILL_BACKOFF", backoff, 1);
     else unsetenv("TESSERACT_GAPFILL_BACKOFF");
-    // This file tests T11 as released; the 1.7.0 gap-filler defaults (unspanned back-off,
+    // This file tests fix 11 as released; the 1.7.0 gap-filler defaults (unspanned back-off,
     // floor 1, shorter-word retry, overlap join) are pinned off so they cannot close its gaps.
     for (const char* f : {"TESSERACT_GAPFILL_BACKOFF_UNSPANNED", "TESSERACT_GAPFILL_FLOOR1",
                           "TESSERACT_GAPFILL_MULTIK", "TESSERACT_GAPFILL_OVERLAP"})
@@ -133,12 +133,12 @@ bool piecesInGenome(const std::string& s, const std::string& g) {
     return true;
 }
 
-// ---- T-G0: keep-flank emission (build_v3: alias of T03) ---------------------------
+// ---- T-G0: keep-flank emission (1.4-dev: alias of fix 3) ---------------------------
 // Two unitigs with no graph path between them, which the scaffolder joins across
 // Ns: B starts `gapOrOverlap` bases after A ends (negative: B's first bases
 // repeat A's last ones -- two dead ends overlapping by less than k-1, so the
 // graph has no edge). `mismatch` >= 0 plants a substitution in B's copy of the
-// overlap. Release drops B's first k-1 bases. build_v3: GAP_KEEP_FLANK=1 must be exactly
+// overlap. Release drops B's first k-1 bases. 1.4-dev: GAP_KEEP_FLANK=1 must be exactly
 // TESSERACT_FIX_GAP_FLANK=1 (resolve() keeps the release layout; restoreGapFlanks() after gap
 // filling gives B's k-1 bases back), and the fix's own variable wins over the alias.
 void keepFlankCase(int k, long gapOrOverlap, long mismatch, const std::string& tag) {
@@ -194,7 +194,7 @@ void keepFlankCase(int k, long gapOrOverlap, long mismatch, const std::string& t
     const size_t n = off.st.gapBases;
     check(sOff == A + std::string(n, 'N') + B.substr(ov), tag + " flag off: release drops k-1 bases after the gap");
     check(off.restored == off.seqs, tag + " flag off: nothing to restore");
-    check(alias.seqs == off.seqs, tag + " alias: resolve() keeps the release layout (T03)");
+    check(alias.seqs == off.seqs, tag + " alias: resolve() keeps the release layout (fix 3)");
     check(alias.restored == own.restored && alias.seqs == own.seqs,
           tag + " GAP_KEEP_FLANK=1 is byte-identical to TESSERACT_FIX_GAP_FLANK=1");
     check(aliasOff.restored == off.restored, tag + " GAP_KEEP_FLANK=0 is release");
@@ -223,7 +223,7 @@ void testKeepFlank() {
     keepFlankCase(31, -20, -1, "T-G0 exact overlap 20");
     keepFlankCase(61, -45, 10, "T-G0 overlap 45, one mismatch, k=61");
     keepFlankCase(61, -25, 10, "T-G0 overlap 25 with a mismatch, k=61");
-    // The package accepted "all" (keep every k-1 base, the literal rule); build_v3 retires it,
+    // The package accepted "all" (keep every k-1 base, the literal rule); 1.4-dev retires it,
     // and the table refuses it at startup like any other malformed value.
     const ts::env::Spec* spec = ts::env::find("TESSERACT_GAP_KEEP_FLANK");
     ts::env::Parsed p;
@@ -415,7 +415,7 @@ void testClashRule() {
     }
 }
 
-// Flag parsing: only an integer 1..200 turns the back-off on (build_v3: the table refuses the
+// Flag parsing: only an integer 1..200 turns the back-off on (1.4-dev: the table refuses the
 // malformed values at startup instead of reading them as off; see the header).
 void testBackoffParsing() {
     const std::string& G = genome();

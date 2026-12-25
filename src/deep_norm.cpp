@@ -1,6 +1,7 @@
 #include "deep_norm.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -80,7 +81,7 @@ std::vector<float> deepNormMedians(const SequenceStore& reads, const KmerTable& 
 }
 
 DeepNormStats deepNormApply(SequenceStore& reads, const KmerTable& trusted, int k, int threads,
-                            double peak, const DeepNormConfig& c) {
+                            double peak, const DeepNormConfig& c, std::vector<uint32_t>* held) {
     DeepNormStats s;
     s.peak = peak;
     if (!c.enabled() || !(peak > 0)) return s;
@@ -97,10 +98,68 @@ DeepNormStats deepNormApply(SequenceStore& reads, const KmerTable& trusted, int 
         ++(paired ? s.selectedPairs : s.selectedSingle);
         if (v == DeepNormVerdict::Keep) continue;
         ++(paired ? s.thinnedPairs : s.thinnedSingle);
+        if (held) {
+            held->push_back(static_cast<uint32_t>(r));
+            if (paired) held->push_back(static_cast<uint32_t>(mt));
+            continue;
+        }
         reads.maskRange(r, 0, static_cast<uint32_t>(reads.length(r)));
         if (paired) reads.maskRange(mt, 0, static_cast<uint32_t>(reads.length(mt)));
     }
     return s;
+}
+
+void DeepHold::hide(SequenceStore& reads, const std::vector<uint32_t>& ids) {
+    for (const uint32_t r : ids) {
+        const uint32_t len = reads.length(r);
+        for (uint32_t p = 0; p < len;) {
+            if (reads.baseAt(r, p) >= 0) { ++p; continue; }
+            const uint32_t from = p;
+            while (p < len && reads.baseAt(r, p) < 0) ++p;
+            marked_.push_back({r, from, p});
+        }
+        ids_.push_back(r);
+    }
+    // Marks are read before any read is hidden, so a read listed twice is still restored.
+    for (const uint32_t r : ids) reads.maskRange(r, 0, reads.length(r));
+}
+
+void DeepHold::release(SequenceStore& reads) {
+    for (const uint32_t r : ids_) reads.unmaskRange(r, 0, reads.length(r));
+    for (const Run& m : marked_) reads.maskRange(m.read, m.from, m.to);
+    std::vector<uint32_t>().swap(ids_);
+    std::vector<Run>().swap(marked_);
+}
+
+double binomialUpperTail(size_t hits, size_t n, double p) {
+    if (hits == 0) return 1.0;
+    if (hits > n || !(p > 0)) return 0.0;
+    if (p >= 1) return 1.0;
+    const double N = static_cast<double>(n), odds = p / (1.0 - p);
+    // Sum outwards from `hits`, away from the mean: the terms fall monotonically.
+    const bool upper = static_cast<double>(hits) > N * p;
+    const double start = static_cast<double>(upper ? hits : hits - 1);
+    double term = std::exp(std::lgamma(N + 1) - std::lgamma(start + 1) - std::lgamma(N - start + 1) +
+                           start * std::log(p) + (N - start) * std::log1p(-p));
+    double sum = 0;
+    for (double x = start; term > 0;) {
+        sum += term;
+        if (term < sum * 1e-17) break;
+        if (upper) { if (x >= N) break; term *= (N - x) / (x + 1) * odds; ++x; }
+        else       { if (x <= 0) break; term *= x / (N - x + 1) / odds; --x; }
+    }
+    return std::min(1.0, std::max(0.0, upper ? sum : 1.0 - sum));
+}
+
+GuardPairs deepNormGuardPairs(size_t pairs, size_t held, size_t fits, double minFit, double alpha) {
+    GuardPairs g;
+    g.denominator = pairs;
+    g.visible = held < pairs ? pairs - held : 0;
+    if (held == 0 || g.visible == 0) return g;
+    g.tail = binomialUpperTail(std::min(fits, g.visible), g.visible, minFit);
+    g.proven = g.tail <= alpha;
+    if (g.proven) g.denominator = g.visible;
+    return g;
 }
 
 void deepNormPrintCounts(std::FILE* out, const DeepNormConfig& c, const DeepNormStats& s) {

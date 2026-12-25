@@ -3,7 +3,7 @@
 // from simplify() when the flags are on. Hand-built graphs with real (k-1) overlaps, validate()
 // and the overlap check of the fixture after every operation.
 //
-// G1 (review/v18/understand/graph.md 4.3, PLAN.md 1.1):
+// G1 (1.8 plan, 1.1):
 //   1. The nested example of graph.md 4.3: true path 435 -> 706 (317x) -> 1031 (372x) -> 256,
 //      error path 435 -> 1374 (32x) -> {1656 (16x) -> 256 | 2155 (24x) -> 1031}, all routes
 //      the same length. The three error unitigs go at ratio 0.2; popBubbles pops none of them;

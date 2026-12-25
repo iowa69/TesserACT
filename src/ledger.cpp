@@ -297,7 +297,7 @@ void graphRow(int k, int round, std::string_view rule, long long nodeId, long lo
         if (!gFullMode) {
             // Keep every non-removal, every removal with a ratio of at least 0.1 (about half a
             // rule's threshold), the long and the deep ones, and a deterministic 1 in 128 of the
-            // rest, removals without a ratio (isolated) included. On sample 64 the earlier
+            // rest, removals without a ratio (isolated) included. On E. coli library 2 the earlier
             // "ratio >= 0.05 or none" kept ~440k of 2.16M rows, hit the cap at k=99 and lost
             // every row of the last rungs; this keeps ~135k and all rungs.
             // Decision-matrix rows ("dm:<cell>") follow the engine's own TESSERACT_DM_LEDGER policy

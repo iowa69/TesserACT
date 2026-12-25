@@ -345,7 +345,7 @@ struct DefaultRow {
     const char* predicate; long long n; long long bad; const char* source;
 };
 
-// DECISION_MATRIX.md section 4. Counts n = error-like + in-ref of the pooled 64 + 66 final-rung
+// DECISION_MATRIX.md section 4. Counts n = error-like + in-ref of the pooled E. coli library 1 and 2 final-rung
 // graphs (the in-ref proxy label of 4.4); 0 where the document gives none. `fixed` rows are the
 // present 1.7 rules (never demoted); everything else needs n >= min_n and upper <= tau to act.
 const DefaultRow kDefaultRows[] = {
@@ -359,7 +359,7 @@ const DefaultRow kDefaultRows[] = {
     {"TIP", "TIP.9", 90, "KEEP", "act", "", 0, 0, "4.2: default"},
     // 4.3 BULGE
     {"BULGE", "BUL.0", 10, "KEEP", "act", "ctx>=1.3;r_b>=0.3", 0, 0, "4.3: difference between repeat copies (R7)"},
-    {"BULGE", "BUL.1", 20, "REMOVE", "act", "len_k<=L_bulge;r_b<0.2;dead_end_delta<=0", 471, 7, "4.3: superbubble rule 287/3 (64) + 177/4 (66)"},
+    {"BULGE", "BUL.1", 20, "REMOVE", "act", "len_k<=L_bulge;r_b<0.2;dead_end_delta<=0", 471, 7, "4.3: superbubble rule 287/3 + 177/4 (two libraries)"},
     {"BULGE", "BUL.2a", 30, "REMOVE", "act", "len_k<=L_bulge;r_b>=0.2;r_b<0.3;d_rel<0.5;edits<=2;s_model<=sm_nb;dead_end_delta<=0", 53, 3, "4.3: 0.2-0.3 band, 50/3"},
     {"BULGE", "BUL.2b", 31, "REMOVE", "act", "len_k<=L_bulge;r_b>=0.2;r_b<0.3;d_rel<0.5;homopolymer=1;s_model<=sm_nb;dead_end_delta<=0", 53, 3, "4.3: 0.2-0.3 band, homopolymer indel (shares the 50/3)"},
     {"BULGE", "BUL.L", 40, "REMOVE", "fixed", "d_rel<0.35;identity>=identity_min;dead_end_delta<=0;len_k<=L_bulge", 0, 0, "4.3: present absolute cap graph.cpp:675 against s(u); I3 and the length cap added"},
@@ -783,7 +783,7 @@ bool Engine::wantRow(Class c, const Decision& d, const Features& f, const Contex
     // sample (5.1): full rows for JOIN, GAP, REP, every DEFER, demotion, unknown feature and final-rung
     // decision; every other act (and keep) by a deterministic 1 % of the object key. (The earlier policy
     // also wrote every act with ratio >= 0.05 or none: 39 % of all decisions on a toy graph, about the
-    // 440k of 2.16M rows that hit the graph-row cap on sample 64.)
+    // 440k of 2.16M rows that hit the graph-row cap on E. coli library 2.)
     if (d.effective == Verdict::Defer || d.demoted || !d.unknown.empty() || ctx.finalRung) return true;
     if (c == Class::JOIN || c == Class::GAP || c == Class::REP) return true;
     (void)f;

@@ -13,7 +13,8 @@ enum : uint8_t { kNotSolid = 0, kReadAbsent = 1, kReadSupported = 2 };
 }  // namespace
 
 CarryGateStats gateCarryOnlyJunctions(const std::vector<std::string>& carry, KmerTable& solid,
-                                      int k, uint32_t carryWeight, uint32_t cutoff, int mode) {
+                                      int k, uint32_t carryWeight, uint32_t cutoff, int mode,
+                                      const CarryJudge& judge) {
     CarryGateStats st;
     if (k < 2 || k > kMaxK || carryWeight == 0 || carry.empty() || solid.size() == 0) return st;
     const size_t K = static_cast<size_t>(k);
@@ -57,6 +58,8 @@ CarryGateStats gateCarryOnlyJunctions(const std::vector<std::string>& carry, Kme
     std::vector<uint8_t> state;
     std::vector<Kmer> canon;
     std::vector<Kmer> withheld;   // one entry per withheld occurrence
+    std::vector<CarryRun> runs;   // the candidates, and where their k-mers stand in `withheld`
+    std::vector<size_t> runStart;
 
     for (const std::string& c : carry) {
         if (c.size() < K) continue;
@@ -134,6 +137,10 @@ CarryGateStats gateCarryOnlyJunctions(const std::vector<std::string>& carry, Kme
             }
             ++st.candidates;
             if (mode > 0) {
+                if (judge) {
+                    runs.push_back({static_cast<size_t>(&c - carry.data()), i, j, readCount(canon[i - 1]), readCount(canon[j + 1])});
+                    runStart.push_back(withheld.size());
+                }
                 ++st.runsGated;
                 for (size_t p = i; p <= j; ++p) withheld.push_back(canon[p]);
             }
@@ -141,6 +148,16 @@ CarryGateStats gateCarryOnlyJunctions(const std::vector<std::string>& carry, Kme
         }
     }
 
+    if (!runs.empty()) {
+        const std::vector<char> keep = judge(runs);
+        std::vector<Kmer> rest;
+        for (size_t r = 0; r < runs.size(); ++r) {
+            if (r < keep.size() && keep[r]) { ++st.runsReleased; --st.runsGated; continue; }
+            const size_t end = r + 1 < runs.size() ? runStart[r + 1] : withheld.size();
+            rest.insert(rest.end(), withheld.begin() + static_cast<long>(runStart[r]), withheld.begin() + static_cast<long>(end));
+        }
+        withheld.swap(rest);
+    }
     for (const Kmer& x : withheld) {
         const uint32_t s = solid.get(x);
         if (s == 0) continue;

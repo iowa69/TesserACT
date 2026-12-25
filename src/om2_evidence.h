@@ -15,7 +15,7 @@
 //                (the locus_prior pilot rule, seam_pairs2.py), Poisson LR, abstain below
 //                lambda = 10
 //
-// The graph-side rules mirror om2/diverge/graph_first/tools/gate_eval.py (the oracle), except
+// The graph-side rules mirror gate_eval.py (the oracle), except
 // that theta is per connected component (a multi-copy plasmid component is not a repeat).
 // Everything here is read-only with respect to the assembly.
 #pragma once

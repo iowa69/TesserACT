@@ -1,8 +1,8 @@
-// T01 (build_v3, G-graph): carry-only junctions and TESSERACT_FIX_CARRY_READ_GATE.
+// fix 1 (1.4-dev, graph): carry-only junctions and TESSERACT_FIX_CARRY_READ_GATE.
 //
-// Uses the real loci of the K2-only misassembly NODE_337 (A. baumannii GCF016919505v2,
-// NZ_CP070362.2 near 2219123 and 1850346): both contain the 20 bp word W at 300..319,
-// and the carried chimera A-left + W + B-right is the shape of NODE_337. Counting runs
+// Uses the two real loci of a misassembly in a public A. baumannii genome (two places
+// of its chromosome): both contain the 20 bp word W at 300..319,
+// and the carried chimera A-left + W + B-right is the shape of that contig. Counting runs
 // through the release path the assembler uses at every rung after the first --
 // KmerCounter::count(reads, carry, 4) then extractSolid(2) -- and the gate is the one
 // Assembler::iterate() calls.
@@ -149,7 +149,7 @@ int main() {
     const std::string chimera = A.substr(0, 320) + B.substr(320);
     const std::string chimJunction = chimera.substr(299, 22);   // the 22-mer no read holds
 
-    // ---------------- Case 1: the NODE_337 chimera ----------------
+    // ---------------- Case 1: the chimera of that genome ----------------
     std::printf("case 1: carried chimera A-left+W+B-right, k=%d, weight %u, cutoff %u\n", k, w, cutoff);
     std::vector<std::string> reads;
     tile(A, 0, A.size(), 150, 10, reads);

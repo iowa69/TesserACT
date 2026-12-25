@@ -1,6 +1,7 @@
 #include <map>
 #include <set>
 #include "assembler.h"
+#include "thin_cores.h"
 #include "defaults.h"
 #include "polish_quality.h"
 
@@ -25,13 +26,17 @@
 #include "emit_fixflags.h"
 #include "emit_post.h"
 #include "dropout_bridge.h"
+#include "tip_overlap.h"
 #include "counter.h"
 #include "ec_fit.h"
 #include "envflags.h"
+#include "fill_check.h"
 #include "evaluate.h"
 #include "gapfill.h"
+#include "gapfill_copy.h"
 #include "gapfill_thread.h"
 #include "gap_evidence.h"
+#include "gap_posterior.h"
 #include "mappolish.h"
 #include "om2_clonal.h"
 #include "om2_close.h"
@@ -40,13 +45,19 @@
 #include "om2_ledger.h"
 #include "p2_emit.h"
 #include "p2_emitb.h"
+#include "one_place.h"
 #include "pairends.h"
 #include "replicon.h"
+#include "core_wiring.h"
 #include "gfa.h"
 #include "graph_fix_flags.h"
 #include "dm_audit.h"
 #include "ledger.h"
 #include "polish.h"
+#include "polish_locus.h"
+#include "short_pieces.h"
+#include "thin_organism.h"
+#include "base_certainty.h"
 #include "resolve.h"
 #include "selfcal.h"
 #include "tandem_cert.h"
@@ -626,9 +637,9 @@ std::set<std::pair<uint64_t, uint64_t>> nominateOverTipIndex(
 // Returns the set of oriented end-pairs with at least `minVotes` supporting pairs, keyed
 // as (min(a,b), max(a,b)) where an oriented end is (unitig << 1) | end.
 //
-// Declared in gap_evidence.h (external linkage since build_v3, so it can be tested).
+// Declared in gap_evidence.h (external linkage since 1.4-dev, so it can be tested).
 //
-// T08 (build_v3, TESSERACT_FIX_GAP_NOMINATOR=1, default off). The legacy walk below has
+// fix 8 (1.4-dev, TESSERACT_FIX_GAP_NOMINATOR=1, default off). The legacy walk below has
 // three faults, each of which makes nomination depend on how a unitig happens to be
 // STORED rather than on the graph: (1) it reuses the tip's end `1 - e` for every node,
 // so after a link that flips stored orientation it leaves the predecessor through its
@@ -735,7 +746,7 @@ namespace {
 // Only EXACT dovetails longer than `minOverlap` are trimmed, and only from the shorter
 // partner, so the longer contig is never shortened and no sequence disappears from the
 // assembly -- it remains, once, on the contig better placed to carry it.
-// Dovetail and findTerminalDovetails() live in emit_post.cpp (G-emit), unchanged, beside the
+// Dovetail and findTerminalDovetails() live in emit_post.cpp (emission), unchanged, beside the
 // trim that consumes them, so the trim can be driven by tests.
 
 }  // namespace
@@ -834,10 +845,10 @@ std::vector<int> Assembler::baseKLadder() const {
     // fraction of the k=21 k-mer mass that survives to k=127:
     //
     //     isolate           mean  p50  p90   k=95  k=127   old top rung
-    //     GCF010364725v2    151   130  300    50%    35%    55
-    //     GCF046268025v1    164   146  301    55%    41%    95
-    //     GCF045347525v1    201   187  351    62%    49%    127
-    //     GCF026547035v1    141   151  151    40%    17%    95
+    //     library A         151   130  300    50%    35%    55
+    //     library B         164   146  301    55%    41%    95
+    //     library C         201   187  351    62%    49%    127
+    //     library D         141   151  151    40%    17%    95
     //
     // The binning is anti-correlated with what it is protecting. The library that keeps the
     // MOST k-mer mass at k=127 (35%) was capped at k=55, while the fixed-length 151 bp
@@ -881,6 +892,9 @@ std::vector<int> Assembler::baseKLadder() const {
     return {15, 21};
 }
 
+// TESSERACT_WEAK_KMER (weak_kmer.h): 0 off, 1 admit witnessed k-mers below the cutoff, 2 log only.
+static int weakKmerMode() { return static_cast<int>(env::integer("TESSERACT_WEAK_KMER", 0)); }
+
 bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, UnitigGraph& graph,
                         double& meanCoverage, KIteration& it, std::string& error,
                         double prevPeak) {
@@ -888,7 +902,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     it.k = k;
     it.carryOverContigs = carryOver.size();
 
-    // ---- v1.8 WP-G: TESSERACT_SPADES_EC_BOUND (PORT_SPEC 5.9) and EARLY_GAPCLOSE (5.11) ----
+    // ---- v1.8 WP-G: TESSERACT_SPADES_EC_BOUND (the port specification 5.9) and EARLY_GAPCLOSE (5.11) ----
     // The fitted connection bound needs the histogram of the READS ALONE. When the main count
     // below carries the previous rung's contigs at weight 4 (the default), its histogram has
     // them in it; the counter therefore snapshots the reads-only histogram between the reads and
@@ -923,7 +937,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     //
     // The gate must key off a number the boost cannot contaminate. Using the
     // PREVIOUS k's observed peak is self-defeating: raising the weight inflates
-    // that peak (23.0 at k=55 -> 47.0 at k=77 on ERR6293532), which switches the
+    // that peak (23.0 at k=55 -> 47.0 at k=77 on one 2x250 library), which switches the
     // gate back off at the next rung -- exactly where coverage is thinnest.
     //
     // So project from the FIRST rung, which is counted with no carry-over at all
@@ -931,14 +945,14 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     //
     //     peak(k) ~ peak(k0) * (L - k + 1) / (L - k0 + 1)
     //
-    // Checked on ERR6293532 (L=251, peak(21)=25.0): predicts 13.5 at k=127
+    // Checked on the same library (L=251, peak(21)=25.0): predicts 13.5 at k=127
     // against 13.35 observed.
     const uint32_t kCarryWeight = static_cast<uint32_t>(env::integer("TESSERACT_CARRY_WEIGHT", 4));
     // Threshold on the PROJECTED peak at the final rung. Calibrated against the two
     // strains that bracket the decision:
     //
-    //   ERR11578724  peak(k=21)=47  -> projects 25.4 at k=127; boosting gives +337%
-    //   ERR5056274   peak(k=21)=61  -> projects ~33   at k=127; boosting COSTS -51%
+    //   thin library peak(k=21)=47  -> projects 25.4 at k=127; boosting gives +337%
+    //   other library peak(k=21)=61  -> projects ~33   at k=127; boosting COSTS -51%
     //
     // 30 sits between them with margin either side. NOTE: this is calibrated on a
     // handful of strains and wants confirming on a held-out set before it is trusted
@@ -977,7 +991,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     // Projecting per-rung is too timid: on a library whose final peak is 24, the
     // early rungs project well above the threshold, so the boost fires only at the
     // last k -- far too late to build the contiguity the later rungs inherit. That
-    // is measurable: ERR11578724 scored 8,989 with a per-rung gate against 40,819
+    // is measurable: the thin library above scored 8,989 with a per-rung gate against 40,819
     // with the weight applied throughout. What matters is whether the assembly will
     // END thin, because the final rung is where the reported contigs come from.
     //
@@ -1035,18 +1049,31 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     }
 
     KmerTable solid;
+    counter.setWeakKmers(&reads_, weakKmerMode(), weakErrorRates_);
     counter.extractSolid(opt_.forcedCutoff, solid);
+    if (weakErrorRates_.all <= 0) weakErrorRates_ = counter.weakErrorRates();   // --no-correct: the first rung measures them
     const CountingStats& cs = counter.stats();
     if (wantReadsOnly) readsOnlyHist = cs.readsOnlyHistogram;
-    // T01 (build_v3): a junction the previous rung formed across a short word shared by two
+    // fix 1 (1.4-dev): a junction the previous rung formed across a short word shared by two
     // loci has no read support at this k and is solid only through the carry weight. Mode 0
     // (flag unset) is a dry run that changes nothing; see carry_gate.h. The counter line is
     // printed on every rung, zeros included.
     {
-        const int gateMode = fixflags::fixLevel("TESSERACT_FIX_CARRY_READ_GATE", 2);
+        // TESSERACT_CARRY_GATE_MAX_K (0 = no limit, the released rule): above this k the gate only
+        // counts. An experiment: which k withholds good junctions.
+        const int gateMaxK = static_cast<int>(env::integer("TESSERACT_CARRY_GATE_MAX_K", 0));
+        const int gateMode = (gateMaxK > 0 && k > gateMaxK)
+                                 ? 0 : fixflags::fixLevel("TESSERACT_FIX_CARRY_READ_GATE", 2);
         CarryGateStats gs;
         if (kCarryWeighted && carryWeight > 0 && !carryOver.empty()) {
-            gs = gateCarryOnlyJunctions(carryOver, solid, k, carryWeight, cs.cutoff, gateMode);
+            // TESSERACT_LADDER_LEARN (ladder_learn.h): what the gate would withhold is first shown to the reads as sequenced.
+            const long long learnMode = env::integer("TESSERACT_LADDER_LEARN", 0);
+            CarryJudge judge;
+            if (learnMode != 0)
+                judge = [&](const std::vector<CarryRun>& runs) {
+                    return ladder::judge(reads_, carryOver, runs, k, finalK_, opt_.threads, learnMode == 1, opt_.verbose, ladderModel_);
+                };
+            gs = gateCarryOnlyJunctions(carryOver, solid, k, carryWeight, cs.cutoff, gateMode, judge);
         }
         if (opt_.verbose) {
             std::fprintf(stderr,
@@ -1254,7 +1281,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     // 99% of their trimmed overlaps matched where SPAdes, whose graph never breaks there, joins.
     const size_t kGapCloseStub = defaults::gapCloseStub();
     const size_t kGapCloseStubMin = static_cast<size_t>(env::integer("TESSERACT_GAPCLOSE_STUB_MIN", 25));
-    // T15 (build_v3): the gap closer reports on EVERY rung once it is configured, zeros
+    // fix 15 (1.4-dev): the gap closer reports on EVERY rung once it is configured, zeros
     // included, and says so when it is off -- a rung with nothing to close used to print
     // nothing, which a log from a binary without the feature cannot be told apart from.
     // The legacy "gap close:" line keeps its format (its second number is every end-pair
@@ -1301,7 +1328,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
                      fixflags::fixLevel("TESSERACT_FIX_GAP_NOMINATOR"));
     }
     // v1.8 SPAdes ports that act after gap closing, as SPAdes' "simplification cleanup" does
-    // (PORT_SPEC 5.7 and 5.6; src/graph.h): TESSERACT_SPADES_CLEANUP clips tips and pops bubbles
+    // (the port specification 5.7 and 5.6; src/graph.h): TESSERACT_SPADES_CLEANUP clips tips and pops bubbles
     // again on the graph the gap closer left, with simplify()'s rules at their full values;
     // TESSERACT_SPADES_ISOLATED_FINAL then drops short isolated unitigs by length alone. Both
     // default off: with neither set the call returns at once, touches nothing and prints nothing.
@@ -1314,7 +1341,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
         graph.setSelfcal(nullptr);
         scRung.reset();
     }
-    // T28 (build_v3): hairpin links kept or dropped by compaction on this rung's graph.
+    // fix 28 (1.4-dev): hairpin links kept or dropped by compaction on this rung's graph.
     if (opt_.verbose) {
         std::fprintf(stderr, "  k=%-3d [hairpin_keep] enabled=%d kept=%zu dropped=%zu\n", k,
                      graph.keepHairpins() ? 1 : 0, graph.hairpinsKept(), graph.hairpinsDropped());
@@ -1348,7 +1375,7 @@ bool Assembler::run(std::string& error) {
         if (!l.r1.empty()) report_.inputFiles.push_back(l.r1);
         if (!l.r2.empty()) report_.inputFiles.push_back(l.r2);
     }
-    // G-emit fix switches: a malformed value would otherwise run as a silent null arm.
+    // emission fix switches: a malformed value would otherwise run as a silent null arm.
     if (!emitfix::validate(error)) return false;
     emitfix::logSummary();
 
@@ -1496,7 +1523,7 @@ bool Assembler::run(std::string& error) {
     report_.maxReadLength = reads_.maxReadLength();
     report_.paired = reads_.paired();
     report_.qualityTrimmedBases = reads_.trimmedBases();
-    // T27: which reads held a non-ACGT base in the input. Taken now, before correction masks
+    // fix 27: which reads held a non-ACGT base in the input. Taken now, before correction masks
     // anything, because afterwards an ambiguity bit no longer says where it came from. Only
     // built when TESSERACT_FIX_GAPFILL_SKIP_INPUT_N is on.
     std::vector<uint8_t> inputAmbiguousReads;
@@ -1544,11 +1571,16 @@ bool Assembler::run(std::string& error) {
     // exceeds kOriginalMaxDepth. The estimate is the QC report's depth when one was given, else
     // the loaded bases over 5 Mb (the engine has no genome size of its own). The quality-aware
     // polisher, when on, keeps the copy regardless.
+    // TESSERACT_TIPS wants them at any depth, but only at the end of the ladder: read from the files again there.
+    bool reloadForTips = false;
     if (reads_.hasOriginalQualities() && !quality_consensus::enabled()) {
         const bool fromQc = !opt_.qcPath.empty() && qc_.readDepth > 0;
         const double depth = fromQc ? qc_.readDepth : static_cast<double>(reads_.totalBases()) / 5e6;
         const bool keep = depth <= defaults::kOriginalMaxDepth;
-        if (!keep) reads_.dropOriginals();
+        // TESSERACT_LADDER_LEARN reads them during the ladder: kept hidden from every other stage until the ladder ends.
+        if (!keep && env::integer("TESSERACT_LADDER_LEARN", 0) != 0) reads_.hideOriginals();
+        else if (!keep) reads_.dropOriginals();
+        reloadForTips = !keep && env::integer("TESSERACT_TIPS", 0) != 0;
         std::fprintf(stderr, "[gapfill-original] depth=%.1f source=%s max=%.0f kept=%d\n", depth,
                      fromQc ? "qc" : "bases/5Mb", defaults::kOriginalMaxDepth, keep ? 1 : 0);
     }
@@ -1556,6 +1588,10 @@ bool Assembler::run(std::string& error) {
     const std::vector<int> ladder = resolveKLadder();
     stats_.kUsed = ladder;
 
+    const int deepVisible = static_cast<int>(env::integer("TESSERACT_DEEP_VISIBLE", 0));
+    size_t thinnedPairs = 0;         // pairs DEEP_NORM masked; the library guard asks
+    std::vector<uint32_t> thinned;   // TESSERACT_DEEP_VISIBLE=1: their reads, hidden rather than lost
+    DeepHold deepHold;               // (deep_norm.h)
     if (opt_.correctReads && !ladder.empty()) {
         // Correcting against the smallest k: short k-mers stay above the
         // abundance cutoff even in thin coverage, so the trusted set covers the
@@ -1582,14 +1618,23 @@ bool Assembler::run(std::string& error) {
             return false;
         }
         KmerTable trusted;
+        // A read that witnesses a dropout must not be masked there by the corrector, so its weak
+        // k-mers are trusted too; and only this count, of uncorrected reads, shows the error rate.
+        cc.setWeakKmers(&reads_, weakKmerMode(), {});
         cc.extractSolid(opt_.trustCutoff, trusted);
+        weakErrorRates_ = cc.weakErrorRates();
+        // Before the thinning below: what it masks was sequenced, and TESSERACT_POLISH_LOCUS lets it vote.
+        if (locus::mode() != 0) reads_.rememberInput();
         // Phase 2 (p2/plasmid): DEEP_NORM thinning of ultra-deep read pairs, off unless
         // TESSERACT_DEEP_NORM > 0 (deep_norm.h). Unset, nothing is computed and no read is
         // touched; the counter line is printed either way.
         {
             const DeepNormConfig dn = deepNormConfigFromEnv();
             const DeepNormStats dns = deepNormApply(reads_, trusted, kc, opt_.threads,
-                                                    cc.stats().peakCoverage, dn);
+                                                    cc.stats().peakCoverage, dn,
+                                                    deepVisible == 1 ? &thinned : nullptr);
+            deepHold.hide(reads_, thinned);
+            thinnedPairs = dns.thinnedPairs;
             if (dn.enabled() && opt_.verbose) {
                 // The line of the dn7 and b3b6d41 binaries, unchanged.
                 std::fprintf(stderr, "  [deep_norm] sel=%.1f target=%.1f peak=%.1f "
@@ -1640,7 +1685,7 @@ bool Assembler::run(std::string& error) {
             }
         }
     } else {
-        // build_v3 (A2): the T30 counter correctReads() prints on every call, idle form for a
+        // 1.4-dev (A2): the fix 30 counter correctReads() prints on every call, idle form for a
         // run without read correction (--no-correct), so the flag's line is on every run.
         // p2/plasmid: DEEP_NORM runs inside read correction; idle form of its counter line.
         deepNormPrintCounts(stderr, deepNormConfigFromEnv(), DeepNormStats());
@@ -1720,6 +1765,7 @@ bool Assembler::run(std::string& error) {
             }
         }
     }
+    if (reads_.originalsHidden()) reads_.dropOriginals();   // kept for TESSERACT_LADDER_LEARN alone; TIPS reads them again below
 
     const auto batchEntry = diagnosticBatch.enter(opt_, graph, reads_, total.elapsed(), error);
     if (batchEntry == dev::ForkBatch::Entry::Failed) return false;
@@ -1763,27 +1809,85 @@ bool Assembler::run(std::string& error) {
             s.noValidKmerNodes, s.allocationBytes, measurementTime.elapsed());
     }
 
-    // TESSERACT_DROPOUT_BRIDGE (default ON since 1.4.0, src/defaults.h; =0 turns it off; combo2
-    // PKG-BRIDGE): bridge facing dead ends
+    // OF (TESSERACT_DROPOUT_SINGLE=1; src/dropout_single.h): the bridges that rest on one fragment,
+    // kept until contigs.fasta is written, where their weak bases are lower-cased.
+    std::vector<dsingle::Junction> singleJunctions;
+    // One fragment supports one join (dropout_bridge.h): shared by the stages that join dead ends while
+    // TESSERACT_SINGLE_GUARD or TESSERACT_TIPS acts.
+    std::set<uint64_t> spentFragments;
+    std::set<uint64_t>* const oneJoin =
+        env::integer("TESSERACT_SINGLE_GUARD", 0) == 1 || env::integer("TESSERACT_TIPS", 0) == 1 ? &spentFragments : nullptr;
+
+    // TESSERACT_GAP_POSTERIOR (default 0): dead ends of the final graph that meet without a gap,
+    // joined on the posterior of gap_posterior.h. Before the bridge, which would need two fragments.
+    if (const int gapPosterior = static_cast<int>(env::integer("TESSERACT_GAP_POSTERIOR", 0)))
+        closeGapsByPosterior(graph, reads_, opt_.threads, gapPosterior, oneJoin, &singleJunctions);
+    if (reloadForTips) reads_.reloadOriginals(opt_.libraries, opt_.threads);
+
+    // TESSERACT_DROPOUT_BRIDGE (default ON since 1.4.0, src/defaults.h; =0 turns it off; option package
+    // option package BRIDGE): bridge facing dead ends
     // across read-coverage dropouts from reads that span them, once, on the final-rung
-    // simplified graph, before the resolver. See dropout_bridge.h. build_v3: both flags are
+    // simplified graph, before the resolver. See dropout_bridge.h. 1.4-dev: both flags are
     // strict table flags (a malformed value stops the run at startup with exit 2, instead of
     // the package's own "disabled" line), and the counter line is printed on every run, with
     // enabled=0 and zeros when the bridge is off (OBJECTIVE A2).
     {
         const uint32_t minReads =
             static_cast<uint32_t>(env::integer("TESSERACT_DROPOUT_BRIDGE_MIN_READS", 2));
+        const bool guardAsked = env::integer("TESSERACT_SINGLE_GUARD", 0) != 0;
+        if ((guardAsked || env::integer("TESSERACT_DROPOUT_SINGLE", 0) != 0) && (!defaults::dropoutBridge() || minReads > 2))
+            std::fprintf(stderr, "[dropout-single] warning: %s has no effect: %s\n",
+                         guardAsked ? "TESSERACT_SINGLE_GUARD" : "TESSERACT_DROPOUT_SINGLE",
+                         defaults::dropoutBridge() ? "TESSERACT_DROPOUT_BRIDGE_MIN_READS asks for more than two fragments"
+                                                   : "the dropout bridge it extends is off (TESSERACT_DROPOUT_BRIDGE=0)");
         if (defaults::dropoutBridge()) {
             const bool bridgeTrace = env::on("TESSERACT_JOIN_TRACE", false);
-            const DropoutBridgeStats bs = bridgeDropouts(graph, reads_, opt_.threads, minReads, bridgeTrace);
+            const DropoutBridgeStats bs = bridgeDropouts(graph, reads_, opt_.threads, minReads, bridgeTrace, &spentFragments);
             std::fprintf(stderr, "%s\n", formatDropoutBridgeStats(bs).c_str());
             if (!bs.error.empty()) { error = bs.error; return false; }
+            singleJunctions.insert(singleJunctions.end(), bs.singleJunctions.begin(), bs.singleJunctions.end());
         } else {
             DropoutBridgeStats idle;
             idle.k = graph.k();
             idle.minReads = minReads;
             std::fprintf(stderr, "%s\n", formatDropoutBridgeStats(idle).c_str());
         }
+    }
+
+    // OV (TESSERACT_TIP_OVERLAP, default 0; src/tip_overlap.h): two dead ends whose tips overlap but
+    // differ at a few bases, joined when the fragments that cross both tips settle every differing
+    // base and exclude two repeat copies. 1 = decide, 2 = audit (measured, decided and logged; the
+    // graph is not touched). Unset or 0: the stage is not entered and prints nothing.
+    {
+        const int tipOverlapMode = static_cast<int>(env::integer("TESSERACT_TIP_OVERLAP", 0));
+        if (tipOverlapMode != 0) {
+            const tipov::Stats ts = tipov::run(graph, reads_, opt_.threads, tipOverlapMode, tipov::kAlpha, tipov::kMinControls, false,
+                                               env::integer("TESSERACT_TIPS", 0) == 1, oneJoin);
+            if (!ts.error.empty()) { error = ts.error; return false; }
+        }
+        // TIPS (TESSERACT_TIPS, default 0): the same pairs, judged by the fragments that reach both flanks,
+        // the base qualities and the library's own decoys. Bases it does not settle are marked with OF's.
+        const int tipsMode = static_cast<int>(env::integer("TESSERACT_TIPS", 0));
+        if (tipsMode != 0) {
+            const tipov::Stats ts = tipov::run(graph, reads_, opt_.threads, tipsMode, tipov::kAlpha, tipov::kMinControls, true, false, oneJoin);
+            if (!ts.error.empty()) { error = ts.error; return false; }
+            singleJunctions.insert(singleJunctions.end(), ts.junctions.begin(), ts.junctions.end());
+        }
+        if (reads_.originalsHidden()) reads_.dropOriginals();   // reloaded for TIPS alone, and TIPS is done
+    }
+
+    // TESSERACT_CORE_WIRING (default 0): collapsed cores whose entry-to-exit pairing is proven by the
+    // templates get one copy per pair before the resolver sees the graph. See core_wiring.h.
+    const long long coreWiring = env::integer("TESSERACT_CORE_WIRING", 0);
+    if (coreWiring != 0 && opt_.resolveRepeats) {
+        util::Timer wiringTime;
+        const corewire::Stats ws = corewire::run(graph, reads_, opt_.threads, coreWiring == 1,
+                                                 env::on("TESSERACT_JOIN_TRACE", false));
+        std::fprintf(stderr,
+            "[core-wiring] mode=%lld rounds=%d cores=%zu loops=%zu split=%zu copies=%zu merged=%zu windows=%d "
+            "rate=%.3f rho=%.2f eta=%.4f max_insert=%d thin_paths=%zu contrary=%.0f of %.0f seconds=%.1f\n",
+            coreWiring, ws.rounds, ws.cores, ws.loops, ws.split, ws.copies, ws.merged, ws.windows, ws.rate, ws.rho,
+            ws.eta, ws.maxInsert, ws.thin, ws.contrary, ws.carried, wiringTime.elapsed());
     }
 
     const int finalK = graph.k();
@@ -1796,7 +1900,7 @@ bool Assembler::run(std::string& error) {
     // here because the classification that consumes it runs much later, after gap
     // closing and polishing have had their turn at the sequences.
     std::vector<char> layoutMembers;
-    // T03 (G-resolve): what each scaffold gap must look like if it is still open after gap
+    // fix 3 (resolver): what each scaffold gap must look like if it is still open after gap
     // filling; applied by restoreGapFlanks() below. Empty unless TESSERACT_FIX_GAP_FLANK.
     std::vector<GapFlankRecord> gapFlankRecords;
 
@@ -1806,6 +1910,7 @@ bool Assembler::run(std::string& error) {
         PairedResolver resolver(graph, reads_, opt_.threads, opt_.minLinkSupport, opt_.tieRatio,
                                 opt_.linkSupportPerX);
         resolver.setScaffolding(opt_.scaffold);
+        resolver.setThinnedPairs(thinnedPairs, deepVisible);
 
         // The resolver's repeat test is depth-only and cannot tell a multi-copy plasmid
         // from a repeat. Only the exclusive-marker section of the model is read here --
@@ -2120,7 +2225,7 @@ bool Assembler::run(std::string& error) {
     // [4c/7] Organism Model 2.0, C2 (om2_close.cpp): repeat bridging, data-driven fills, labelled
     // allocation and circularisation. Default off (TESSERACT_OM2_CLOSE): unset, the stage returns
     // without touching the assembly, and only its counter line is printed.
-    // Integration (build_om2): with C1 judging, C2 attaches its fills to C1's rows (located in `seqs`
+    // Integration (model code): with C1 judging, C2 attaches its fills to C1's rows (located in `seqs`
     // by C1) instead of recording the gaps again, and C1's verdicts gate its bridges. C2's own rows
     // (wraps, and N-runs no C1 row owns) and the repeat-variant rows are kept for the writer (C3).
     const om2::CloseOptions om2CloseOpt = om2::CloseOptions::fromEnv();
@@ -2145,6 +2250,7 @@ bool Assembler::run(std::string& error) {
     // about the graph, not about the data: the reads that cross the join are
     // still in memory. Closing them here, before polishing, means the bases
     // that come back are polished with everything else.
+    std::vector<fillcheck::Tip> disputedTips;   // TESSERACT_WEAK_KMER (fill_check.h)
     if (opt_.gapFill && !seqs.empty()) {
         if (opt_.verbose) std::fprintf(stderr, "[5/7] scaffold gap closing\n");
         // Organism Model 2.0 C1e: with a SEAM context the ledger maps every gap to its junction,
@@ -2159,8 +2265,9 @@ bool Assembler::run(std::string& error) {
         // filter also asks for anchorable(), so its look-through and repeat guards do not
         // apply here. Built only when one of the two flags is set.
         GapFillThreadContext gapThreadCtx;
+        const bool gapCopyOn = env::integer("TESSERACT_GAPFILL_COPY", 0) != 0;
         const bool gapThreadOn = env::integer("TESSERACT_GAPFILL_THREAD_WORD", 0) != 0 ||
-                                 env::integer("TESSERACT_GAPFILL_DOMINANCE_CAL", 0) != 0;
+                                 env::integer("TESSERACT_GAPFILL_DOMINANCE_CAL", 0) != 0 || gapCopyOn;
         if (gapThreadOn) {
             gapThreadCtx.assemblyK = graph.k();
             const double single = report_.resolveRun && report_.resolve.theta > 0 ? report_.resolve.theta : graph.medianCoverage();
@@ -2172,11 +2279,30 @@ bool Assembler::run(std::string& error) {
                                     graph.nodes[u].coverage <= 1.5 * single;
             for (const auto& slot : tandem::controlSlots(graph, singleCopy, window, gapthread::kControlSlots))
                 gapThreadCtx.controls.push_back(graph.nodes[slot.first].seq.substr(slot.second, window));
+            if (gapCopyOn) {   // gapfill_copy.h
+                const size_t wide = 2 * gapcopy::kFlankMax + static_cast<size_t>(gapcopy::kControlGap);
+                for (const auto& slot : tandem::controlSlots(graph, singleCopy, wide, gapcopy::kControls))
+                    gapThreadCtx.copyControls.push_back(graph.nodes[slot.first].seq.substr(slot.second, wide));
+                gapThreadCtx.insertMean = report_.resolve.insert.usable ? report_.resolve.insert.mean : 0;
+                gapThreadCtx.insertSd = report_.resolve.insert.usable ? report_.resolve.insert.stddev : 0;
+                gapThreadCtx.copyJunctions = &singleJunctions;
+                gapThreadCtx.spentFragments = oneJoin;
+            }
         }
-        const GapFillStats gs = gapThreadOn
+        // TESSERACT_WEAK_KMER closes dropouts, which brings thin contig ends next to deep relatives:
+        // a fill must then not overwrite the thin locus' own bases (fill_check.h).
+        fillcheck::Context fillCheck;
+        fillCheck.mode = weakKmerMode();
+        if (fillCheck.mode > 0) {
+            fillCheck.errorRate = weakErrorRates_.all;
+            fillCheck.tips = &disputedTips;
+            fillCheck.known = fillcheck::locate(seqs, gapFlankRecords);
+        }
+        const GapFillStats gs = gapThreadOn || fillCheck.mode > 0
             ? closeGaps(seqs, reads_, opt_.threads, 31, 300,
                         inputAmbiguousReads.empty() ? nullptr : &inputAmbiguousReads,
-                        om2Mask ? &om2Allow : nullptr, om2Mask ? &om2Blocked : nullptr, &gapThreadCtx)
+                        om2Mask ? &om2Allow : nullptr, om2Mask ? &om2Blocked : nullptr,
+                        gapThreadOn ? &gapThreadCtx : nullptr, &fillCheck)
             : om2Mask
             ? closeGaps(seqs, reads_, opt_.threads, 31, 300,
                         inputAmbiguousReads.empty() ? nullptr : &inputAmbiguousReads, &om2Allow, &om2Blocked)
@@ -2204,10 +2330,13 @@ bool Assembler::run(std::string& error) {
     // Organism Model 2.0 C1 counter lines, on every run (zeros without TESSERACT_OM2_*).
     om2::SeamContext::printCounters(om2seam.get(), stderr);
 
-    // T03 (G-resolve): gaps the filler left open get back the k-1 bases the resolver's
+    // fix 3 (resolver): gaps the filler left open get back the k-1 bases the resolver's
     // layout left out -- after gap filling, before polishing. Called on every run: it
     // prints its counter line even with no records.
     restoreGapFlanks(seqs, gapFlankRecords);
+    if (!disputedTips.empty())
+        std::fprintf(stderr, "[gapfill-check-tips] tips=%zu masked_bases=%zu\n", disputedTips.size(),
+                     fillcheck::maskTips(seqs, disputedTips));
     // How much of the pileup has to back a base before it replaces what the
     // graph produced.
     //
@@ -2248,10 +2377,19 @@ bool Assembler::run(std::string& error) {
             }
             if (ps.basesChanged == 0) break;   // converged
         }
+        if (const int locusMode = locus::mode()) {
+            reads_.sortReplaced();
+            const locus::Stats ls = locus::run(seqs, reads_, opt_.threads, locusMode);
+            locus::logStats(ls);
+            std::fprintf(stderr, "[polish-locus] input bases kept for this pass: %.1f MB\n",
+                         static_cast<double>(reads_.rememberedBytes()) / 1048576.0);
+            reads_.forgetInput();
+            if (locusMode == 1) report_.polish.basesChanged += ls.changed;
+        }
         report_.polishSeconds = t.elapsed();
         report_.polishRun = true;
     }
-    // polishContigs prints the T02 [polish-n] line on every call; a run that never calls it
+    // polishContigs prints the fix 2 [polish-n] line on every call; a run that never calls it
     // prints the zero line here, so the counter is present on every run.
     if (!(opt_.polish && !seqs.empty() && opt_.polishPasses > 0)) logPolishNIdle();
 
@@ -2285,6 +2423,35 @@ bool Assembler::run(std::string& error) {
         }
     }
 
+    // TESSERACT_THIN_CORES (thin_cores.h): a way through a stretch two places share, of which each has lost
+    // one arm, is cut when molecules tie the arms the other way. After every joiner, so that none puts it back.
+    if (const int coresMode = thinp::thinCoresMode(); coresMode > 0 && !seqs.empty()) {
+        util::Timer t;
+        thinp::CoreStats cst;
+        const std::vector<thinp::Core> cores = thinp::judgeCores(seqs, reads_, opt_.threads, cst);
+        size_t cut = 0;
+        for (const thinp::Core& c : cores) {
+            cut += !c.keep;
+            std::fprintf(stderr, "  [thin_core] record=%u from=%u to=%u length=%zu in=%zu out=%zu across=%d expected=%.1f rival=%d "
+                                 "one_copy=%.1f unrelated=%.1f log_odds=%.1f %s\n", c.record, c.from, c.to, seqs[c.record].size(), c.in.size(), c.out.size(),
+                         c.across, c.expected, c.rival, c.oneCopy, c.unrelated, c.logOdds, c.loop ? "loop" : !c.keep ? "cut" : c.open ? "open" : "keep");
+        }
+        if (coresMode == 1 && cut) {
+            std::vector<size_t> origin;
+            const size_t had = seqs.size();
+            thinp::cutCores(seqs, cores, origin, minLen);
+            if (!layoutMembers.empty()) layoutMembers.resize(had, 0);
+            for (size_t i = had; i < seqs.size(); ++i) {
+                covs.push_back(covs[origin[i]]);
+                if (!layoutMembers.empty()) layoutMembers.push_back(layoutMembers[origin[i]]);
+                // The walk of a cut record belongs to neither half.
+                if (origin[i] < gfaPaths.size()) gfaPaths[origin[i]] = GfaPath();
+            }
+        }
+        std::fprintf(stderr, "[thin-cores] mode=%d arms=%zu cores=%zu cut=%zu placed_reads=%zu pairs=%zu stray=%zu stray_rate=%.2e "
+                             "median=%d longest=%d seconds=%.1f\n", coresMode, cst.arms, cores.size(), cut, cst.placedReads, cst.pairs,
+                     cst.strayPairs, cst.stray, cst.median, cst.longest, t.elapsed());
+    }
 
     // ---- order and name -------------------------------------------------
     // ---- what molecule is each contig on -----------------------------------
@@ -2299,16 +2466,21 @@ bool Assembler::run(std::string& error) {
     // the answer is reported in.
     RepliconAssignment replicons;
     {
-        std::unique_ptr<ContigEndLinks> links;
+        std::unique_ptr<ContigEndLinks> links, allLinks;
         // R2: a library the guard rejected gives no pair-based circle or plasmid-grouping call.
         if (reads_.pairCount() > 0 && report_.resolve.insert.usable && seqs.size() > 1 &&
             !report_.resolve.libGuard.fired) {
             if (opt_.verbose) std::fprintf(stderr, "      anchoring pairs onto final contigs\n");
             links.reset(new ContigEndLinks(seqs, reads_, report_.resolve.insert,
                                            opt_.threads));
+            if (!thinned.empty()) {           // TESSERACT_DEEP_VISIBLE=1: every pair, to nominate circles only
+                deepHold.release(reads_);
+                allLinks.reset(new ContigEndLinks(seqs, reads_, report_.resolve.insert, opt_.threads));
+                deepHold.hide(reads_, thinned);
+            }
         }
         replicons = assignReplicons(seqs, covs, layoutMembers, organismModel_,
-                                    links ? links.get() : nullptr, opt_.verbose);
+                                    links ? links.get() : nullptr, opt_.verbose, allLinks.get());
     }
 
     // ---- order the output as a genome, not as a length ranking ---------------
@@ -2415,7 +2587,7 @@ bool Assembler::run(std::string& error) {
                 idx < replicons.calls.size() &&
                 (replicons.calls[idx].cls == RepliconClass::Plasmid || replicons.calls[idx].circular);
         }
-        // T37: the release longest-first substring test, unchanged in every decision, with an
+        // fix 37: the release longest-first substring test, unchanged in every decision, with an
         // exact negative prefilter in front of each find (up to 180 s on one isolate before).
         contained = markContained(seqs, protectedCall, nullptr, &dedup);
         containedN = dedup.dropped;
@@ -2438,14 +2610,58 @@ bool Assembler::run(std::string& error) {
     std::vector<double> outCovs;
     std::vector<GfaPath> outPaths;
     // Per written scaffold: its walk (empty when it has none) and whether it is a protected
-    // call (plasmid or circular). Read by the G-emit split post-processing and AGP/GFA v2.
+    // call (plasmid or circular). Read by the emission split post-processing and AGP/GFA v2.
     std::vector<GfaPath> outPathOf;
     std::vector<char> outProtected;
+    // Their place in the file (blockOf, phaseOf): TESSERACT_ONE_PLACE orders the scaffolds it joined by the same rule.
+    std::vector<size_t> outBlock;
+    std::vector<int> outPhase;
     outSeqs.reserve(order.size());
     outNames.reserve(order.size());
+
+    // The pieces of a second, thin organism go to thin_contigs.fasta (thin_organism.h). Decided here, before a name is
+    // given, so that every output speaks of the same records. The graph file keeps all of them.
+    thinorganism::Result thinDna;
+    std::vector<std::string> thinSeqs, thinNames;
+    if (env::integer("TESSERACT_THIN_ORGANISM", 0) == 1) {
+        std::vector<thinorganism::Piece> unitigs(graph.nodes.size());
+        for (size_t u = 0; u < graph.nodes.size(); ++u) {
+            const Unitig& n = graph.nodes[u];
+            unitigs[u].seq = &n.seq;
+            unitigs[u].depth = n.coverage;
+            unitigs[u].gone = n.deleted;
+            unitigs[u].looseEnd = n.ends[0].empty() || n.ends[1].empty();
+            for (const auto& side : n.ends) for (const Link& l : side) unitigs[u].next.push_back(l.to);
+        }
+        std::vector<thinorganism::Record> all(seqs.size());
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            all[i].seq = &seqs[i];
+            all[i].depth = covs[i];
+            all[i].gone = contained[i] != 0;
+            all[i].named = i < replicons.calls.size() &&
+                           (replicons.calls[i].cls == RepliconClass::Plasmid || replicons.calls[i].circular);
+            if (i < gfaPaths.size()) for (const uint64_t o : gfaPaths[i].oriented) all[i].walk.push_back(static_cast<uint32_t>(o >> 1));
+        }
+        thinDna = thinorganism::judge(all, unitigs);
+        std::fprintf(stderr, "[thin-organism] certain=%d main_depth=%.1f main_bases=%zu thin_records=%zu thin_bases=%zu thin_depth=%.1f thin_parts=%zu\n",
+                     thinDna.certain ? 1 : 0, thinDna.mainDepth, thinDna.mainBases, thinDna.records, thinDna.bases, thinDna.thinDepth, thinDna.parts);
+    }
     for (size_t rank = 0; rank < order.size(); ++rank) {
         const size_t i = order[rank];
         if (contained[i]) continue;
+        if (i < thinDna.move.size() && thinDna.move[i]) {
+            for (size_t at = 0; at < seqs[i].size();) {          // contigs, as in contigs.fasta: cut at every gap
+                const size_t end = std::min(seqs[i].find_first_of("Nn", at), seqs[i].size());
+                if (end - at >= minLen) {
+                    char nm[96];
+                    std::snprintf(nm, sizeof(nm), "THIN_%zu_length_%zu_cov_%.4f", thinNames.size() + 1, end - at, covs[i]);
+                    thinNames.emplace_back(nm);
+                    thinSeqs.push_back(seqs[i].substr(at, end - at));
+                }
+                at = end + 1;
+            }
+            continue;
+        }
         // The replicon tag goes on the end of the existing name so nothing that parses
         // the old format breaks. `chr` and `plas` are the call; the trailing number on a
         // plasmid is a GROUP, present only when read pairs tied several contigs to the
@@ -2497,6 +2713,8 @@ bool Assembler::run(std::string& error) {
         outPathOf.push_back(i < gfaPaths.size() ? gfaPaths[i] : GfaPath());
         outProtected.push_back(i < replicons.calls.size() &&
                                (replicons.calls[i].cls == RepliconClass::Plasmid || replicons.calls[i].circular));
+        outBlock.push_back(blockOf(i));
+        outPhase.push_back(phaseOf(i));
         outSeqs.push_back(std::move(seqs[i]));
     }
     report_.command = opt_.commandLine;
@@ -2508,7 +2726,7 @@ bool Assembler::run(std::string& error) {
         return false;
     }
     if (opt_.verbose) std::fprintf(stderr, "[7/7] writing output\n");
-    // T34: an output this run does not write must not survive from an earlier run into the
+    // fix 34: an output this run does not write must not survive from an earlier run into the
     // same directory -- a gap-free run would otherwise sit beside another assembly's
     // scaffolds.fasta/.agp. Every optional name goes; the ones this run writes are rewritten.
     {
@@ -2520,7 +2738,7 @@ bool Assembler::run(std::string& error) {
                                // v1.8: the evaluation's files and the graph figure, written (if
                                // at all) after this point
                                "evaluation.tsv", "evaluation.contigs.tsv", "evaluation.junctions.tsv",
-                               "evaluation.disputed.tsv", "evaluation.events.tsv", "evaluation.linkage.tsv", "graph.svg"}) {
+                               "base_certainty.tsv", "thin_contigs.fasta", "evaluation.disputed.tsv", "evaluation.events.tsv", "evaluation.linkage.tsv", "graph.svg"}) {
             const std::string p = opt_.outDir + "/" + nm;
             if (std::remove(p.c_str()) == 0) ++staleRemoved;
         }
@@ -2535,6 +2753,28 @@ bool Assembler::run(std::string& error) {
         }
         std::fprintf(stderr, "[outputs] stale_removed=%zu\n", staleRemoved);
     }
+    // TESSERACT_BASE_CERTAINTY: every written base is judged by the reads as sequenced. The records are not
+    // touched: a base the reads speak against becomes N only in the text that contigs.fasta and
+    // scaffolds.fasta receive. In the records it would be a gap, and splitAtGaps() cuts at every N. The graph
+    // and all statistics keep the written base; lengths and coordinates are the same everywhere.
+    // base_certainty.tsv lists base, alternative and probability.
+    std::vector<certainty::Site> uncertain;
+    std::vector<std::string> judgedSeqs;   // the records the sites refer to
+    if (const int certaintyMode = certainty::mode()) {
+        std::vector<certainty::Library> files;
+        for (const Library& lib : opt_.libraries) files.push_back({lib.r1, lib.r2, lib.interleaved});
+        const certainty::Stats cs = certainty::run(outSeqs, files, opt_.threads, certaintyMode, uncertain);
+        certainty::logStats(cs);
+        if (certaintyMode == 1) judgedSeqs = outSeqs;
+        else {
+            for (const certainty::Site& u : uncertain) if (u.action != certainty::Action::Unseen)   // those are counted above
+                std::fprintf(stderr, "[base-certainty] would-%s record=%zu position=%zu written=%c best=%c error_probability=%.4g fragments=%u for_written=%u for_best=%u\n",
+                             u.action == certainty::Action::Mask ? "mask" : u.action == certainty::Action::Doubt ? "list-doubtful" : "leave-mixed",
+                             u.record, u.position, u.written, u.best, u.wrong, u.fragments, u.forWritten, u.forBest);
+            uncertain.clear();
+        }
+    }
+
     const bool agpGfaV2 = emitfix::enabled(emitfix::kAgpGfaV2);
     AgpGfaStats agpStats;
     agpStats.enabled = agpGfaV2;
@@ -2564,7 +2804,13 @@ bool Assembler::run(std::string& error) {
     // scaffold files are written after that stage (the same writer, the edited records).
     auto writeScaffoldFiles = [&]() -> bool {
         const std::string scafPath = opt_.outDir + "/scaffolds.fasta";
-        if (!writeFasta(scafPath, outSeqs, outNames, 80, error)) return false;
+        if (uncertain.empty()) {
+            if (!writeFasta(scafPath, outSeqs, outNames, 80, error)) return false;
+        } else {
+            std::vector<std::string> text = outSeqs;
+            for (size_t i = 0; i < text.size(); ++i) certainty::applyMask(text[i], outNames[i], judgedSeqs, uncertain, i, 0, nullptr);
+            if (!writeFasta(scafPath, text, outNames, 80, error)) return false;
+        }
         if (opt_.verbose) std::fprintf(stderr, "      %s\n", scafPath.c_str());
 
         const std::string agpPath = opt_.outDir + "/scaffolds.agp";
@@ -2602,14 +2848,16 @@ bool Assembler::run(std::string& error) {
         }
         return true;
     };
-    if (gapBasesTotal > 0 && !p2cfg.recordStage()) {
+    const int onePlace = oneplace::mode();
+    const bool scaffoldsLater = p2cfg.recordStage() || onePlace == 1;   // both edit records
+    if (gapBasesTotal > 0 && !scaffoldsLater) {
         if (!writeScaffoldFiles()) return false;
     }
 
     // ---- split at every gap -------------------------------------------------
     std::vector<EmitPiece> pieces = splitAtGaps(outSeqs, outTags, outCovs);
 
-    // T25 (TESSERACT_FIX_SPLIT_POSTPROCESS): a piece is a record too. Its coverage comes from
+    // fix 25 (TESSERACT_FIX_SPLIT_POSTPROCESS): a piece is a record too. Its coverage comes from
     // its own stretch of the walk, a multi-piece scaffold's _circular tag is not the piece's,
     // and the length floor and exact-containment test every whole record met apply to it.
     {
@@ -2624,8 +2872,8 @@ bool Assembler::run(std::string& error) {
     // uses. The overlap is removed from the SHORTER partner only, so the longer contig --
     // the one with more context around the repeat -- keeps it, and the assembly still
     // contains every base it did before, once.
-    // T10 (TESSERACT_FIX_BOUNDARY_SAFE_TRIM): that last claim was false -- the victim lost
-    // its k-1 flank-to-overlap k-mers, and equal-length partners were both cut. T22
+    // fix 10 (TESSERACT_FIX_BOUNDARY_SAFE_TRIM): that last claim was false -- the victim lost
+    // its k-1 flank-to-overlap k-mers, and equal-length partners were both cut. fix 22
     // (TESSERACT_FIX_TRIM_COPY_GUARD): the victim was chosen by length, blind to how many
     // copies the segment has; see trimTerminalOverlaps().
     std::vector<size_t> live;
@@ -2682,6 +2930,7 @@ bool Assembler::run(std::string& error) {
         rin.reads = &reads_;
         rin.ladder = ladder;
         rin.threads = opt_.threads;
+        rin.ungroupVerified = deepVisible == 1;
         p2res = p2::applyRecordStage(rin);
         for (size_t j = 0; j < live.size(); ++j) splitSeqs[j] = pieces[live[j]].seq;
         for (size_t sc : p2res.scaffoldsChanged) {
@@ -2714,7 +2963,65 @@ bool Assembler::run(std::string& error) {
     }
     std::fprintf(stderr, "%s\n", p2::formatCircCounters(p2cfg, p2res.st).c_str());
     std::fprintf(stderr, "%s\n", p2::formatSpikeinCounters(p2cfg, p2res.st).c_str());
-    if (gapBasesTotal > 0 && p2cfg.recordStage()) {
+
+    // TESSERACT_ONE_PLACE (one_place.h): the last joining step, on the contigs as they would be written now. Every
+    // table below is made from the records it leaves.
+    oneplace::Applied placed;
+    if (onePlace != 0 && !splitSeqs.empty()) {
+        if (report_.resolve.libGuard.fired) {                  // no call from the pairs of such a library
+            std::fprintf(stderr, "[one-place] mode=%d idle=library guard\n", onePlace);
+        } else {
+            std::vector<certainty::Library> files;
+            for (const Library& lib : opt_.libraries) files.push_back({lib.r1, lib.r2, lib.interleaved});
+            oneplace::Records rec;
+            rec.pieces = &pieces;
+            rec.scaffolds = &outSeqs;
+            rec.tags = &outTags;
+            rec.covs = &outCovs;
+            rec.paths = &outPathOf;
+            rec.blocks = &outBlock;
+            rec.phases = &outPhase;
+            rec.groups = nGroups;
+            rec.recordStage = p2cfg.recordStage() ? &p2res : nullptr;
+            rec.uncertain = &uncertain;
+            rec.judged = &judgedSeqs;
+            rec.graph = &graph;
+            placed = oneplace::run(rec, files, opt_.threads, onePlace);
+        }
+    }
+    if (placed.joins + placed.links > 0) {
+        live.clear();
+        splitSeqs.clear();
+        for (size_t i = 0; i < pieces.size(); ++i) if (!pieces[i].drop) { live.push_back(i); splitSeqs.push_back(pieces[i].seq); }
+        outNames.clear();
+        outPaths.clear();
+        report_.contigs.clear();
+        gapBasesTotal = 0;
+        for (size_t s = 0; s < outSeqs.size(); ++s) {
+            char name[224];
+            std::snprintf(name, sizeof(name), "NODE_%zu_length_%zu_cov_%.4f%s", s + 1, outSeqs[s].size(), outCovs[s], outTags[s].c_str());
+            outNames.emplace_back(name);
+            ContigRecord rec;
+            rec.length = outSeqs[s].size();
+            rec.coverage = outCovs[s];
+            size_t gc = 0, ns = 0;
+            for (char c : outSeqs[s]) {
+                if (c == 'G' || c == 'C') ++gc;
+                else if (c == 'N') ++ns;
+            }
+            const size_t called = rec.length - ns;
+            rec.gcPercent = called ? 100.0 * static_cast<double>(gc) / static_cast<double>(called) : 0;
+            rec.gapBases = ns;
+            gapBasesTotal += ns;
+            report_.contigs.push_back(rec);
+            if (!outPathOf[s].oriented.empty()) {
+                outPaths.push_back(outPathOf[s]);
+                outPaths.back().name = name;
+            }
+        }
+        report_.finalize();
+    }
+    if (gapBasesTotal > 0 && scaffoldsLater) {
         if (!writeScaffoldFiles()) return false;
     }
 
@@ -2728,7 +3035,7 @@ bool Assembler::run(std::string& error) {
         p.name = nm;
         splitNames.emplace_back(nm);
     }
-    // T17: the contig statistics describe the records contigs.fasta holds.
+    // fix 17: the contig statistics describe the records contigs.fasta holds.
     computeContigStats(splitSeqs, outSeqs, report_);
 
     // Phase 2 emit-B (default off): ends.tsv and lower-case unsupported tips, k-mer self-QA and the
@@ -2747,7 +3054,18 @@ bool Assembler::run(std::string& error) {
         pr.insert = report_.resolve.insert;
         pr.threads = opt_.threads;
         pr.libraries = opt_.libraries;
+        std::vector<size_t> rawTips;
+        for (const dsingle::Junction& y : singleJunctions)
+            if (!y.outLeft.empty()) { pr.stretches.push_back(y.outLeft); pr.stretches.push_back(y.outRight); }
+        if (!pr.stretches.empty()) pr.stretchTips = &rawTips;
         p2Replaced = p2::runEmitBRecords(pr, p2state, p2Written);
+        size_t at = 0;
+        for (dsingle::Junction& y : singleJunctions)
+            if (!y.outLeft.empty() && at + 1 < rawTips.size()) {
+                y.tipLeft = std::max(y.tipLeft, rawTips[at]);
+                y.tipRight = std::max(y.tipRight, rawTips[at + 1]);
+                at += 2;
+            }
     }
 
     // Phase 2 (EVAL_PLAN_P2 s5.2): ONE per-record edit log for every W1 feature that edits a record
@@ -2755,14 +3073,83 @@ bool Assembler::run(std::string& error) {
     // before contigs.fasta (the lower-case tips are never written without their log). Coordinates are
     // 0-based, half-open, in the record as assembled before that edit. With those flags off no edit
     // log is written.
-    if (p2cfg.recordStage() || p2state.opt.lowercase) {
+    // OF (TESSERACT_DROPOUT_SINGLE=1): the bases a one-fragment bridge inserted that no second read
+    // and no base quality vouches for, and the flank bases its one read contradicts, are written in
+    // lower case, the way an unsupported tip is -- only the bytes of contigs.fasta change -- and
+    // every such bridge gets a row in the edit log.
+    std::vector<std::string> singleEditRows;
+    if (!singleJunctions.empty()) {
+        if (!p2Replaced) { p2Written = splitSeqs; p2Replaced = true; }
+        const dsingle::MarkStats ms = dsingle::markWeak(splitSeqs, splitNames, singleJunctions, p2Written, singleEditRows);
+        std::fprintf(stderr,
+                     "[dropout-single-mark] junctions=%zu located=%zu not_located=%zu ambiguous=%zu tolerated=%zu inserted_bases=%zu "
+                     "lowercased=%zu flank_lowercased=%zu\n",
+                     ms.junctions, ms.located, ms.notLocated, ms.ambiguous, ms.tolerated, ms.insertedBases, ms.weakBases, ms.flankBases);
+        if (ms.tipBases > 0) std::fprintf(stderr, "[single-guard-mark] tip_lowercased=%zu\n", ms.tipBases);
+    }
+    if (p2cfg.recordStage() || p2state.opt.lowercase || !singleEditRows.empty() || !placed.editRows.empty()) {
         std::vector<std::string> p2EditRows;
         if (p2cfg.recordStage()) p2EditRows = p2::formatEditRows(p2res, pieces);
+        for (size_t i = 0; i < placed.editRows.size(); ++i)   // the joins, by their place in the joined record
+            p2EditRows.push_back(pieces[placed.editPieces[i]].name + "\t" + placed.editRows[i]);
         p2EditRows.insert(p2EditRows.end(), p2state.edits.begin(), p2state.edits.end());
+        p2EditRows.insert(p2EditRows.end(), singleEditRows.begin(), singleEditRows.end());
         if (!p2::writeEditLog(opt_.outDir + "/p2_edits.tsv", p2EditRows, error)) return false;
+    }
+    if (!uncertain.empty()) {
+        if (!p2Replaced) { p2Written = splitSeqs; p2Replaced = true; }
+        std::vector<std::string> rows;
+        size_t written = 0;
+        for (size_t j = 0; j < live.size(); ++j) {
+            const EmitPiece& p = pieces[live[j]];
+            written += certainty::applyMask(p2Written[j], splitNames[j], judgedSeqs, uncertain, p.scaffold,
+                                            p.objBegin + p.cutFrontSeq.size(), &rows);
+        }
+        std::fprintf(stderr, "[base-certainty] written_n=%zu table_rows=%zu\n", written, rows.size());
+        std::FILE* f = std::fopen((opt_.outDir + "/base_certainty.tsv").c_str(), "w");
+        if (!f) { error = "cannot write " + opt_.outDir + "/base_certainty.tsv"; return false; }
+        std::fprintf(f, "%s\n", certainty::tableHeader());
+        for (const std::string& r : rows) std::fprintf(f, "%s\n", r.c_str());
+        std::fclose(f);
     }
     const std::string contigPath = opt_.outDir + "/contigs.fasta";
     if (!writeFasta(contigPath, p2Replaced ? p2Written : splitSeqs, splitNames, 80, error)) return false;
+    if (!thinSeqs.empty() && !writeFasta(opt_.outDir + "/thin_contigs.fasta", thinSeqs, thinNames, 80, error)) return false;
+    // Bases that only the graph shows: short pieces of repeats behind the contigs (short_pieces.h). They are records of
+    // this file alone; the scaffolds, the tables and the contig statistics describe the contigs before them.
+    // With --min-contig the user has said how short a record may be, so nothing shorter is written.
+    if (env::integer("TESSERACT_SHORT_PIECES", 0) == 1 && opt_.minContigLen == 0) {
+        std::vector<char> walked(graph.nodes.size(), 0);
+        for (const GfaPath& w : outPathOf)
+            for (const uint64_t o : w.oriented) if ((o >> 1) < walked.size()) walked[o >> 1] = 1;
+        std::vector<std::string> shortSeqs;
+        std::vector<double> shortCov;
+        std::vector<char> inWalk;
+        for (size_t u = 0; u < graph.nodes.size(); ++u) {
+            const Unitig& n = graph.nodes[u];
+            if (n.deleted || n.seq.size() >= minLen) continue;
+            if (u < thinDna.foreign.size() && thinDna.foreign[u]) continue;   // the thin organism's
+            shortSeqs.push_back(n.seq);
+            shortCov.push_back(n.coverage);
+            inWalk.push_back(walked[u]);
+        }
+        const std::vector<size_t> pick = shortpieces::missing(splitSeqs, shortSeqs, inWalk);
+        if (!pick.empty()) {
+            std::FILE* f = std::fopen(contigPath.c_str(), "ab");
+            if (!f) { error = "cannot write " + contigPath; return false; }
+            size_t bases = 0;
+            bool fine = true;
+            for (size_t i = 0; i < pick.size(); ++i) {
+                const std::string& q = shortSeqs[pick[i]];
+                bases += q.size();
+                fine = std::fprintf(f, ">NODE_%zu_length_%zu_cov_%.4f_short\n", splitNames.size() + i + 1, q.size(), shortCov[pick[i]]) > 0 && fine;
+                for (size_t at = 0; at < q.size(); at += 80) fine = std::fprintf(f, "%s\n", q.substr(at, 80).c_str()) > 0 && fine;
+            }
+            if (std::fclose(f) != 0 || !fine) { error = "cannot write " + contigPath; return false; }
+            std::fprintf(stderr, "[short-pieces] considered=%zu written=%zu bases=%zu\n", shortSeqs.size(), pick.size(), bases);
+        }
+    }
+    for (const std::string& line : p2::formatCircleLr(p2res, pieces)) std::fprintf(stderr, "%s\n", line.c_str());
     if (p2cfg.recordStage()) {
         std::string p2err;
         if (!p2::writeRepliconsTsv(opt_.outDir + "/replicons.tsv", p2res, pieces, p2err)) {
@@ -2802,7 +3189,7 @@ bool Assembler::run(std::string& error) {
         if (opt_.verbose) std::fprintf(stderr, "      %s\n", up.c_str());
     }
 
-    // T26 (TESSERACT_FIX_AGP_GFA_V2): the AGP names the records contigs.fasta holds, with
+    // fix 26 (TESSERACT_FIX_AGP_GFA_V2): the AGP names the records contigs.fasta holds, with
     // their final coordinates, and tiles every base the trim or dedup took from a piece with
     // the record still holding it. Every N in these runs comes from the read-pair scaffolder
     // unless a model joined or laid out contigs, whose gaps are not told apart here.
@@ -2821,7 +3208,7 @@ bool Assembler::run(std::string& error) {
     std::vector<GfaPath> gfaPathsWritten;
     if (opt_.emitGfa) {
         const std::string gp = opt_.outDir + "/assembly_graph.gfa";
-        // T26: one P-line per written contig whose own gap-free walk spells it exactly, named
+        // fix 26: one P-line per written contig whose own gap-free walk spells it exactly, named
         // as in contigs.fasta; the release wrote scaffold walks under scaffold names, with
         // gap steps the gap filler had since closed.
         const std::vector<GfaPath> pathsV2 =
@@ -2858,7 +3245,7 @@ bool Assembler::run(std::string& error) {
         si.names = si.scaffoldsFile ? &outNames : &splitNames;
         si.modelRan = report_.organismRun || report_.layout.run;
         if (report_.organismRun) { si.modelPath = opt_.organismModelPath; si.modelName = report_.organismName; }
-        // Integration (build_om2): one ledger for the writer, index = junction id: C1's rows (with
+        // Integration (model code): one ledger for the writer, index = junction id: C1's rows (with
         // C2's fills attached), then C2's own rows. Handed over only when an om2 stage acted or the
         // writer was asked for: C1 in audit mode records and never acts, so its admissions are not
         // applied (every C1 row reads as admitted to scaffolds) and alone it hands nothing over.

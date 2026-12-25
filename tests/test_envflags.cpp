@@ -1,4 +1,4 @@
-// T16 (build_v3, group G-xcut), phase 0: the strict flag registry in src/envflags.{h,cpp} and
+// fix 16 (1.4-dev, group flag-table), phase 0: the strict flag registry in src/envflags.{h,cpp} and
 // the startup validation in main(). Holds before and after the phase-3 call-site retrofit
 // (which tests/test_envflags_retrofit.cpp covers).
 //
@@ -9,7 +9,7 @@
 // 1. Parse contract: for every registered flag and a corpus of candidate strings, a value
 //    the table accepts parses to exactly what the release expression (atoi, atof, atol,
 //    strcmp) gave; values that were garbage, wrapped or undefined are rejected.
-// 2. Readers: a rejected value exits with status 2 and names the flag (the T16 cases); a
+// 2. Readers: a rejected value exits with status 2 and names the flag (the fix 16 cases); a
 //    changed value is seen by the next read (no caching in the readers).
 // 3. validateEnvironment: [config] lines for set flags, warning for unknown names, 2 on error.
 // 4. Source scan (tests/env_scan.h), non-strict: every TESSERACT_* literal is registered,
@@ -115,7 +115,7 @@ void parseContract() {
                     check(p.on, "presence flag is on when set " + at);
                     break;
                 case ts::env::Kind::Choice: {
-                    // A listed word, or (build_v3: a "#" in the list) an integer in [ilo, ihi]
+                    // A listed word, or (1.4-dev: a "#" in the list) an integer in [ilo, ihi]
                     // that atoi reads the same way.
                     bool word = false;
                     std::string list = std::string(s.choices) + "|";
@@ -145,7 +145,7 @@ void parseContract() {
         }
     }
 
-    // The T16 cases and the silent-default family: all rejected now.
+    // The fix 16 cases and the silent-default family: all rejected now.
     const std::vector<std::pair<const char*, const char*>> rejected = {
         {"TESSERACT_MIN_FALLBACK_DEST", "1e9"},       // atoi -> 1: guard silently equal to off
         {"TESSERACT_MIN_FALLBACK_DEST", "abc"},       // atoi -> 0
@@ -186,7 +186,7 @@ void parseContract() {
         check(!ts::env::parse(*s, r.second, p, why), std::string("rejected ") + r.first + "='" + r.second + "'");
     }
 
-    // Every value the campaign harness has ever passed to a release flag (xqueue jobs,
+    // Every value the test harness has ever passed to a release flag (batch jobs,
     // wrappers, sweeps; 2026-09-25 grep) and the K2 configuration must still be accepted.
     const std::vector<std::pair<const char*, const char*>> used = {
         {"TESSERACT_COMMON_PREFIX", "0"}, {"TESSERACT_COMMON_PREFIX", "250"},
@@ -202,7 +202,7 @@ void parseContract() {
         {"TESSERACT_MODEL_AUTHOR", "1"}, {"TESSERACT_MODEL_MIN_FRACTION", "0.1"},
         {"TESSERACT_MODEL_MIN_PANEL", "3"}, {"TESSERACT_NO_PLASMID_VOUCH", "1"},
         {"TESSERACT_RC_DOVETAIL", "0"}, {"TESSERACT_GRAPH_PHASES", "1"},
-        {"TESSERACT_MODEL_DIR", "/home/x/models100/bundled"}, {"TESSERACT_EC_REQUIRE_UNIQUE_BEST", "1"},
+        {"TESSERACT_MODEL_DIR", "/data/models/bundled"}, {"TESSERACT_EC_REQUIRE_UNIQUE_BEST", "1"},
         // p2/plasmid: the sg_dn30b / R6a configuration and the b3b6d41 default spelled out
         {"TESSERACT_DEEP_NORM", "30"}, {"TESSERACT_DEEP_NORM_TARGET", "2"},
         {"TESSERACT_DEEP_NORM_MATE", "both"}, {"TESSERACT_DEEP_NORM_MATE", "0.16666666666666666"},

@@ -457,7 +457,7 @@ void testRound3c() {
     StrictInput ov = S(-60, {}, false, 0, 0, 0, 0, 0); ov.overlap = true;
     check(keep(ov), "exact overlap: kept");
     check(keep(S(1, {}, false, 0, 0, 0, 0, 0)), "1-N butt: kept");
-    // the isolate's own graph sizes the gap (Kp chr98 joins: GCF001022035v1 1,004 / 1,563; GCF030272075v1 715 / 900)
+    // the isolate's own graph sizes the gap (Kp chr98 joins: one genome 1,004 / 1,563; another 715 / 900)
     check(keep(S(1004, {1004, 25972}, true, 5, 0, 1, 0.0, 0.241)), "isolated shortest walk 1,004, relatives other size: kept");
     check(keep(S(1563, {1563, 11482, 26598, 27877}, false, 0, 0, 0, 0, 0)), "shortest of several, no contradiction: kept");
     check(keep(S(900, {900}, false, 5, 0, 0, 0, 0)), "single class 900, relatives other size: kept");
@@ -485,8 +485,8 @@ void testRound3c() {
     check(!strictPeriodic({1004, 25972}), "two classes: not periodic");
     check(why(S(465, {465, 3519, 6573, 9627}, false, 5, 0, 0, 0, 0)) == "strict_periodic", "periodic, no relative agrees: broken");
     check(why(S(120, {-155, -37, 81, 199}, false, 5, 2, 3, 1.04, 0.13)) == "strict_periodic",
-          "periodic 118-bp unit, weighted agreement 1.04 (GCF039653445v1): broken");
-    check(keep(S(518, {518, 3183, 5848, 8513}, false, 5, 4, 1, 2.65, 0.245)), "periodic, near relatives agree (GCF904865805v1): kept");
+          "periodic 118-bp unit, weighted agreement 1.04: broken");
+    check(keep(S(518, {518, 3183, 5848, 8513}, false, 5, 4, 1, 2.65, 0.245)), "periodic, near relatives agree: kept");
     // NR0 (A/B): no relative places the ends -> broken even at the isolate's walk
     check(keep(S(1292, {1292}, true, 0, 0, 0, 0, 0)), "no relative, unique walk, NR0 off: kept");
     o.strictNr0 = true;

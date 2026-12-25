@@ -24,6 +24,20 @@
 //              md5 0517b8aa): one mate must reach the selection depth and the other F x it,
 //              and the keep probability uses the HIGHER median.
 // Both rules are exact ports: the decision and its arithmetic are those of the two binaries.
+//
+// TESSERACT_DEEP_VISIBLE (0 = off, 1 = act, 2 = report only). The library guard (p2_libguard.h)
+// divides the pairs that fit the insert model by ALL input pairs. A thinned pair is masked, so it
+// can never fit: a sound library of which a large deep plasmid holds three quarters of the pairs
+// then looks like one whose mates do not belong together, and pair evidence is refused for the
+// whole genome. The share has to be taken over the pairs that could have been seen to fit
+// (deepNormGuardPairs below).
+// The same flag asks the thinned pairs which finished contigs may be circles (ContigEndLinks); a
+// nominated circle is still checked by the graph and the reads across its junction. The sequence is
+// final there, so an error k-mer can do no harm, and a small circle needs its few junction pairs.
+// Plasmid GROUPS are made from the thinned view only: their bar is a fixed number of linking pairs,
+// and at full depth the chimeric pairs between two separate plasmids reach it. The graph, the resolver, gap filling
+// and polishing keep the thinned view: at full depth the pairs of a hundredfold plasmid outvote
+// those of a shallower replicon it shares repeats with, and correct joins are lost.
 #pragma once
 
 #include <cstddef>
@@ -72,9 +86,54 @@ DeepNormVerdict deepNormDecide(const DeepNormConfig& c, double peak, float medA,
 std::vector<float> deepNormMedians(const SequenceStore& reads, const KmerTable& trusted, int k,
                                    int threads);
 
-// Selects and masks. Does nothing (ran = false) unless c.enabled() and peak > 0.
+// Reads hidden for a while: every base is marked ambiguous, and release() restores exactly the
+// marks each read had before (input Ns).
+class DeepHold {
+public:
+    void hide(SequenceStore& reads, const std::vector<uint32_t>& ids);
+    void release(SequenceStore& reads);   // no effect when nothing is held
+    size_t size() const { return ids_.size(); }
+
+private:
+    struct Run { uint32_t read, from, to; };
+    std::vector<uint32_t> ids_;
+    std::vector<Run> marked_;             // ambiguous stretches present before hide()
+};
+
+// Selects and masks. With `held` the thinned reads are listed there and left for a DeepHold to
+// hide. Does nothing (ran = false) unless c.enabled() and peak > 0.
 DeepNormStats deepNormApply(SequenceStore& reads, const KmerTable& trusted, int k, int threads,
-                            double peak, const DeepNormConfig& c);
+                            double peak, const DeepNormConfig& c,
+                            std::vector<uint32_t>* held = nullptr);
+
+// P(X >= hits) for X ~ Binomial(n, p): the exact upper tail. 1 for hits = 0, 0 for hits > n.
+double binomialUpperTail(size_t hits, size_t n, double p);
+
+// The denominator of the library guard's fit share when `held` of `pairs` were thinned.
+//
+// Which pairs are thinned is drawn by a hash of the pair index among pairs that are deep at BOTH
+// mates; the orientation and the distance of the mates play no part. The pairs left are therefore
+// a fair sample for the question "do the mates of this library belong together", with a known
+// size n = pairs - held. A mate pair that joins the deep replicon to something else is never
+// selected, so the sample leans, if at all, towards the pairs that do not fit.
+//
+// The visible count n is used only when it proves the point: when the library's own sample
+// rejects "the true fit share is minFit or less" at level alpha (one-sided exact binomial test,
+// i.e. the Clopper-Pearson lower bound of the share is above minFit). Otherwise, and whenever
+// nothing was thinned, the answer is `pairs`: today's rule. The denominator can only shrink on
+// proof of a sound library, so this can release the guard but never set it off.
+// The test matters for small samples only. From some thousand visible pairs on, "rejected" and "the
+// visible share is above minFit" are the same, and the guard's fixed bar decides: this is not a
+// calibration of that bar.
+struct GuardPairs {
+    size_t denominator = 0;      // what the guard divides by
+    size_t visible = 0;          // pairs - held
+    double tail = 1.0;           // P(at least this many fits | share = minFit) among the visible pairs
+    bool proven = false;         // tail <= alpha: `visible` is the denominator
+};
+inline constexpr double kGuardPairsAlpha = 1e-3;
+GuardPairs deepNormGuardPairs(size_t pairs, size_t held, size_t fits, double minFit,
+                              double alpha = kGuardPairsAlpha);
 
 // The registered counter line, printed on every run (EVAL_PLAN_P2 s5.2, s5.3 IDW):
 //   [deep_norm_counts] enabled=E ran=R rule=off|both|mate:F selected_pairs=.. thinned_pairs=..

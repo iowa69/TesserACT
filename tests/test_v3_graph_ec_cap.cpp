@@ -1,6 +1,6 @@
-// T30 (build_v3, G-graph): the correction fix cap and TESSERACT_FIX_EC_CAP_MASK.
+// fix 30 (1.4-dev, graph): the correction fix cap and TESSERACT_FIX_EC_CAP_MASK.
 //
-// Ported from the T30 verification test (combo3/verify/T30). maxFixes = max(2, len/10) is
+// Ported from the fix 30 verification test (its own test case). maxFixes = max(2, len/10) is
 // one budget shared by the right and left walks, and both loop guards test it. When the
 // budget ran out the right walk ended with nothing masked and the left walk never ran, so
 // raw error bases on both sides were neither corrected nor masked -- contrary to the

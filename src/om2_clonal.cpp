@@ -450,7 +450,7 @@ void ClonalEngine::selectNearest(const UnitigGraph& g) {
         r.containment = r.trackMarkers ? static_cast<double>(r.shared) / r.trackMarkers : 0;
         // Distance from the CONTAINMENT of the relative's chromosome markers in the isolate: the Jaccard form counts
         // the isolate's plasmid-borne and accessory markers against every chromosome and ran ~6x the reference
-        // mash distance on dev Kp (GCF055901135v2: Jaccard 0.00121, containment 0.00021, panel mash 0.00018).
+        // mash distance on one development Kp genome (Jaccard 0.00121, containment 0.00021, panel mash 0.00018).
         r.dist = r.containment > 0 ? -std::log(r.containment) / kMarkerK : 1.0;
         if (r.dist < 0) r.dist = 0;
         all.push_back(std::move(r));
@@ -878,7 +878,7 @@ ClonalStats runClonalStage(const ClonalInputs& in, ClonalEngine& eng, std::vecto
                     // Round 2: the clonal size check. Every placed relative reads the same order; they agree on one size
                     // S (tight); a walk class of this isolate has S. S == the asserted size: the size is fixed (C2 fills
                     // only at it). S != asserted by > max(500, 10%): the N-run is resized to S (dev E. coli
-                    // GCF051549665v1: a 4,446-N layout gap at a true 2,146, all 5 relatives and the shortest walk at 2,146).
+                    // one E. coli genome: a 4,446-N layout gap at a true 2,146, all 5 relatives and the shortest walk at 2,146).
                     ++st.sizeChecked;
                     const int64_t asserted = static_cast<int64_t>(b - a);
                     const bool allAgree = ts.agree == ts.placed;
@@ -897,7 +897,7 @@ ClonalStats runClonalStage(const ClonalInputs& in, ClonalEngine& eng, std::vecto
                         for (const WalkClass& w : J.walks) if (std::llabs(static_cast<int64_t>(w.len) - S) <= tol) walk = true;
                         if (J.walks.empty() && J.gmin > 0 && std::llabs(static_cast<int64_t>(J.gmin) - S) <= tol) walk = true;
                         // no walk at all (a SILENT junction: the graph does not connect the flanks, typically a coverage
-                        // dropout): the relatives alone size it, as for a clonal join (dev Kp GCF055901135v2 j54: 2,232 N at a
+                        // dropout): the relatives alone size it, as for a clonal join (one development Kp genome j54: 2,232 N at a
                         // true 181, both placed relatives at 186)
                         const bool noWalk = J.walks.empty() && J.gmin <= 0 && J.verdict == Verdict::Silent;
                         // an overlap on every relative (S <= 0, e.g. the isolate's own -60 walk) is written as a 1-N butt
@@ -1953,7 +1953,7 @@ std::vector<ClonalAnnot> ClonalSurface::annotate(const std::vector<Req>& reqs) {
         a.confidence = cal_.confidence(a, tier, j != nullptr);
         // Round 2: a junction side with fewer than 2 assembly-unique markers in its N-free context (a short piece between
         // two gaps, or repeat-only sequence) can be checked neither by the relatives nor against any reference: its
-        // probability is capped below the `confident` claim (dev E. coli GCF051549665v1: both UNSCORABLE `confident`
+        // probability is capped below the `confident` claim (one development E. coli genome: both UNSCORABLE `confident`
         // junctions had a 2.4 / 3.9 kb repeat-bounded side).
         if (std::min(qs[i].left.size(), qs[i].right.size()) < 2) a.confidence = std::min(a.confidence, 0.985);
         if (o.confRule && a.confidence >= o.confident) {

@@ -63,7 +63,7 @@ int main(int argc,char** argv){
   Fixture f;auto pair=f.pair(length);auto input=reads({pair,pair});
   auto baseline=resolve(f.graph,input,nullptr),off=resolve(f.graph,input,"0"),candidate=resolve(f.graph,input,"1");
   // 1.3.0: exact threads are ON unless TESSERACT_EXACT_READ_THREADS=0. 1.3.0 also read
-  // "true" as on; since build_v3 any value but 0 or 1 is a hard error (exit 2).
+  // "true" as on; since 1.4-dev any value but 0 or 1 is a hard error (exit 2).
   check(baseline.contigs==candidate.contigs,"default-on: unset and =1 identity");
   check(baseline.log==candidate.log,"default-on trace identity");
   check(exitsWithEnvError("TESSERACT_EXACT_READ_THREADS",[&]{

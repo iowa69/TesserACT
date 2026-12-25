@@ -17,7 +17,7 @@
 //     As first written the rule moved closures in BOTH directions. A closure now needs the
 //     release floor to close it too, with the same fill, so D1 only ever refuses.
 //
-// PROVE_TRUNCATED. T09 (TESSERACT_FIX_GAPFILL_STRICT_BUDGET) withholds a closure whose search
+// PROVE_TRUNCATED. fix 9 (TESSERACT_FIX_GAPFILL_STRICT_BUDGET) withholds a closure whose search
 //     the expansion budget stopped. With the flag the search is repeated at the dominance floor
 //     floor(best weakest / 3) + 1, which only omits paths the best path dominates; a closure is
 //     taken when THAT search completes with one path or a dominant one. Fixtures: the left
@@ -196,7 +196,7 @@ int main() {
                "prove: fixture -- the release search stops at the budget and the closure is taken (non-strict)");
         expect(looseProve.contigs == loose.contigs && proveField(looseProve, "tried") == 0,
                "prove: without the strict budget the flag has nothing to prove");
-        expect(strict.open(g) && strict.st.gapsTruncatedRefused == 1, "prove: T09 withholds the truncated closure");
+        expect(strict.open(g) && strict.st.gapsTruncatedRefused == 1, "prove: fix 9 withholds the truncated closure");
         expect(lines(strict.log, "[gapfill-prove]").empty(), "prove: no [gapfill-prove] line without the flag");
         expect(strictZero.contigs == strict.contigs && strictZero.st.gapsTruncatedRefused == 1 &&
                lines(strictZero.log, "[gapfill-prove]").empty(), "prove: flag =0 is the unset path");
@@ -210,7 +210,7 @@ int main() {
         std::printf("strong tangle: strict refused=%zu; prove refused=%zu (tried=%lld closed=%lld)\n",
                     strict.st.gapsTruncatedRefused, proven.st.gapsTruncatedRefused, proveField(proven, "tried"),
                     proveField(proven, "closed"));
-        expect(strict.open(g) && strict.st.gapsTruncatedRefused == 1, "prove (strong tangle): T09 withholds the closure");
+        expect(strict.open(g) && strict.st.gapsTruncatedRefused == 1, "prove (strong tangle): fix 9 withholds the closure");
         expect(proven.open(g) && proven.st.gapsTruncatedRefused == 1,
                "prove (strong tangle): arms above the dominance floor -- the proof search is stopped too, still withheld");
         expect(proveField(proven, "tried") == 1 && proveField(proven, "closed") == 0, "prove (strong tangle): tried, not closed");

@@ -1,5 +1,5 @@
 // v1.8, package WP-G part A: the SPAdes graph ports through the built engine
-// (review/v18/spades/PORT_SPEC.md 5.1-5.8). The unit tests call the graph functions; this one
+// (the port specification 5.1-5.8). The unit tests call the graph functions; this one
 // checks the wiring -- that each TESSERACT_SPADES_* flag reaches simplify() and the stage after
 // gap closing (Assembler::iterate, src/assembler.cpp), and that nothing reaches them when the
 // flags are off.

@@ -60,7 +60,7 @@ CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k
     if (threads <= 0) threads = 1;
     if (solid.size() == 0) return stats;
     const bool requireUniqueBest = env::on("TESSERACT_EC_REQUIRE_UNIQUE_BEST", false);
-    // T30 (build_v3, TESSERACT_FIX_EC_CAP_MASK=1, default off). The substitution budget
+    // fix 30 (1.4-dev, TESSERACT_FIX_EC_CAP_MASK=1, default off). The substitution budget
     // maxFixes is shared by both walks, and both loop guards test it, so once it was spent
     // the right walk simply ended with stopRight = len and the left walk never started:
     // the unvouched remainder on either side was neither corrected nor masked, contrary to
@@ -299,7 +299,7 @@ CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k
                              "%zu bases masked by those stops\n",
                      stats.ambiguousExtensions, stats.ambiguityMaskedBases);
     }
-    // T30 counter on every call, zeros included (OBJECTIVE amendment A2). capTruncatedWalks
+    // fix 30 counter on every call, zeros included (OBJECTIVE amendment A2). capTruncatedWalks
     // counts, with the flag off, the walks the budget cut short.
     std::fprintf(stderr, "  [ec_cap_mask] enabled=%d capTruncatedWalks=%zu capStops=%zu "
                          "basesMaskedAtCap=%zu\n",

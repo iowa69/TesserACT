@@ -63,7 +63,7 @@ int main() {
             same(disabled,legacy,"=0 is off");sameStats(ds,old);
             check(ds.ambiguousExtensions==0 && ds.ambiguityMaskedBases==0,"disabled diagnostic counters zero");
         }
-        // Only the exact literal 1 enables. Since build_v3 any other value is a hard error
+        // Only the exact literal 1 enables. Since 1.4-dev any other value is a hard error
         // (exit 2), where 1.3.0 read "", "true", "01" and "1x" silently as off.
         for(const char* v:{"","true","01","1x","2"}) {
             check(exitsWithEnvError("TESSERACT_EC_REQUIRE_UNIQUE_BEST",[&]{

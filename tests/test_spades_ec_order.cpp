@@ -1,11 +1,11 @@
-// v1.8 PORT 5.1: TESSERACT_SPADES_EC_ORDER (review/v18/spades/PORT_SPEC.md).
+// v1.8 PORT 5.1: TESSERACT_SPADES_EC_ORDER (the port specification).
 //
 // Erroneous connections are removed in ascending coverage, each re-tested when its turn comes,
 // with the neighbourhood of every removal compressed at once (UnitigGraph::
 // removeErroneousConnectionsOrdered, src/graph_spades.cpp). The order is the rule: a connector
 // is removed only if a sibling at both of its junctions outlasts it.
 //
-//   1. PORT_SPEC's case. Trunk T (40x) forks into g (8x, node 1) and x (3x, node 5); g and x
+//   1. the port specification's case. Trunk T (40x) forks into g (8x, node 1) and x (3x, node 5); g and x
 //      each end at a junction with a second trunk. Bound 10.
 //        release (index order): g is deleted, the gate then protects x, and T compacts with x.
 //        ordered: x is deleted, T and g merge, g survives. Dead ends unchanged in both.
@@ -40,7 +40,7 @@ struct Fork {
 };
 
 // T forks into g and x; g runs into G2 beside a second trunk P, x into X2 beside Q.
-// Node order as PORT_SPEC gives it: g is node 1, x is node 5.
+// Node order as the port specification gives it: g is node 1, x is node 5.
 Fork fork(double covG, double covX, double covTrunks = 40.0) {
     Fork f;
     sgf::Builder& b = f.b;

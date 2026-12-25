@@ -1,5 +1,5 @@
 // v1.8 PORT 5.6 and 5.7: TESSERACT_SPADES_ISOLATED_FINAL and TESSERACT_SPADES_CLEANUP
-// (review/v18/spades/PORT_SPEC.md; UnitigGraph::removeIsolatedFinal and
+// (the port specification; UnitigGraph::removeIsolatedFinal and
 // UnitigGraph::simplifyAfterGapClose, src/graph_spades.cpp; called from Assembler::iterate
 // right after the gap closer).
 //
@@ -14,7 +14,7 @@
 //
 // 5.7 CLEANUP. Tips and bubbles again on the graph the gap closer left: two full passes
 // always, then until one removes nothing, ten at most; no connection removal.
-//   4. PORT_SPEC's case: the gap closer bridges two dead ends so that the bridged path runs
+//   4. the port specification's case: the gap closer bridges two dead ends so that the bridged path runs
 //      parallel to a weaker unitig; the pass removes the weaker one. Flag off: nothing runs.
 //   5. Two passes on a graph with nothing to remove; ten at most.
 //   6. No connection, isolated or locally-weak removal in the pass.

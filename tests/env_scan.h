@@ -122,7 +122,7 @@ inline std::vector<std::string> scan(const std::filesystem::path& dir, bool stri
                 v.push_back(at + std::to_string(lineOf(code, static_cast<size_t>(it->position()))) + ": " + flag +
                             " is a " + ts::env::kindName(s->kind) + " flag read through " + fn);
         }
-        // build_v3: the defect-fix switches are read through umbrella-aware helpers that call
+        // 1.4-dev: the defect-fix switches are read through umbrella-aware helpers that call
         // env::isSet/on/integer with the name they are given -- fixflags::fixLevel("NAME")
         // (graph_fix_flags.h), fixEnabled("NAME") (resolve.cpp), and the name constants of
         // emit_fixflags.h. Those count as reads, and the flag must be Binary or Integer.

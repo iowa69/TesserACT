@@ -1,4 +1,4 @@
-// T03 (build_v3 G-resolve): renderChain dropped the first k-1 bases of the first unitig
+// fix 3 (1.4-dev resolver): renderChain dropped the first k-1 bases of the first unitig
 // after every open scaffold N-gap; the N-run (an estimate of true gap + k-1) stood in for
 // them and the GFA P-line (gN + the WHOLE segment) spelled k-1 more than the FASTA.
 //
@@ -12,7 +12,7 @@
 //   gap still open into
 //     gap >= 1, no verified overlap:   A + N*gap + B          (P-line == scaffold)
 //     exact overlap L >= 4 (gap = -L): A + 'N' + B[L:]         (P-line spells +L, counted)
-//     gap <= 0 and no overlap:         A + 'N' + B  (T20 on: 100 Ns, unknown length)
+//     gap <= 0 and no overlap:         A + 'N' + B  (fix 20 on: 100 Ns, unknown length)
 //   in either orientation, and leaves a gap the filler closed alone.
 // Variants: k 31/61, B stored reverse-complemented, node order swapped (the walk then
 // starts at B and the piece after the gap is A).
@@ -21,7 +21,7 @@
 
 #include <map>
 #include <sstream>
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 using namespace v3r;
 
@@ -220,9 +220,9 @@ int main() {
     // Umbrella resolution: TESSERACT_FIXES=1 turns the fix on; TESSERACT_FIX_GAP_FLANK=0 opts out.
     gapCase(31, 100, false, false, Mode::Umbrella);
     gapCase(31, 100, false, false, Mode::UmbrellaOptOut);
-    // With T20: an estimate <= 0 without a verified overlap is an unknown-length gap.
+    // With fix 20: an estimate <= 0 without a verified overlap is an unknown-length gap.
     gapCase(31, 0, false, false, Mode::FixWithT20);
     gapCase(61, 50, false, false, Mode::FixWithT20);
     releaseDefaults();
-    return finish("test_v3_resolve_gapflank (T03)");
+    return finish("test_v3_resolve_gapflank (fix 3)");
 }

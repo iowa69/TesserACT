@@ -1,20 +1,20 @@
-// T24 (build_v3 G-resolve): contig coverage weighted every unitig by its FULL length, so a
+// fix 24 (1.4-dev resolver): contig coverage weighted every unitig by its FULL length, so a
 // k-long connector that adds one base carried k bases of weight and a contig of long
 // unique unitigs joined by short deep connectors reported an inflated depth (cov_ in
 // names; the replicon depth call).
 //
-// Fixture (after combo3/verify/T24): A (3000 bp, 40x) -> C (one 31-mer, 1000x) -> B (40x)
+// Fixture (after its own test case): A (3000 bp, 40x) -> C (one 31-mer, 1000x) -> B (40x)
 // resolves to one 6,001 bp contig.
 //   release: 44.9101x (full-length weighting)
 //   TESSERACT_FIX_COV_CONTRIB=1 (or TESSERACT_FIXES=1): 40.1600x = the contributed-base mean,
 //   within 0.05x of the graph's own k-mer-count merge rule (40.1608x).
-// Plus the scaffold case with T03 on: the Ns never count, and the piece after the gap is
+// Plus the scaffold case with fix 3 on: the Ns never count, and the piece after the gap is
 // weighted by the bases the resolver appended (its first k-1 are restored only after gap
 // filling, outside the resolver).
 #include "test_v3_resolve_util.h"
 
 #include <cmath>
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 using namespace v3r;
 
@@ -79,7 +79,7 @@ int main() {
             expect(std::fabs(o.covs[idx] - kmers) < 0.05, "fixed: within 0.05x of the k-mer-count merge rule");
         }
     }
-    // Scaffold with T03: two 3 kb unitigs at 40x and 60x, 100 bp apart. Contributed weighting
+    // Scaffold with fix 3: two 3 kb unitigs at 40x and 60x, 100 bp apart. Contributed weighting
     // counts A whole and B less its first k-1 (never the Ns): (40*3000 + 60*2970)/5970.
     {
         const std::string T = dna(6100, 21);
@@ -102,10 +102,10 @@ int main() {
         expect(idx < o.seqs.size(), "scaffold emitted");
         if (idx < o.seqs.size()) {
             const double expectCov = (40.0 * 3000 + 60.0 * 2970) / 5970.0;
-            std::printf("[scaffold T03+T24] cov=%.4f expected %.4f\n", o.covs[idx], expectCov);
-            expect(std::fabs(o.covs[idx] - expectCov) < 1e-9, "T03+T24: the bases the resolver appended, Ns never weighted");
+            std::printf("[scaffold fix 3+fix 24] cov=%.4f expected %.4f\n", o.covs[idx], expectCov);
+            expect(std::fabs(o.covs[idx] - expectCov) < 1e-9, "fix 3+fix 24: the bases the resolver appended, Ns never weighted");
         }
     }
     releaseDefaults();
-    return finish("test_v3_resolve_covcontrib (T24)");
+    return finish("test_v3_resolve_covcontrib (fix 24)");
 }

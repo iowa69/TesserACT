@@ -19,7 +19,7 @@ namespace ts {
 
 // ---- terminal dovetails ----------------------------------------------------------------------
 // Moved unchanged from assembler.cpp (release 1.3.0 lines 391-452), so the trim can be tested.
-// NOTE for G-xcut (T16): the TESSERACT_RC_DOVETAIL function-local static moved with it.
+// NOTE for flag-table (fix 16): the TESSERACT_RC_DOVETAIL function-local static moved with it.
 std::vector<Dovetail> findTerminalDovetails(const std::vector<std::string>& seqs,
                                             size_t minOverlap, size_t window) {
     constexpr size_t kProbe = 32;
@@ -51,7 +51,7 @@ std::vector<Dovetail> findTerminalDovetails(const std::vector<std::string>& seqs
     // class.
     // ON by default since 1.3.0 (duplication LOSS -> tie on 146 isolates).
     // TESSERACT_RC_DOVETAIL=0 restores the forward-only probe.
-    // build_v3 (T16): read per call through the envflags table, as G-xcut's retrofit did at
+    // 1.4-dev (fix 16): read per call through the envflags table, as flag-table's retrofit did at
     // the function's old home in assembler.cpp.
     const bool rcQuery = env::on("TESSERACT_RC_DOVETAIL", true);
     for (size_t i = 0; i < seqs.size(); ++i) {
@@ -82,7 +82,7 @@ std::vector<Dovetail> findTerminalDovetails(const std::vector<std::string>& seqs
     return out;
 }
 
-// ---- T37: exact containment with an exact negative prefilter -------------------------------
+// ---- fix 37: exact containment with an exact negative prefilter -------------------------------
 namespace {
 
 // A one-hash bit filter over every 32-byte window of every string appended to the text.
@@ -296,7 +296,7 @@ std::vector<size_t> mapSegmentsToPieces(const std::string& scaffold,
     return pieceOf;
 }
 
-// ---- T25 ------------------------------------------------------------------------------------
+// ---- fix 25 ------------------------------------------------------------------------------------
 void splitPostprocess(std::vector<EmitPiece>& pieces, const std::vector<std::string>& scaffolds,
                       const std::vector<GfaPath>& paths, const UnitigGraph* graph,
                       const std::vector<char>& protectedScaffold, size_t minLen,
@@ -384,7 +384,7 @@ void logSplitPost(const SplitPostStats& st) {
                  st.covRelabelled, st.covFallback);
 }
 
-// ---- T10 / T22: the terminal dovetail trim -------------------------------------------------
+// ---- fix 10 / fix 22: the terminal dovetail trim -------------------------------------------------
 namespace {
 
 // Contig end ids: 2*seq for the 5' end, 2*seq+1 for the 3' end.
@@ -405,7 +405,7 @@ template <class F> void forEachCanonicalKmer(const std::string& s, size_t from, 
     }
 }
 
-// The non-guard victim end of one record: the release rule, or T10's strict order.
+// The non-guard victim end of one record: the release rule, or fix 10's strict order.
 inline size_t baselineVictim(const Dovetail& d, const std::vector<std::string>& seqs, bool oneVictim,
                              bool* flipped = nullptr) {
     bool aLonger = seqs[d.a].size() >= seqs[d.b].size();
@@ -427,7 +427,7 @@ TrimStats trimTerminalOverlaps(std::vector<std::string>& seqs, const TrimConfig&
     const std::vector<Dovetail> dv = findTerminalDovetails(seqs, cfg.minOverlap, 8000);
     const bool oneVictim = cfg.boundarySafe;
 
-    // ---- T22: which ends each overlap component keeps ------------------------------------
+    // ---- fix 22: which ends each overlap component keeps ------------------------------------
     // Ends that share one terminal segment form a bipartite graph: the ends that run INTO the
     // segment and the ends that run OUT of it. The release rule cuts the shorter partner of
     // each record and never looks at the keeper, so an end keeps its copy only if it is longer
@@ -652,7 +652,7 @@ TrimStats trimTerminalOverlaps(std::vector<std::string>& seqs, const TrimConfig&
         set[victim] = 1;
         cut[victim] = d.len;
     }
-    // T10: stop each cut k-1 bases short, so the victim keeps every k-mer spanning its
+    // fix 10: stop each cut k-1 bases short, so the victim keeps every k-mer spanning its
     // flank-to-overlap boundary; the keeper still holds the overlap's interior.
     const size_t keep = cfg.boundarySafe && cfg.k > 1 ? static_cast<size_t>(cfg.k - 1) : 0;
     for (size_t i = 0; i < seqs.size(); ++i) {
@@ -687,7 +687,7 @@ void logTrimCounters(const TrimConfig& cfg, const TrimStats& st) {
                  st.releaseCutsAvoided);
 }
 
-// ---- T22 stage 2: read-pair evidence at contig ends ------------------------------------------
+// ---- fix 22 stage 2: read-pair evidence at contig ends ------------------------------------------
 std::vector<EndEvidence> gatherEndEvidence(const std::vector<std::string>& seqs,
                                            const std::vector<EndQuery>& queries,
                                            const SequenceStore& reads, const InsertModel& insert,
@@ -920,7 +920,7 @@ std::vector<EndEvidence> gatherEndEvidence(const std::vector<std::string>& seqs,
     return out;
 }
 
-// ---- T26: AGP and GFA paths that describe contigs.fasta ------------------------------------
+// ---- fix 26: AGP and GFA paths that describe contigs.fasta ------------------------------------
 bool writeAgpV2(const std::string& path, const std::vector<std::string>& scaffolds,
                 const std::vector<std::string>& scaffoldNames, const std::vector<EmitPiece>& pieces,
                 const std::string& gapEvidence, AgpGfaStats& st, std::string& error) {
@@ -1015,7 +1015,15 @@ std::vector<GfaPath> contigPathsV2(const std::vector<std::string>& scaffolds,
     std::vector<std::vector<size_t>> byScaffold(scaffolds.size());
     for (size_t i = 0; i < pieces.size(); ++i) byScaffold[pieces[i].scaffold].push_back(i);
     for (size_t s = 0; s < scaffolds.size(); ++s) {
-        if (s >= paths.size() || paths[s].oriented.empty()) continue;
+        if (s >= paths.size() || paths[s].oriented.empty()) {
+            for (size_t idx : byScaffold[s]) {
+                const EmitPiece& p = pieces[idx];
+                if (p.drop || p.walk.empty() || spellWalk(p.walk, g) != p.seq) continue;
+                out.push_back(GfaPath{p.name, p.walk, std::vector<int>(p.walk.size(), 0)});
+                ++st.pEmitted;
+            }
+            continue;
+        }
         size_t written = 0;
         for (size_t idx : byScaffold[s]) written += pieces[idx].drop ? 0 : 1;
         const std::vector<PathSegment> segs = pathSegments(paths[s], g);
@@ -1053,7 +1061,7 @@ void logAgpGfa(const AgpGfaStats& st) {
                  st.pEmitted, st.pDropped);
 }
 
-// Contig-level statistics (T17): the records contigs.fasta holds -- split at every N, after the
+// Contig-level statistics (fix 17): the records contigs.fasta holds -- split at every N, after the
 // terminal-overlap trim and any split post-processing -- and the number of N-runs, of any
 // length, in the scaffolds (= the N rows of scaffolds.agp). The release counted runs of 10+ N
 // in the scaffolds before the trim, which described no file the run wrote.

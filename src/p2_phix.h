@@ -1,6 +1,6 @@
 // Phase 2, emit-B: the spike-in reference of the self-QA (kqa -x phix.fa): Escherichia phage phiX174,
-// complete genome, NCBI RefSeq NC_001422.1 (5,386 bp; the file backward/novel/contam/phix.fa, identical to
-// backward/finishing/db/phix174.fa). md5 of the sequence (upper case, no newlines): 3332ed720ac7eaa9b3655c06f6b9e196.
+// complete genome, NCBI RefSeq NC_001422.1 (5,386 bp; the file phix.fa, identical to
+// phix174.fa). md5 of the sequence (upper case, no newlines): 3332ed720ac7eaa9b3655c06f6b9e196.
 #pragma once
 
 namespace ts {

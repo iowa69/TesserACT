@@ -1,18 +1,18 @@
-// T14 + T35 (build_v3 G-resolve), output-neutral.
+// fix 14 + fix 35 (1.4-dev resolver), output-neutral.
 //
-// T35: the resolver's single-copy depth theta (length-weighted median since 1.3.0), the
+// fix 35: the resolver's single-copy depth theta (length-weighted median since 1.3.0), the
 // repeat threshold (1.6 theta) and the estimator were never reported; report.json shows
 // the legacy unweighted node median, which is not what the resolver used. Now in
 // ResolveStats (theta, repeatThreshold, legacyMedian, thetaEstimator, thetaPopulation) and
 // in a [resolver] line printed on every construction.
 //
-// T14: the release resolver flags K2 runs with (REQUIRE_SUPPORT_SINGLE, MIN_FALLBACK_DEST,
+// fix 14: the release resolver flags K2 runs with (REQUIRE_SUPPORT_SINGLE, MIN_FALLBACK_DEST,
 // EXCLUDE_SHARED_REPEAT_SUPPORT) printed no decision counters unless DEBUG/JOIN_TRACE was
 // set, and MIN_FALLBACK_DEST never. Now one [resolveflags] line per run with the values in
 // force and the decision counts; every resolver counter line also appears (run=0) on runs
 // where the resolver is not constructed, via printResolverCountersNotRun().
 #include "test_v3_resolve_util.h"
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 using namespace v3r;
 
@@ -46,9 +46,9 @@ const char* const kTags[] = {"[resolveflags]", "[enumtrunc]", "[revisit]", "[sca
 int main() {
     testenv::clearTesseractEnv();
     releaseDefaults();
-    // ---- T35 ----
+    // ---- fix 35 ----
     {
-        std::printf("[T35] theta reporting\n");
+        std::printf("[fix 35] theta reporting\n");
         ts::UnitigGraph biased;
         biased.setK(31);
         add(biased, 5000, 30);
@@ -76,9 +76,9 @@ int main() {
         setFlag("TESSERACT_WEIGHTED_RESOLVER_COVERAGE", nullptr);
         setFlag("TESSERACT_WEIGHTED_ELIGIBLE_COVERAGE", nullptr);
     }
-    // ---- T14: a real resolve() in the K2 configuration ----
+    // ---- fix 14: a real resolve() in the K2 configuration ----
     {
-        std::printf("[T14] K2 flags, lone candidate through a repeat (audit fixture C)\n");
+        std::printf("[fix 14] K2 flags, lone candidate through a repeat (audit fixture C)\n");
         // Cached by the first resolve() of this process, so set before any run.
         setenv("TESSERACT_REQUIRE_SUPPORT_SINGLE", "1", 1);
         setenv("TESSERACT_MIN_FALLBACK_DEST", "1000000000", 1);
@@ -123,9 +123,9 @@ int main() {
                "[resolveflags] counts the REQUIRE_SUPPORT_SINGLE refusal (loneRepeat >= 1)");
         expect(lines(log, "[resolver]").size() == 1, "[resolver] printed once per construction");
     }
-    // ---- T14: a run without the resolver prints the same lines, run=0 ----
+    // ---- fix 14: a run without the resolver prints the same lines, run=0 ----
     {
-        std::printf("[T14] printResolverCountersNotRun\n");
+        std::printf("[fix 14] printResolverCountersNotRun\n");
         StderrCapture cap;
         cap.start();
         ts::printResolverCountersNotRun();
@@ -148,5 +148,5 @@ int main() {
         setenv("TESSERACT_FIXES", "0", 1);
     }
     releaseDefaults();
-    return finish("test_v3_resolve_counters (T14, T35)");
+    return finish("test_v3_resolve_counters (fix 14, fix 35)");
 }

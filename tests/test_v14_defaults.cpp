@@ -1,6 +1,6 @@
 // Component test for the 1.4.0 defaults (RELEASE_PLAN 1.4.0 step 5.1): src/defaults.h.
 //
-// 1.4.0 makes the combo3 F2 configuration the default. This pins, with the environment cleared:
+// 1.4.0 makes the F2 configuration the default. This pins, with the environment cleared:
 //   * each default-resolution helper returns the 1.4.0 value, and the fix switches that follow
 //     the umbrella are on;
 //   * each opt-out returns the 1.3.0 value, and the whole opt-out list gives the 1.3.0 state;
@@ -149,13 +149,13 @@ int main() {
     check(d::fixesUmbrella(), "the TESSERACT_FIXES umbrella defaults on");
     check(d::dropoutBridge(), "the dropout bridge defaults on");
     check(ts::fixflags::umbrella() && ts::emitfix::umbrella(), "the graph and emit umbrella helpers follow the default");
-    check(ts::fixflags::fixLevel("TESSERACT_FIX_CARRY_READ_GATE", 2) == 1, "T01 carry-read gate on at level 1 by default");
-    check(ts::fixflags::fixLevel("TESSERACT_FIX_HAIRPIN_KEEP") == 1, "T28 on by default");
-    check(ts::emitfix::enabled(ts::emitfix::kPolishSkipN), "T02 polish skip-N on by default");
-    check(ts::emitfix::enabled(ts::emitfix::kTrimCopyGuard), "T22 trim copy guard on by default");
-    check(ts::emitfix::backoffBases() == ts::emitfix::kDefaultBackoff, "T11 back-off at its umbrella default");
-    check(ts::gapFlankFixEnabled(), "T03 gap-flank restore on by default");
-    check(ts::checkFixCoupling(stderr) == 0, "the default configuration passes the T02/T03 coupling check");
+    check(ts::fixflags::fixLevel("TESSERACT_FIX_CARRY_READ_GATE", 2) == 1, "fix 1 carry-read gate on at level 1 by default");
+    check(ts::fixflags::fixLevel("TESSERACT_FIX_HAIRPIN_KEEP") == 1, "fix 28 on by default");
+    check(ts::emitfix::enabled(ts::emitfix::kPolishSkipN), "fix 2 polish skip-N on by default");
+    check(ts::emitfix::enabled(ts::emitfix::kTrimCopyGuard), "fix 22 trim copy guard on by default");
+    check(ts::emitfix::backoffBases() == ts::emitfix::kDefaultBackoff, "fix 11 back-off at its umbrella default");
+    check(ts::gapFlankFixEnabled(), "fix 3 gap-flank restore on by default");
+    check(ts::checkFixCoupling(stderr) == 0, "the default configuration passes the fix 2/fix 3 coupling check");
     check(d::line(d::kDefaultTieRatio) == kLine14, "[defaults] line text, 1.4.0 defaults (got " + d::line(3.0) + ")");
 
     // ---- 2. run-mode presets unchanged (D-e): careful is no longer stricter than standard on tau
@@ -188,32 +188,32 @@ int main() {
     unsetenv("TESSERACT_DROPOUT_BRIDGE");
     setenv("TESSERACT_FIXES", "0", 1);
     check(!d::fixesUmbrella() && !ts::fixflags::umbrella() && !ts::emitfix::umbrella(), "TESSERACT_FIXES=0 turns the umbrella off");
-    check(ts::fixflags::fixLevel("TESSERACT_FIX_CARRY_READ_GATE", 2) == 0, "TESSERACT_FIXES=0: T01 off");
+    check(ts::fixflags::fixLevel("TESSERACT_FIX_CARRY_READ_GATE", 2) == 0, "TESSERACT_FIXES=0: fix 1 off");
     check(!ts::emitfix::enabled(ts::emitfix::kPolishSkipN) && ts::emitfix::backoffBases() == 0 && !ts::gapFlankFixEnabled(),
-          "TESSERACT_FIXES=0: T02, T11 and T03 off");
+          "TESSERACT_FIXES=0: fix 2, fix 11 and fix 3 off");
     unsetenv("TESSERACT_FIXES");
 
     setAll(kOptOut130);
     check(d::line(1.02) == kLine130, "[defaults] line text, the 1.3.0 opt-out list (got " + d::line(1.02) + ")");
-    check(ts::checkFixCoupling(stderr) == 0, "the 1.3.0 opt-out passes the T02/T03 coupling check");
+    check(ts::checkFixCoupling(stderr) == 0, "the 1.3.0 opt-out passes the fix 2/fix 3 coupling check");
     unsetAll(kOptOut130);
     check(d::line(3.0) == kLine14, "unsetting the opt-outs gives the 1.4.0 line back");
 
     // ---- 4. an explicit per-fix value beats the umbrella, in both directions
     setenv("TESSERACT_FIX_CARRY_READ_GATE", "0", 1);
     check(ts::fixflags::fixLevel("TESSERACT_FIX_CARRY_READ_GATE", 2) == 0 && d::fixesUmbrella(),
-          "TESSERACT_FIX_CARRY_READ_GATE=0 turns T01 off under the default umbrella");
+          "TESSERACT_FIX_CARRY_READ_GATE=0 turns fix 1 off under the default umbrella");
     check(ts::fixflags::fixLevel("TESSERACT_FIX_HAIRPIN_KEEP") == 1, "... and leaves the other graph fixes on");
     unsetenv("TESSERACT_FIX_CARRY_READ_GATE");
     setenv("TESSERACT_FIX_TRIM_COPY_GUARD", "0", 1);
     check(!ts::emitfix::enabled(ts::emitfix::kTrimCopyGuard) && ts::emitfix::enabled(ts::emitfix::kPolishSkipN),
-          "TESSERACT_FIX_TRIM_COPY_GUARD=0 turns T22 alone off");
+          "TESSERACT_FIX_TRIM_COPY_GUARD=0 turns fix 22 alone off");
     unsetenv("TESSERACT_FIX_TRIM_COPY_GUARD");
     setenv("TESSERACT_FIX_GAP_FLANK", "0", 1);
-    check(!ts::gapFlankFixEnabled(), "TESSERACT_FIX_GAP_FLANK=0 turns T03 off under the default umbrella");
+    check(!ts::gapFlankFixEnabled(), "TESSERACT_FIX_GAP_FLANK=0 turns fix 3 off under the default umbrella");
     unsetenv("TESSERACT_FIX_GAP_FLANK");
     setenv("TESSERACT_FIX_GAPFILL_BACKOFF", "0", 1);
-    check(ts::emitfix::backoffBases() == 0, "TESSERACT_FIX_GAPFILL_BACKOFF=0 turns T11 off under the default umbrella");
+    check(ts::emitfix::backoffBases() == 0, "TESSERACT_FIX_GAPFILL_BACKOFF=0 turns fix 11 off under the default umbrella");
     unsetenv("TESSERACT_FIX_GAPFILL_BACKOFF");
     setenv("TESSERACT_FIXES", "0", 1);
     setenv("TESSERACT_FIX_CARRY_READ_GATE", "1", 1);

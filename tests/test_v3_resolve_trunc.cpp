@@ -1,15 +1,15 @@
-// T21 (build_v3 G-resolve): enumerate() discards frames at the search budget, at kMaxNodes and
+// fix 21 (1.4-dev resolver): enumerate() discards frames at the search budget, at kMaxNodes and
 // at the 64-candidate cap without recording it, so a side whose rival was discarded looks
 // like "the sole way through" and a lone candidate with no paired support is joined.
 //
-// Budget fixture (after combo3/verify/T21): U -> A, and U -> R -> D with R a depth-repeat
+// Budget fixture (after its own test case): U -> A, and U -> R -> D with R a depth-repeat
 // longer than the search budget (6 kb); no read pair crosses any junction.
 //   R = 5,900 bp: U's side has 2 candidates, best 0 -> refused as low support in every mode.
 //   R = 7,000 bp: the R route is discarded at the budget; release joins U-A with score 0.
 //   TESSERACT_FIX_TRUNC_GUARD=1 (or TESSERACT_FIXES=1): refused; [enumtrunc] refused=... > 0.
 // [enumtrunc] is printed on every run, zeros included.
 #include "test_v3_resolve_util.h"
-#include "test_env.h"   // build_v3: T40, clear the ambient TESSERACT_* first
+#include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 using namespace v3r;
 
@@ -86,5 +86,5 @@ int main() {
         expect(optOut.joined, "R=7,000 TESSERACT_FIXES=1 with GUARD=0: release behaviour");
     }
     releaseDefaults();
-    return finish("test_v3_resolve_trunc (T21)");
+    return finish("test_v3_resolve_trunc (fix 21)");
 }

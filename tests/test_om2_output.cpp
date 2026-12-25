@@ -9,7 +9,7 @@
 //    to the genome view only, a junction the admission breaks, a seam without a ledger entry,
 //    a pairs-only circular plasmid, a two-record plasmid group, and a chromosome wrap closed
 //    by a graph walk and rotated to a dnaA offset. The output is checked here against the
-//    contract of om2/design/eval/invariants.py (I2, I4 re-implemented; I3 needs the frozen
+//    contract of invariants.py (I2, I4 re-implemented; I3 needs the frozen
 //    script, which tests/../om2 drivers run on the directory this test can keep).
 // 3. A fill whose basis spans do not tile it is never written.
 // 4. AGP evidence, tag parsing, the AGP validator, SHA-256.

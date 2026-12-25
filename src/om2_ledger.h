@@ -88,7 +88,7 @@ struct JudgeRequest {
     // at the size the isolate's own walk or exact overlap gives) and no read pair names a third record end. The
     // pair test's DENY (too few crossing pairs) is then not a veto where an end is a repeat: pairs whose mate falls
     // in a collapsed repeat are not uniquely placed, so a repeat-bounded seam starves the crossing count (dev E. coli
-    // clone GCF051549665v1: 7 of 7 PAIRS_DENY seams at repeat ends were true adjacencies).
+    // one clone: 7 of 7 PAIRS_DENY seams at repeat ends were true adjacencies).
     bool clonalVouch = false;
 };
 
@@ -176,10 +176,10 @@ public:
     static void printCounters(const SeamContext* ctx, std::FILE* f);
 
     const Ledger& ledger() const { return ledger_; }
-    // Integration (build_om2). C2 attaches its fills, allocation labels and closeGaps decisions to
+    // Integration (model code). C2 attaches its fills, allocation labels and closeGaps decisions to
     // the rows C1 recorded (never adding or removing a row); nothing else writes through this.
     Ledger& ledgerForUpdate() { return ledger_; }
-    // Integration (build_om2): the C1 row behind every N-run of `seqs` (one vector per record, runs
+    // Integration (model code): the C1 row behind every N-run of `seqs` (one vector per record, runs
     // in order), located exactly as for closeGaps and om2_seams.tsv. Rows that do not locate, or
     // lose a tie, own no run (id = -1).
     std::vector<std::vector<RunOwner>> runOwners(const std::vector<std::string>& seqs) const;

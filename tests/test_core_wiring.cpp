@@ -1,0 +1,336 @@
+// Core wiring (src/core_wiring.h): the pure decision, its calibration, and the graph rule on
+// simulated two-copy repeats, from 0.3x to 100x.
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <set>
+
+#include "core_wiring.h"
+#include "test_env.h"
+#include "test_v18_wpr_fixtures.h"
+
+using namespace ts;
+using corewire::Calibration;
+using corewire::Control;
+using corewire::Decision;
+using corewire::Evidence;
+
+namespace {
+
+int checks = 0, failed = 0;
+void expect(bool ok, const std::string& what) {
+    ++checks;
+    if (!ok) { ++failed; std::printf("FAIL %s\n", what.c_str()); }
+}
+std::mt19937 rng(11);
+double poisson(double m) { return m > 0 ? std::poisson_distribution<int>(m)(rng) : 0; }
+double gammaRate(double shape) { return std::gamma_distribution<double>(shape, 1.0 / shape)(rng); }
+
+Calibration calibrated(double rate = 1.0, double rho = 20.0, int windows = 200) {
+    Calibration c;
+    c.windows = windows;
+    c.rate.estimate = rate; c.rate.n = windows;
+    c.rho.estimate = rho; c.rho.n = windows;
+    c.eta.estimate = 0.005; c.eta.n = 4000;
+    return c;
+}
+Evidence square(int n, const std::vector<double>& counts, double expected) {
+    Evidence e;
+    e.entries = e.exits = n;
+    e.counts = counts;
+    e.expected.assign(counts.size(), expected);
+    e.strayEntry.assign(static_cast<size_t>(n), 0);
+    e.strayExit = e.strayEntry;
+    e.expectedStrayEntry.assign(static_cast<size_t>(n), expected / 2);
+    e.expectedStrayExit = e.expectedStrayEntry;
+    return e;
+}
+using Pairs = std::vector<std::pair<int, int>>;
+
+void pureDecisions() {
+    const Calibration c = calibrated();
+    expect(corewire::decide(square(2, {20, 0, 0, 20}, 20), c).pairs == Pairs({{0, 0}, {1, 1}}), "clean parallel pairing commits");
+    expect(corewire::decide(square(2, {0, 20, 20, 0}, 20), c).pairs == Pairs({{0, 1}, {1, 0}}), "clean crossed pairing commits");
+    expect(corewire::decide(square(3, {20, 0, 0, 0, 0, 20, 0, 20, 0}, 20), c).pairs == Pairs({{0, 0}, {1, 2}, {2, 1}}), "three copies commit together");
+    expect(corewire::decide(square(2, {20, 0, 0, 20}, 20), Calibration()).pairs.empty(), "no calibration: nothing is decided");
+    expect(corewire::decide(square(2, {20, 0, 0, 20}, 20), calibrated(1, 20, 29)).pairs.empty(), "29 windows: nothing is decided");
+    expect(corewire::decide(square(2, {20, 20, 20, 20}, 20), c).pairs.empty(), "every pairing seen: refuse");
+    expect(corewire::decide(square(2, {20, 8, 0, 20}, 20), c).pairs.empty(), "a third adjacency: refuse");
+    expect(corewire::decide(square(2, {20, 0, 0, 0}, 20), c).pairs.empty(), "second pair unseen where 20 are expected: no join by elimination");
+    expect(corewire::decide(square(2, {0, 0, 0, 0}, 0.2), c).pairs.empty(), "no templates: refuse");
+    expect(corewire::decide(square(2, {2, 0, 0, 2}, 2), c).pairs.empty(), "two templates each: refuse");
+    expect(corewire::decide(square(2, {400, 2, 1, 390}, 400), c).pairs.size() == 2, "deep, noise of half a percent: commit");
+    expect(corewire::decide(square(2, {400, 0, 0, 390}, 400), c).pairs.size() == 2, "deep and clean: commit");
+    expect(corewire::decide(square(2, {4000, 9, 7, 4100}, 4000), c).pairs.size() == 2, "a thousandfold plasmid: commit");
+    expect(corewire::decide(square(2, {1000, 0, 0, 990}, 20), c).pairs.empty(), "fifty times the templates the depth allows (beyond any copy number asked): refuse");
+    expect(corewire::decide(square(2, {8, 0, 0, 9}, 60), c).pairs.empty(), "a seventh of the templates the depth promises: refuse");
+    Evidence far = square(2, {0, 0, 0, 0}, 0);
+    expect(corewire::decide(far, c).pairs.empty(), "out of reach: refuse");
+    // two pairs plus one more entry and exit that nothing links: the leftover must not merge by elimination
+    expect(corewire::decide(square(3, {20, 0, 0, 0, 20, 0, 0, 0, 0}, 20), c).pairs.empty(), "an unproven leftover pair blocks the split");
+    // a copy whose flanks the graph has lost: reads leave the core into an unknown base
+    Evidence lost = square(2, {20, 0, 0, 1}, 20);
+    lost.strayEntry = {0, 12};
+    lost.strayExit = {0, 11};
+    expect(corewire::decide(lost, c).pairs.empty(), "entry 1 leaves to an unknown exit: refuse");
+    Evidence third = square(2, {20, 0, 0, 20}, 20);
+    third.strayEntry = {11, 0};
+    third.strayExit = {0, 0};
+    expect(corewire::decide(third, c).pairs.empty(), "entry 0 also leaves to an unknown exit: it is not exclusive, refuse");
+    expect(corewire::decide(square(2, {7, 0, 0, 7}, 7), c).pairs.empty(), "seven clean templates each: below the 100:1 bar, refuse");
+}
+
+void calibrationRules() {
+    expect(corewire::calibrate({}).windows == 0, "no windows: not calibrated");
+    expect(corewire::calibrate({}).rate.value() == 1.0 && corewire::calibrate({}).eta.value() == 0.02, "no windows: the priors");
+    std::vector<Control> v;
+    for (int i = 0; i < 4000; ++i) { const double e = 2 + i % 40; v.push_back({poisson(0.8 * e * gammaRate(5)), e, 0}); }
+    const Calibration c = corewire::calibrate(v);
+    expect(std::fabs(c.rate.value() - 0.8) < 0.02, "rate recovered");
+    expect(std::fabs(c.rho.value() - 5) < 0.6, "dispersion recovered with the Poisson part removed");
+    expect(c.eta.value() == 0.02, "clean windows do not push the noise below its prior");
+    for (Control& x : v) x.stray = poisson(0.1 * x.observed);
+    expect(corewire::calibrate(v).eta.value() > 0.09, "a chimeric library raises the noise");
+}
+
+// Wrong commits on simulated cores: any table of up to 3 copies per arm pair, gamma local rate, noise.
+void simulatedErrorRate() {
+    for (const double depth : {0.3, 1.0, 10.0, 30.0, 100.0}) {
+        const double m = depth * 0.7;   // templates per copy
+        int right = 0, wrong = 0, possible = 0;
+        const Calibration c = calibrated(1, 8);
+        for (int it = 0; it < 1000; ++it) {
+            const int n = it % 20 == 0 ? 3 : 2;
+            std::vector<int> t(static_cast<size_t>(n * n), 0);
+            const bool simple = it % 2 == 0;
+            std::vector<int> p(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) p[static_cast<size_t>(i)] = i;
+            std::shuffle(p.begin(), p.end(), rng);
+            for (int i = 0; i < n; ++i) t[static_cast<size_t>(i * n + p[static_cast<size_t>(i)])] = 1;
+            if (!simple) for (int x = 0; x < 2; ++x) ++t[rng() % t.size()];
+            Evidence e = square(n, std::vector<double>(t.size(), 0), m);
+            const double g = gammaRate(8);
+            for (size_t q = 0; q < t.size(); ++q) e.counts[q] = poisson(m * g * (t[q] ? t[q] : 0.005));
+            const Decision d = corewire::decide(e, c);
+            possible += simple;
+            bool bad = false;
+            for (const auto& x : d.pairs) for (int q = 0; q < n; ++q) {
+                if (q != x.second && t[static_cast<size_t>(x.first * n + q)]) bad = true;
+                if (q != x.first && t[static_cast<size_t>(q * n + x.second)]) bad = true;
+            }
+            if (d.pairs.empty()) continue;
+            if (bad) ++wrong; else ++right;
+        }
+        std::printf("simulated cores, %5.1fx: split right %d, wrong %d (simple cores %d)\n", depth, right, wrong, possible);
+        expect(wrong <= 0.01 * (right + wrong) + (right ? 1 : 0), "at most one split in a hundred is wrong at " + std::to_string(depth));
+        if (depth < 2) expect(right + wrong == 0, "nothing is split at " + std::to_string(depth) + "x");
+        if (depth >= 30) expect(right > 0.8 * possible, "most simple cores are split at " + std::to_string(depth) + "x");
+    }
+}
+
+// Two copies of a 2 x half-long repeat with one variant base in its middle: A|C1|s|C2|B.
+struct Genome {
+    static constexpr int k = 77;
+    std::string copy1, copy2, longer;
+    UnitigGraph g;
+    Genome(double d1, double d2, size_t half = 160) {
+        const std::string A1 = dna(5000, 1) + "A", A2 = dna(5000, 2) + "C", B1 = "G" + dna(5000, 3), B2 = "T" + dna(5000, 4);
+        const std::string c1 = dna(half, 5), c2 = dna(half, 6);
+        longer = dna(60000, 7);
+        copy1 = A1 + c1 + "A" + c2 + B1;
+        copy2 = A2 + c1 + "G" + c2 + B2;
+        const size_t a = A1.size(), ov = k - 1;
+        auto add = [&](const std::string& s, double cov) { Unitig u; u.seq = s; u.coverage = cov; g.nodes.push_back(u); };
+        g.setK(k);
+        add(copy1.substr(0, a + ov), d1);                     // 0 A1
+        add(copy2.substr(0, a + ov), d2);                     // 1 A2
+        add(c1, d1 + d2);                                     // 2 first half
+        add(copy1.substr(a + half - ov, 2 * ov + 1), d1);     // 3 variant arms
+        add(copy2.substr(a + half - ov, 2 * ov + 1), d2);     // 4
+        add(c2, d1 + d2);                                     // 5 second half
+        add(copy1.substr(a + 2 * half + 1 - ov), d1);         // 6 B1
+        add(copy2.substr(a + 2 * half + 1 - ov), d2);         // 7 B2
+        add(longer, d1);                                      // 8 calibrates
+        for (const auto& e : std::vector<std::pair<unsigned, unsigned>>{{0, 2}, {1, 2}, {2, 3}, {2, 4}, {3, 5}, {4, 5}, {5, 6}, {5, 7}})
+            wpr::edge(g, e.first, e.second);
+    }
+    static std::string dna(size_t n, unsigned seed) {
+        std::mt19937 r(seed);
+        std::string s;
+        for (size_t i = 0; i < n; ++i) s += "ACGT"[r() % 4];
+        return s;
+    }
+    static void sample(std::vector<wpr::Pair>& out, const std::string& s, double kmerDepth) {
+        const size_t read = 150;
+        const double pairs = kmerDepth * static_cast<double>(s.size()) / (2.0 * (read - k + 1));
+        std::normal_distribution<double> ins(420, 70);
+        for (int i = 0, n = static_cast<int>(poisson(pairs)); i < n; ++i) {
+            const size_t f = static_cast<size_t>(std::max(160.0, ins(rng)));
+            wpr::fragment(out, s, rng() % (s.size() - f), f, read);
+        }
+    }
+    bool holds(const std::string& whole) const {
+        for (const Unitig& u : g.nodes) if (!u.deleted && (u.seq == whole || reverseComplement(u.seq) == whole)) return true;
+        return false;
+    }
+};
+
+struct Outcome { corewire::Stats st; bool one, two, unchanged, valid; };
+Outcome play(double d1, double d2, bool act, size_t half = 160) {
+    Genome G(d1, d2, half);
+    std::vector<wpr::Pair> p;
+    Genome::sample(p, G.copy1, d1);
+    Genome::sample(p, G.copy2, d2);
+    Genome::sample(p, G.longer, d1);
+    const auto reads = v3r::store(p, "core-wiring");
+    const size_t before = G.g.nodes.size();
+    Outcome o{};
+    o.st = corewire::run(G.g, reads, 2, act, false);
+    o.one = G.holds(G.copy1);
+    o.two = G.holds(G.copy2);
+    o.unchanged = G.g.nodes.size() == before && G.g.liveCount() == before;
+    o.valid = G.g.validate().empty();
+    std::printf("two-copy repeat 2 x %zu bp at %.1fx and %.1fx: windows=%d rate=%.2f rho=%.1f split=%zu copies=%zu whole=%d%d\n",
+                half, d1, d2, o.st.windows, o.st.rate, o.st.rho, o.st.split, o.st.copies, o.one, o.two);
+    return o;
+}
+
+void graphRule() {
+    for (const auto& d : std::vector<std::pair<double, double>>{{30, 30}, {100, 100}, {60, 15}, {30, 100}}) {
+        const Outcome o = play(d.first, d.second, true);
+        expect(o.valid && o.one && o.two, "both copies come out whole, each with its own variant base");
+    }
+    for (const auto& d : std::vector<std::pair<double, double>>{{0.3, 0.3}, {1, 1}, {30, 0.3}, {30, 1}}) {
+        const Outcome o = play(d.first, d.second, true);
+        expect(o.valid && o.unchanged, "too thin to tell: the graph is untouched");
+    }
+    const Outcome far = play(40, 40, true, 1200);
+    expect(far.unchanged, "halves longer than any insert: untouched");
+    const Outcome audit = play(30, 30, false);
+    expect(audit.unchanged && audit.st.split > 0, "audit counts the splits and changes nothing");
+}
+
+void splitting() {
+    Genome G(30, 30);
+    corewire::splitCore(G.g, 2, {{0, 1}});   // A1 with the G arm (deliberately the wrong one): the rest stays
+    expect(G.g.validate().empty(), "links stay two-sided after a partial split");
+    expect(!G.g.nodes[2].deleted && G.g.nodes[2].ends[0].size() == 1 && G.g.nodes[2].ends[1].size() == 1, "the shared core keeps the other pair");
+    double cov = G.g.nodes[2].coverage + G.g.nodes.back().coverage;
+    expect(std::fabs(cov - 60) < 1e-9, "the core's depth is shared out, not duplicated");
+}
+
+// A third real path, entry 0 -> exit 1, thinner than the two pairs. 300 cores a row.
+void thinPaths() {
+    Calibration c = calibrated(1, 8, 1500);
+    const corewire::Contrary clean{20000, 60};   // three strays in a thousand, over the other cores
+    expect(corewire::strayRate({0, 0}, c) == c.eta.value(), "no other core: the solver's noise, as before");
+    expect(corewire::strayRate({100, 0}, c) == c.eta.value(), "a hundred clean templates prove no lower rate");
+    expect(corewire::strayRate({20000, 0}, c) > 1e-4 && corewire::strayRate({20000, 0}, c) < 2e-4, "no stray seen is not a zero rate");
+    expect(corewire::strayRate({1000, 500}, c) == c.eta.value(), "never above the solver's noise");
+    const Pairs own{{0, 0}, {1, 1}};
+    const corewire::Contrary x = corewire::contradictions(square(3, {9, 2, 0, 1, 8, 0, 0, 0, 7}, 9), own);
+    expect(x.carried == 17 && x.contrary == 3, "only cells in the row or column of a pair count");
+    expect(!corewire::hidesThinPath(square(2, {150, 1, 0, 160}, 150), own, 0.004), "one stray in 310 is noise");
+    expect(corewire::hidesThinPath(square(2, {150, 9, 0, 160}, 150), own, 0.004), "nine are a path");
+    expect(corewire::hidesThinPath(square(2, {150, 0, 9, 160}, 150), own, 0.004), "in either cell");
+    expect(!corewire::hidesThinPath(square(3, {150, 0, 0, 0, 160, 0, 0, 0, 0}, 150), own, 0.004), "an empty rest is not a path");
+    expect(!corewire::hidesThinPath(square(2, {30, 0, 0, 30}, 30), own, 1e-9), "no template against the pairs: nothing to hide");
+    std::printf("third path   templates per copy   share   split before   split now\n");
+    for (const double m : {0.3, 1.0, 10.0, 40.0, 100.0, 300.0}) for (const double f : {0.0, 0.03, 0.1, 0.3}) {
+        int before = 0, now = 0;
+        for (int it = 0; it < 300; ++it) {
+            const double g = gammaRate(8);
+            const double third = poisson(m * g * f) + poisson(0.003 * 2 * m * g);
+            const Evidence e = square(2, {poisson(m * g), third, poisson(0.003 * 2 * m * g), poisson(m * g)}, m);
+            const Decision d = corewire::decide(e, c);
+            if (d.pairs.empty()) continue;
+            ++before;
+            now += !corewire::hidesThinPath(e, d.pairs, corewire::strayRate(clean, c));
+        }
+        std::printf("%31.1f %7.2f %14d %11d\n", m, f, before, now);
+        if (f == 0) expect(now >= 0.9 * before, "without a third path few splits are lost");
+        if (m == 300 && f >= 0.03) expect(now <= 0.15 * 300, "at 300 templates a path of 3 % is seen in most cores");
+        if (m >= 40 && f >= 0.1) expect(now <= 0.2 * 300, "a path of 10 % is seen from 40 templates");
+    }
+}
+
+// The same on the graph: a molecule that enters with copy 1 and leaves with copy 2.
+void thinPathOnGraph() {
+    for (const double third : {0.0, 12.0}) {
+        Genome G(200, 200, 100);
+        std::vector<wpr::Pair> p;
+        Genome::sample(p, G.copy1, 200);
+        Genome::sample(p, G.copy2, 200);
+        Genome::sample(p, G.longer, 60);
+        const size_t mid = 5001 + 100;
+        if (third > 0) Genome::sample(p, G.copy1.substr(0, mid + 1) + G.copy2.substr(mid + 1), third);
+        const auto reads = v3r::store(p, "core-thin");
+        const corewire::Stats st = corewire::run(G.g, reads, 2, true, false);
+        const bool whole = G.holds(G.copy1) && G.holds(G.copy2);
+        std::printf("third molecule at %.0fx beside 200x: split=%zu thin=%zu whole=%d\n", third, st.split, st.thin, whole);
+        expect(third > 0 ? !whole && st.thin > 0 : whole && st.thin == 0,
+               third > 0 ? "a thin third path keeps its core whole, and is reported" : "without it both copies come out");
+        expect(G.g.validate().empty(), "valid graph");
+    }
+}
+
+void fragmentLength() {
+    std::vector<uint64_t> facing(1000, 0), parallel(1000, 0);
+    for (size_t x = 30; x < 80; ++x) facing[x] = 5000;
+    expect(corewire::longestFragmentBin(facing, parallel) == 79, "the end of a clean distribution");
+    for (size_t x = 0; x < 1000; ++x) { facing[x] += 1; parallel[x] = 2; }
+    const size_t mixed = corewire::longestFragmentBin(facing, parallel);
+    expect(mixed >= 79 && mixed < 90, "false pairs at any distance do not stretch it");
+    for (size_t x = 80; x < 400; ++x) facing[x] += 50;
+    const size_t tail = corewire::longestFragmentBin(facing, parallel);
+    expect(tail >= 385 && tail < 410, "a real tail beyond 1500 bases is kept");
+    expect(corewire::longestFragmentBin({}, {}) == 0 && corewire::longestFragmentBin({1, 0, 0}, {}) == 0, "no pairs, or one: no length");
+}
+
+// Fragments of 2500 +- 200 bases: the model must hold them, and the answer must not depend on the threads.
+void longFragmentsAndThreads() {
+    Genome G(60, 60);
+    G.longer = Genome::dna(300000, 7);
+    G.g.nodes[8].seq = G.longer;
+    std::vector<wpr::Pair> p;
+    std::normal_distribution<double> ins(2500, 200);
+    for (const std::string* s : {&G.copy1, &G.copy2, &G.longer})
+        for (int i = 0, n = static_cast<int>(60.0 * static_cast<double>(s->size()) / 148); i < n; ++i) {
+            const size_t f = static_cast<size_t>(std::max(160.0, ins(rng)));
+            wpr::fragment(p, *s, rng() % (s->size() - f), f, 150);
+        }
+    const auto reads = v3r::store(p, "core-long");
+    std::vector<std::string> first;
+    double rate = 0;
+    for (const int threads : {1, 2, 7, 24}) {
+        UnitigGraph g = G.g;
+        const corewire::Stats st = corewire::run(g, reads, threads, true, false);
+        std::vector<std::string> now;
+        for (const Unitig& u : g.nodes) if (!u.deleted) now.push_back(u.seq);
+        if (threads == 1) {
+            first = now;
+            rate = st.rate;
+            std::printf("fragments of 2500 bp: max_insert=%d windows=%d rate=%.3f split=%zu\n", st.maxInsert, st.windows, st.rate, st.split);
+            expect(st.maxInsert > 2800 && st.maxInsert < 3600, "long fragments are in the model");
+            expect(st.split == 2 && g.validate().empty(), "and the cores are split with them");
+        }
+        expect(now == first && st.rate == rate, "same result, to the last bit, with " + std::to_string(threads) + " threads");
+    }
+}
+
+}  // namespace
+
+int main() {
+    testenv::clearTesseractEnv();
+    pureDecisions();
+    calibrationRules();
+    simulatedErrorRate();
+    splitting();
+    graphRule();
+    thinPaths();
+    thinPathOnGraph();
+    fragmentLength();
+    longFragmentsAndThreads();
+    std::printf("test_core_wiring: %d checks, %d failed\n", checks, failed);
+    return failed ? 1 : 0;
+}

@@ -42,7 +42,7 @@
 // measured one-strand load + 3 sigma), fewer arm windows than a zero-hit Wilson bound needs (about 160), or a
 // MEASURED false-error rate: the fraction of ARM-SIZED WINDOWS (100 k-mers) of the long single-copy unitigs the classifier
 // calls ERROR (BF only, own read count, the model's eps), as a one-sided 90 % Wilson upper bound, above 1 %. Windows of long
-// unitigs are real sequence whatever their strand; the short-unitig sample is not (on 64 it holds 1 to 4 % deep one-strand
+// unitigs are real sequence whatever their strand; the short-unitig sample is not (on E. coli library 2 it holds 1 to 4 % deep one-strand
 // systematic-error unitigs that no graph partner marks), so the short sample feeds the q05 and the prior check only, after
 // leaving out every short unitig with a Hamming-1/2 sibling, a parallel bubble arm, a tip, or under errRatio x a sibling.
 // The model's own alpha (reported as
