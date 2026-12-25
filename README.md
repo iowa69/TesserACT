@@ -23,15 +23,23 @@ from thousands of closed genomes of the species can lay out your chromosome alon
 conserved gene order of its relatives, joining pieces that short reads alone cannot place.
 Models are optional and used only when you ask.
 
-## What is new in 1.9.0 alpha 0
+## What is new in 1.9.0 beta 1
 
-**This is an alpha: it is for testing, not for routine diagnostics.** Compare it with 1.7.0 on your
+**This is a beta: it is for testing, not for routine diagnostics.** Compare it with 1.7.0 on your
 own data and report what you see. 1.7.0 stays the stable release.
 
-- **The program chooses its rules by itself.** No switch is needed: the 26 settings of this version
+- **The program chooses its rules by itself.** No switch is needed: the 28 settings of this version
   act on every run, and what they need to know is measured in your own reads. `TESSERACT_RULES=release` turns
   them all off and gives the behaviour of 1.8.0 beta 2. One rule alone is turned off by its own
   name, for example `TESSERACT_ONE_PLACE=0`. The list is in [`src/rules.cpp`](src/rules.cpp).
+- **New since alpha 0: a solver for the knots of the graph** (`TESSERACT_ROUTE_SOLVER`). Where several contigs meet at the
+  same repeats, the solver lists the possible ways through and weighs them with the fragments, the crossing reads
+  and the depth. A way is written only when it is found from both of its ends with a probability of at least 0.99. Where
+  the same pieces could also be joined in another way, the read pairs alone, without the depth, must speak for it too.
+  A stretch that stands twice in a row is written twice; when no fragment spans it, the depth decides how often.
+- **New since alpha 0: the right letters in repeat copies** (`TESSERACT_COPY_BASES`). A letter that belongs to another
+  copy of a repeat is replaced only when fragments that are tied to the unique sequence beside it refute it by a million
+  to one. In 14 development genomes 16 letters were changed, and none of these changes was wrong.
 - **One measure for joins and fills.** The main new rules count a wrong join as bad as 100 missed ones, so
   they join only when the reads speak for it by at least 100 to 1. Otherwise the contigs stay apart.
 - **Repeats are solved together** (`TESSERACT_REPEAT_JOINT`). Every repeat with up to 12 entrances
@@ -64,9 +72,10 @@ own data and report what you see. 1.7.0 stays the stable release.
   not counted as contigs and are not part of `scaffolds.fasta`, `replicons.tsv` or the statistics. `--min-contig`
   leaves them out.
 
-**Known weakness.** In a library with strong GC bias and many read errors that repeat at the same place, the assembly
-stays in more pieces than with SPAdes, and single bases in collapsed repeats can be those of another copy.
+**Known weaknesses.** In a library with strong GC bias and many read errors that repeat at the same place, single bases in
+collapsed repeats can be those of another copy, and the assembly can stay in a few more pieces than with SPAdes.
 With about 25-fold depth or less and short fragments, repeats longer than a fragment can be joined wrongly.
+When no fragment spans a stretch that stands several times in a row, the number of copies is decided by the depth.
 
 ### Results
 
@@ -77,39 +86,41 @@ Hidden length errors: 10 bases or more lost or added inside a contig.
 
 | Genome | Contigs | NGA50 | Misassemblies | Mismatches per 100 kb | Hidden length errors |
 |---|---|---|---|---|---|
-| K1 | 103 / 88 | 179,217 / 216,941 | 1 / 0 | 1.01 / 0.32 | 8 / 2 |
-| K2 | 148 / 103 | 135,648 / 230,968 | 1 / 1 | 3.16 / 1.92 | 10 / 7 |
-| K3 | 75 / 71 | 276,182 / 275,164 | 2 / 0 | 1.57 / 0.20 | 7 / 0 |
-| K4 | 84 / 81 | 270,586 / 291,802 | 1 / 0 | 1.33 / 0.61 | 3 / 1 |
-| K5 | 93 / 64 | 141,964 / 285,735 | 0 / 0 | 6.93 / 5.31 | 13 / 4 |
-| K6 | 146 / 118 | 129,352 / 185,719 | 0 / 1 | 2.28 / 3.20 | 11 / 8 |
-| K7 | 100 / 71 | 159,643 / 290,332 | 0 / 0 | 2.71 / 0.52 | 8 / 5 |
-| K8 | 69 / 51 | 209,763 / 311,561 | 0 / 0 | 0.60 / 0.14 | 8 / 1 |
-| K9 | 114 / 110 | 246,761 / 237,745 | 4 / 1 | 0.46 / 0.04 | 1 / 1 |
-| K10 | 39 / 37 | 468,392 / 329,831 | 0 / 0 | 0.06 / 0.00 | 1 / 0 |
-| all | 971 / 794 | mean 221,750 / 265,579 | 9 / 3 | mean 2.01 / 1.23 | 70 / 29 |
+| K1 | 103 / 83 | 179,217 / 221,204 | 1 / 0 | 1.01 / 0.31 | 8 / 2 |
+| K2 | 148 / 100 | 135,648 / 230,968 | 1 / 1 | 3.16 / 1.92 | 10 / 6 |
+| K3 | 75 / 69 | 276,182 / 302,279 | 2 / 0 | 1.57 / 0.20 | 7 / 0 |
+| K4 | 84 / 76 | 270,586 / 291,802 | 1 / 0 | 1.33 / 0.61 | 3 / 0 |
+| K5 | 93 / 63 | 141,964 / 285,735 | 0 / 0 | 6.93 / 5.29 | 13 / 4 |
+| K6 | 146 / 116 | 129,352 / 185,719 | 0 / 1 | 2.28 / 3.14 | 11 / 7 |
+| K7 | 100 / 63 | 159,643 / 378,418 | 0 / 0 | 2.71 / 0.49 | 8 / 5 |
+| K8 | 69 / 45 | 209,763 / 398,376 | 0 / 0 | 0.60 / 0.14 | 8 / 1 |
+| K9 | 114 / 107 | 246,761 / 326,983 | 4 / 1 | 0.46 / 0.04 | 1 / 1 |
+| K10 | 39 / 28 | 468,392 / 468,041 | 0 / 0 | 0.06 / 0.00 | 1 / 0 |
+| all | 971 / 750 | mean 221,750 / 308,952 | 9 / 3 | mean 2.01 / 1.21 | 70 / 26 |
 
-Genomes that were kept aside and not used during the development:
+Genomes that were kept aside. They are the same as for alpha 0, and the two new rules were developed without them:
 
 Each cell: SPAdes / this version. Contigs of at least 500 bases, scored with QUAST against the finished genome of the same isolate.
 Hidden length errors: 10 bases or more lost or added inside a contig.
 
 | Genome | Contigs | NGA50 | Misassemblies | Mismatches per 100 kb | Hidden length errors |
 |---|---|---|---|---|---|
-| K11 | 161 / 85 | 185,769 / 202,079 | 0 / 0 | 1.08 / 0.77 | 5 / 7 |
-| K12 | 75 / 71 | 322,481 / 322,490 | 3 / 3 | 1.59 / 1.53 | 0 / 0 |
-| K13 | 114 / 110 | 209,303 / 208,517 | 1 / 0 | 0.76 / 0.36 | 0 / 0 |
-| K14 | 26 / 17 | 739,807 / 500,248 | 0 / 0 | 0.97 / 0.10 | 3 / 0 |
-| K15 | 64 / 51 | 217,329 / 369,987 | 0 / 0 | 0.34 / 0.17 | 10 / 2 |
-| K16 | 54 / 53 | 308,807 / 308,881 | 0 / 0 | 0.04 / 0.05 | 4 / 1 |
-| K17 | 34 / 34 | 407,163 / 714,616 | 0 / 0 | 0.59 / 0.00 | 3 / 1 |
-| K18 | 163 / 188 | 39,242 / 32,921 | 7 / 6 | 6.51 / 3.80 | 4 / 4 |
-| K19 | 18 / 22 | 385,947 / 418,738 | 0 / 0 | 0.25 / 0.00 | 1 / 0 |
-| K20 | 172 / 190 | 69,352 / 53,361 | 6 / 0 | 3.87 / 0.55 | 42 / 4 |
-| K21 | 62 / 59 | 189,803 / 163,253 | 0 / 1 | 1.69 / 0.80 | 5 / 4 |
-| K22 | 190 / 188 | 30,006 / 29,364 | 0 / 0 | 0.44 / 0.17 | 2 / 3 |
-| K23 | 253 / 265 | 114,024 / 104,940 | 0 / 1 | 2.11 / 0.50 | 0 / 1 |
-| all | 1386 / 1333 | mean 247,617 / 263,799 | 17 / 11 | mean 1.56 / 0.68 | 79 / 27 |
+| K11 | 161 / 84 | 185,769 / 203,010 | 0 / 0 | 1.08 / 0.77 | 5 / 7 |
+| K12 | 75 / 67 | 322,481 / 322,490 | 3 / 3 | 1.59 / 1.53 | 0 / 0 |
+| K13 | 114 / 107 | 209,303 / 220,382 | 1 / 0 | 0.76 / 0.36 | 0 / 0 |
+| K14 | 26 / 12 | 739,807 / 764,344 | 0 / 0 | 0.97 / 0.10 | 3 / 0 |
+| K15 | 64 / 42 | 217,329 / 399,857 | 0 / 0 | 0.34 / 0.17 | 10 / 1 |
+| K16 | 54 / 50 | 308,807 / 308,881 | 0 / 0 | 0.04 / 0.05 | 4 / 0 |
+| K17 | 34 / 29 | 407,163 / 714,616 | 0 / 0 | 0.59 / 0.00 | 3 / 1 |
+| K18 | 163 / 186 | 39,242 / 32,921 | 7 / 6 | 6.51 / 3.80 | 4 / 4 |
+| K19 | 18 / 20 | 385,947 / 423,733 | 0 / 0 | 0.25 / 0.00 | 1 / 0 |
+| K20 | 172 / 184 | 69,352 / 53,361 | 6 / 0 | 3.87 / 0.53 | 42 / 5 |
+| K21 | 62 / 57 | 189,803 / 163,253 | 0 / 1 | 1.69 / 0.80 | 5 / 4 |
+| K22 | 190 / 184 | 30,006 / 31,231 | 0 / 0 | 0.44 / 1.66 | 2 / 3 |
+| K23 | 253 / 251 | 114,024 / 114,204 | 0 / 1 | 2.11 / 0.29 | 0 / 0 |
+| all | 1386 / 1273 | mean 247,617 / 288,637 | 17 / 11 | mean 1.56 / 0.77 | 79 / 25 |
+
+K22: the 1.66 mismatches come from one place, a stretch of 279 bases that stands several times in a row. This version writes three copies more than the finished genome, and the reads speak for ours: they lie evenly on it and about fourfold on the finished genome.
 
 K23: reads simulated from a finished genome, with plasmids at about 0.2 and 95 times the depth of the chromosome. All other reads are real.
 

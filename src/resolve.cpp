@@ -13,6 +13,7 @@
 #include "resolve_core.h"
 #include "tandem_cert.h"
 #include "repeat_joint.h"
+#include "route_knots.h"
 #include "v18_flags.h"
 
 #include "organism.h"   // forEachMarkerKmer, for the plasmid vouch below
@@ -1756,6 +1757,19 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     std::vector<std::vector<uint64_t>> chains;
     for (uint32_t u = 0; u < n; ++u) {
         if (anchorable(u)) chains.push_back({orientedId(u, 0)});
+    }
+    // RS (TESSERACT_ROUTE_SOLVER, route_knots.h): the walks settled before this function are the inside of a chain from
+    // the start. Everything below joins free chain ends; the one step that opens chains again is told (settledPorts).
+    std::vector<uint64_t> settledPorts;
+    if (!walks_.empty()) {
+        std::vector<char> seed(n, 0);
+        for (uint32_t u = 0; u < n; ++u) seed[u] = anchorable(u);
+        knots::Installed laid = knots::install(walks_, seed, chains);
+        settledPorts.swap(laid.fixed);
+        for (size_t i = 0; i < walks_.size(); ++i)
+            std::fprintf(stderr, "[route-solver-walk] from=%u%c to=%u%c unitigs=%zu %s\n", unitigOf(walks_[i].front()), orientOf(walks_[i].front()) ? '-' : '+',
+                         unitigOf(walks_[i].back()), orientOf(walks_[i].back()) ? '-' : '+', walks_[i].size(), laid.what[i].c_str());
+        std::fprintf(stderr, "[route-solver-laid] walks=%zu laid=%zu fixed_ports=%zu\n", walks_.size(), laid.laid, settledPorts.size());
     }
 
     std::vector<uint32_t> ownerChain(n, UINT32_MAX);
@@ -4858,6 +4872,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
             joint.anchor[u] = joint.seed[u] && g_.nodes[u].seq.size() >= 2 * ov + rjoint::kAnchorOwn &&
                               g_.nodes[u].coverage < rjoint::kAnchorDepth / kRepeatMultiplier * repeatThresholdOf(u);
         }
+        joint.fixed = settledPorts;
         for (const rjoint::Port p : rjoint::run(joint, chains)) jointOpen.insert(p);
         if (jointMode == 1) reindex();
     }

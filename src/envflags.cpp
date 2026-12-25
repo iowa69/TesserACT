@@ -79,6 +79,7 @@ const Spec kTable[] = {
     K("TESSERACT_POLISH_ORIGINAL_QUALITY", Kind::Binary),
     I("TESSERACT_POLISH_LOCUS", 0, 2),                       // polish_locus.cpp: bases as sequenced, locus fragments, depth-aware posterior; 1 = act, 2 = audit
     I("TESSERACT_BASE_CERTAINTY", 0, 2),                     // base_certainty.cpp: error probability of every written base from the raw reads; 1 = correct or write N, 2 = audit
+    I("TESSERACT_COPY_BASES", 0, 2),                         // copy_bases.cpp: letters of another repeat copy, refuted by fragments tied to the unique flank; 1 = act, 2 = audit
     R("TESSERACT_MAPPOLISH_FRACTION", -kAny, kAny),
     I("TESSERACT_MAPPOLISH_DEPTH", kIntMin, kIntMax),        // int
     // graph simplification (graph.cpp)
@@ -346,6 +347,10 @@ const Spec kTable[] = {
     // ---- RJ: all repeats solved together (repeat_joint.{h,cpp}, resolve.cpp) ----
     I("TESSERACT_REPEAT_JOINT", 0, 2),                       // RJ: repeats solved together from pairs and crossing reads (repeat_joint.cpp); 0 = off (default), 1 = act, 2 = log only
     // ---- end RJ ----
+    // ---- RS: a solver for the knots of the graph, asked before the resolver (knot_solver.h, route_knots.{h,cpp}, route_solver.cpp) ----
+    I("TESSERACT_ROUTE_SOLVER", 0, 2),                       // the walk through a knot and the turns of its loops; 0 = off, 1 = act where both ends agree at 0.99 (one of the alpha rules), 2 = log only
+    I("TESSERACT_ROUTE_LADDER", 0, 2),                       // with TESSERACT_ROUTE_SOLVER: the same question once inside the ladder, at k = 77; 1 = the agreed walks go into the word table of the next step, 2 = log only
+    // ---- end RS ----
     // ---- one molecule, one place (one_place.{h,cpp}, assembler.cpp) ----
     I("TESSERACT_ONE_PLACE", 0, 2),                          // the last joining step, on the finished contigs: reads, overlaps and graph roads weighed together, every end has one neighbour; 0 = off (default), 1 = act, 2 = log only
     // ---- end one place ----

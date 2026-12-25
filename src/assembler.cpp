@@ -58,7 +58,9 @@
 #include "short_pieces.h"
 #include "thin_organism.h"
 #include "base_certainty.h"
+#include "copy_bases.h"
 #include "resolve.h"
+#include "route_knots.h"
 #include "selfcal.h"
 #include "tandem_cert.h"
 #include "read_coverage.h"
@@ -895,6 +897,17 @@ std::vector<int> Assembler::baseKLadder() const {
 // TESSERACT_WEAK_KMER (weak_kmer.h): 0 off, 1 admit witnessed k-mers below the cutoff, 2 log only.
 static int weakKmerMode() { return static_cast<int>(env::integer("TESSERACT_WEAK_KMER", 0)); }
 
+// TESSERACT_ROUTE_SOLVER, TESSERACT_ROUTE_LADDER: the knots of this graph go to the solver (route_knots.h).
+knots::Result Assembler::askKnots(const UnitigGraph& graph) const {
+    knots::Input in;
+    in.graph = &graph;
+    in.libraries = opt_.libraries;
+    in.pairs = static_cast<double>(reads_.pairCount());
+    in.threads = opt_.threads;
+    const std::unique_ptr<knots::Solver> solver = knots::makeKnotSolver();
+    return knots::run(in, *solver);
+}
+
 bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, UnitigGraph& graph,
                         double& meanCoverage, KIteration& it, std::string& error,
                         double prevPeak) {
@@ -1098,6 +1111,14 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
                          k, util::commify(static_cast<long long>(it.carryOverRescued)).c_str(),
                          carryOver.size(), cs.cutoff);
         }
+    }
+    // TESSERACT_ROUTE_LADDER: the roads the solver settled at earlier steps. A word the reads do not show at this k enters
+    // with the depth its road should have here.
+    if (!roads_.empty() && env::integer("TESSERACT_ROUTE_LADDER", 0) == 1 && env::integer("TESSERACT_ROUTE_SOLVER", 0) == 1) {
+        size_t added = 0;
+        for (const knots::Road& r : roads_)
+            added += counter.addTrusted({r.text}, solid, std::max<uint32_t>(std::max<uint32_t>(1, cs.cutoff), static_cast<uint32_t>(std::lround(r.copies * cs.peakCoverage))));
+        std::fprintf(stderr, "[route-solver-ladder] k=%d roads=%zu words_added=%zu\n", k, roads_.size(), added);
     }
     it.countSeconds = t.elapsed();
     it.totalKmers = cs.totalKmers;
@@ -1738,6 +1759,9 @@ bool Assembler::run(std::string& error) {
         if (kk < static_cast<int>(reads_.maxReadLength())) finalK_ = kk;
     }
 
+    int roadStep = 0;                                       // TESSERACT_ROUTE_LADDER
+    for (const int kk : ladder) if (kk < finalK_ && kk <= knots::kLadderStep && kk >= knots::kLeastStep) roadStep = std::max(roadStep, kk);
+
     if (opt_.verbose) std::fprintf(stderr, "[3/7] de Bruijn iterations\n");
     for (size_t i = 0; i < ladder.size(); ++i) {
         const int k = ladder[i];
@@ -1751,6 +1775,13 @@ bool Assembler::run(std::string& error) {
         const double prevPeak = meanCoverage;   // peak from the previous, smaller k
         if (!iterate(k, carryOver, graph, meanCoverage, it, error, prevPeak)) return false;
         report_.iterations.push_back(std::move(it));
+
+        // TESSERACT_ROUTE_LADDER: the knots of this step are asked before the next one, which sees only the unitigs' text.
+        if (k == roadStep && opt_.resolveRepeats && reads_.paired() && env::integer("TESSERACT_ROUTE_SOLVER", 0) != 0 && env::integer("TESSERACT_ROUTE_LADDER", 0) != 0) {
+            const knots::Result r = askKnots(graph);
+            knots::log(r, graph, static_cast<int>(env::integer("TESSERACT_ROUTE_LADDER", 0)));
+            for (knots::Road& road : knots::roads(r, graph, static_cast<size_t>(finalK_))) roads_.push_back(std::move(road));
+        }
 
         if (i + 1 < ladder.size()) {
             carryOver.clear();
@@ -1982,7 +2013,26 @@ bool Assembler::run(std::string& error) {
                          util::commify(static_cast<long long>(rs.pairsLinking)).c_str(),
                          util::commify(static_cast<long long>(rs.distinctLinks)).c_str());
         }
+        // TESSERACT_ROUTE_SOLVER (default 0; 1 = act, 2 = log only): the knots of the final graph are solved here, before
+        // the resolver's first choice among their roads. Why here, and what later steps may do: route_knots.h.
+        const int routeMode = static_cast<int>(env::integer("TESSERACT_ROUTE_SOLVER", 0));
+        knots::Result routes;
+        if (routeMode != 0) {
+            if (rs.libGuard.fired) {
+                routes.idle = "library guard";
+            } else {
+                routes = askKnots(graph);
+            }
+            if (routeMode == 1) resolver.setWalks(routes.walks);
+        }
         resolver.resolve(seqs, covs);
+        if (routeMode != 0) {
+            std::vector<knots::Path> made;
+            for (const ResolvedPath& p : resolver.paths()) made.push_back({&p.oriented, &p.gaps});
+            knots::compare(routes, graph, made);
+            knots::log(routes, graph, routeMode);
+            if (!roads_.empty()) knots::logRoads(roads_, seqs);
+        }
         gapFlankRecords = resolver.gapFlankRecords();
         report_.resolve = resolver.stats();
         report_.resolveSeconds = t.elapsed();
@@ -2752,6 +2802,15 @@ bool Assembler::run(std::string& error) {
                 if (std::remove((opt_.outDir + "/" + nm).c_str()) == 0) ++staleRemoved;
         }
         std::fprintf(stderr, "[outputs] stale_removed=%zu\n", staleRemoved);
+    }
+    // TESSERACT_COPY_BASES: where a record shows the letter of another repeat copy, the letter of its own is written.
+    // Lengths stay; like the masked bases below, the graph and the statistics keep the text as assembled.
+    if (const int copyMode = copybases::mode()) {
+        std::vector<certainty::Library> files;
+        for (const Library& lib : opt_.libraries) files.push_back({lib.r1, lib.r2, lib.interleaved});
+        std::vector<copybases::Change> changes;
+        const copybases::Stats cs = copybases::run(outSeqs, files, opt_.threads, copyMode == 1, changes);
+        copybases::log(cs, changes, copyMode == 1);
     }
     // TESSERACT_BASE_CERTAINTY: every written base is judged by the reads as sequenced. The records are not
     // touched: a base the reads speak against becomes N only in the text that contigs.fasta and

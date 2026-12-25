@@ -13,6 +13,7 @@
 #include "organism_layout.h"
 #include "organism.h"
 #include "report.h"
+#include "route_knots.h"
 #include "seqio.h"
 
 namespace ts {
@@ -201,6 +202,8 @@ private:
     weakk::ErrorRates weakErrorRates_;   // per base, from the uncorrected reads (weak_kmer.h)
     int baseK_ = 0;
     int finalK_ = 0;   // largest k in the ladder, set before the loop
+    std::vector<knots::Road> roads_;     // TESSERACT_ROUTE_LADDER: walks agreed on at earlier steps (route_knots.h)
+    knots::Result askKnots(const UnitigGraph& graph) const;
     // ---- v1.8 WP-G ----
     ladder::Model ladderModel_;  // TESSERACT_LADDER_LEARN: learned once from the library, used at every rung
     double ecBoundRatio_ = 0.0;   // TESSERACT_SPADES_EC_BOUND: the last accepted fit's bound / reference depth

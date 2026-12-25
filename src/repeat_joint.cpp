@@ -2632,6 +2632,8 @@ std::vector<Port> run(const Input& in, std::vector<std::vector<uint64_t>>& chain
     for (size_t r = 0; r < in.reads->size(); ++r) longest = std::max(longest, static_cast<int>(in.reads->length(r)));
     std::vector<std::string> rows;
     std::vector<int> rowOfSafe;
+    const std::set<Port> fixed(in.fixed.begin(), in.fixed.end());
+    size_t settled = 0;
     for (size_t t = 0; t < tables.size(); ++t) {
         const Site& S = sites[static_cast<size_t>(siteOf[t])];
         for (size_t i = 0; i < S.left.size(); ++i) {
@@ -2723,7 +2725,10 @@ std::vector<Port> run(const Input& in, std::vector<std::vector<uint64_t>>& chain
             const std::string exitOld = !s.bf.inChain ? "absent" : s.bf.open ? (s.bf.way.empty() ? "open" : "open_after:" + routeName(s.bf.way))
                                                                              : portName(s.bf.next);
             row += " resolverExit=" + exitOld;
-            if (same) {
+            if (fixed.count(e) || fixed.count(s.f)) {
+                s.action = same && (pick < 0 || s.route == be.way) ? "settled_same" : "settled";
+                ++settled;
+            } else if (same) {
                 s.action = "same";
                 ++agreed;
                 if (pick >= 0 && s.route != be.way) { s.action = "same_other_way"; row += " resolverRoute=" + routeName(be.way); }
@@ -2850,6 +2855,7 @@ std::vector<Port> run(const Input& in, std::vector<std::vector<uint64_t>>& chain
     for (const std::string& r : rows) std::fprintf(stderr, "[repeat-joint-pair] %s\n", r.c_str());
     std::fprintf(stderr, "[repeat-joint-result] mode=%d safe=%zu same=%zu otherWay=%zu joined=%zu contradicted=%zu cuts=%zu routeOpen=%zu other=%zu open=%zu\n",
                  in.mode, safe.size(), agreed, corrected, joined, contradicted, cuts, undecidedRoute, other, openEnds);
+    if (!fixed.empty()) std::fprintf(stderr, "[repeat-joint-settled] ports=%zu pairs=%zu\n", fixed.size(), settled);
     if (in.mode != 1) { chains = before; blocked.clear(); }
     return blocked;
 }

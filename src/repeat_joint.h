@@ -81,6 +81,7 @@ struct Input {
     Lookup lookup;
     std::vector<char> anchor;                  // per unitig: reads are placed on it, repeats end at it
     std::vector<char> seed;                    // per unitig: a chain of its own in the resolver
+    std::vector<Port> fixed;                   // ports inside walks that are settled (route_knots.h): no join there is made, changed or cut
     int mode = 0;
 };
 

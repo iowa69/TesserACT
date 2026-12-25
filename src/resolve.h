@@ -182,6 +182,10 @@ public:
     // `mode` = TESSERACT_DEEP_VISIBLE. Unset, the guard divides by every input pair.
     void setThinnedPairs(size_t n, int mode) { thinnedPairs_ = n; deepVisible_ = mode; }
 
+    // TESSERACT_ROUTE_SOLVER (route_knots.h): walks from one long single-copy unitig to another, each step an oriented
+    // unitig, that are settled before resolve() starts. They are laid into its first chains and stay as they are.
+    void setWalks(std::vector<std::vector<uint64_t>> walks) { walks_ = std::move(walks); }
+
     const ResolveStats& stats() const { return stats_; }
 
     // How each emitted contig walks the graph, in output order.
@@ -223,6 +227,7 @@ private:
 
     const UnitigGraph& g_;
     const SequenceStore& reads_;
+    std::vector<std::vector<uint64_t>> walks_;   // setWalks
     int threads_;
     int k_;
     // Anchoring uses a shorter k than the graph: at k=63 a single sequencing

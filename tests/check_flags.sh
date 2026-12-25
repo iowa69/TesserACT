@@ -89,7 +89,8 @@ for e in "TESSERACT_MIN_FALLBACK_DEST=1e9" "TESSERACT_MIN_FALLBACK_DEST=abc" \
          "TESSERACT_SPADES_RR_SUPPORT_RATIO=1.5" "TESSERACT_EC_ALL_LINKS=yes" "TESSERACT_LEDGER=2" \
          "TESSERACT_EVALUATE=true" "TESSERACT_LINKAGE_VETO=2" "TESSERACT_ARM_CORE=yes" \
          "TESSERACT_SELFCAL=2" "TESSERACT_STRAND_BUBBLES=yes" "TESSERACT_STRAND_FLOOR=1.5" "TESSERACT_STRAND_CAP=abc" \
-         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes" "TESSERACT_ONE_PLACE=3" "TESSERACT_ONE_PLACE=on" "TESSERACT_SHORT_PIECES=2" "TESSERACT_THIN_ORGANISM=2"; do
+         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes" "TESSERACT_ONE_PLACE=3" "TESSERACT_ONE_PLACE=on" "TESSERACT_SHORT_PIECES=2" "TESSERACT_THIN_ORGANISM=2" \
+         "TESSERACT_ROUTE_SOLVER=3" "TESSERACT_ROUTE_SOLVER=on" "TESSERACT_ROUTE_LADDER=3"; do
   d="$TMP/e$(printf '%s' "$e" | tr -c 'A-Za-z0-9' '_')"; mkdir -p "$d"
   env "$e" "$BIN" -1 "$R1" -2 "$R2" -o "$d" -t 4 > "$d.log" 2>&1; rc=$?
   if [ "$rc" -ne 2 ]; then bad "reject env $e" "exit $rc, expected 2"
@@ -146,6 +147,73 @@ mkdir -p "$TMP/t1" "$TMP/t8"
 td=$(differs "$TMP/t1" "$TMP/t8")
 [ -s "$TMP/t1/contigs.fasta" ] && [ -z "$td" ] \
   && ok "thread-invariant" || bad "thread invariance" "outputs differ:$td"
+
+# --- 3a. the solver for the knots of the graph (TESSERACT_ROUTE_SOLVER) --------
+# One of the alpha rules, so unset is the same run as 1. 0 writes no line of it; 2 writes its answers and leaves every output
+# as 0 has it; 1 gives the same outputs with 1, 4 and 24 threads.
+for v in 0 2 1; do
+  mkdir -p "$TMP/rs$v"
+  env TESSERACT_ROUTE_SOLVER=$v "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/rs$v" -t 4 > "$TMP/rs$v.log" 2>&1
+  n=$(grep -c '^\[route-solver' "$TMP/rs$v.log")
+  case $v in
+    0) like=rs0; said=$([ "$n" -eq 0 ] && echo yes) ;;
+    2) like=rs0; said=$(grep -q '^\[route-solver-result\] mode=2 k=[0-9]* exits=' "$TMP/rs$v.log" && echo yes) ;;
+    1) like=base; said=$(grep -q '^\[route-solver-result\] mode=1 k=[0-9]* exits=' "$TMP/base.log" && [ "$n" -eq "$(grep -c '^\[route-solver' "$TMP/base.log")" ] && echo yes) ;;
+  esac
+  rd=$(differs "$TMP/$like" "$TMP/rs$v")
+  [ -s "$TMP/rs$v/contigs.fasta" ] && [ -z "$rd" ] && [ "$said" = yes ] \
+    && ok "TESSERACT_ROUTE_SOLVER=$v: outputs identical to $([ $like = base ] && echo unset || echo 0) ($n lines)" || bad "TESSERACT_ROUTE_SOLVER=$v" "outputs differ:$rd, $n lines"
+done
+for t in 1 4 24; do
+  mkdir -p "$TMP/rs1t$t"
+  env TESSERACT_ROUTE_SOLVER=1 "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/rs1t$t" -t $t > "$TMP/rs1t$t.log" 2>&1
+done
+rd="$(differs "$TMP/rs1t1" "$TMP/rs1t4")$(differs "$TMP/rs1t1" "$TMP/rs1t24")"
+[ -s "$TMP/rs1t1/contigs.fasta" ] && [ -z "$rd" ] && grep -q '^\[route-solver-result\] mode=1 k=[0-9]* exits=' "$TMP/rs1t24.log" \
+  && ok "TESSERACT_ROUTE_SOLVER=1: 1, 4 and 24 threads give the same outputs" || bad "TESSERACT_ROUTE_SOLVER=1 threads" "outputs differ:$rd"
+
+# TESSERACT_ROUTE_LADDER: three copies of 90 bases; one word of 99 bases across a border is in no read, all words of 77 and
+# 87 are. The last graph has no road through the tandem any more, and two copies are written. Asked at the steps before,
+# the solver keeps the road.
+python3 - "$TMP" <<'PY'
+import gzip, os, random, sys
+random.seed(11)
+d = sys.argv[1]
+def rnd(n): return "".join(random.choice("ACGT") for _ in range(n))
+def rc(s): return s[::-1].translate(str.maketrans("ACGT", "TGCA"))
+unit, rep = rnd(90), rnd(700)
+g = rnd(20000) + unit * 3 + rnd(20000) + rep + rnd(20000) + rep + rnd(15000)
+word = (unit * 3)[88:187]
+open(os.path.join(d, "ladder.txt"), "w").write(g[19850:20420] + "\n")
+a, b = [], []
+while len(a) < 12000:
+    n = min(600, max(200, int(random.gauss(400, 50))))
+    p = random.randint(0, len(g) - n)
+    x, y = g[p:p + 150], rc(g[p + n - 150:p + n])
+    if any(w in s for w in (word, rc(word)) for s in (x, y)): continue
+    if random.random() < 0.5: x, y = y, x
+    a.append(x); b.append(y)
+for name, reads in (("L1", a), ("L2", b)):
+    with gzip.open(os.path.join(d, name + ".fq.gz"), "wt") as fh:
+        for i, s in enumerate(reads): fh.write(f"@r{i}\n{s}\n+\n{'I' * len(s)}\n")
+PY
+holds() {   # holds CONTIGS TEXTFILE -- the text or its reverse complement is in a contig
+  python3 - "$1" "$2" <<'PY'
+import sys
+t = open(sys.argv[2]).read().strip()
+r = t[::-1].translate(str.maketrans("ACGT", "TGCA"))
+s = "".join(">" if l[0] == ">" else l.strip() for l in open(sys.argv[1]))
+sys.exit(0 if t in s or r in s else 1)
+PY
+}
+for v in "0 1" "1 0" "1 2" "1 1"; do
+  set -- $v; o="$TMP/lad$1$2"; mkdir -p "$o"
+  env TESSERACT_ROUTE_SOLVER=$1 TESSERACT_ROUTE_LADDER=$2 "$BIN" -1 "$TMP/L1.fq.gz" -2 "$TMP/L2.fq.gz" -o "$o" -t 4 > "$o.log" 2>&1
+done
+[ -s "$TMP/lad01/contigs.fasta" ] && [ -z "$(differs "$TMP/lad01" "$TMP/lad10")$(differs "$TMP/lad01" "$TMP/lad12")" ] && ! holds "$TMP/lad10/contigs.fasta" "$TMP/ladder.txt" \
+  && ok "TESSERACT_ROUTE_LADDER: nothing alone, nothing with 2" || bad "TESSERACT_ROUTE_LADDER off or 2" "outputs differ, or the short tandem is not short"
+holds "$TMP/lad11/contigs.fasta" "$TMP/ladder.txt" && grep -q '^\[route-solver-ladder\] k=99 roads=' "$TMP/lad11.log" \
+  && ok "TESSERACT_ROUTE_LADDER=1: all three copies of the tandem are written" || bad "TESSERACT_ROUTE_LADDER=1" "three copies are not in the contigs"
 
 # --- 3b. the v1.8 flags (src/v18_flags.h), all default off ------------------
 # Unset, a run is the 1.7.0 path. (a) Set to their off values it must be the same run, byte for
