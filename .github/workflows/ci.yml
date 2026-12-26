@@ -26,7 +26,7 @@ jobs:
       # data, and the flag audit. The last one exists because a documented flag
       # that is silently ignored fails nothing at runtime.
       - name: Test
-        run: make check
+        run: make -k -j4 check CXX=${{ matrix.cxx }}   # the parts do not depend on each other
 
   # What a Mac has out of the box: Apple's clang, its C++ library, bash 3.2, no GNU tools.
   macos:
@@ -40,7 +40,7 @@ jobs:
       - name: Build
         run: make -k -j"$(sysctl -n hw.ncpu)" CXX=clang++   # -k: every error in one go
       - name: Test
-        run: make check CXX=clang++
+        run: make -k -j3 check CXX=clang++   # -k: every failure in one go
 
   sanitizers:
     runs-on: ubuntu-latest

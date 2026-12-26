@@ -35,6 +35,8 @@
 #include "env_reject.h"
 #include "env_scan.h"
 
+extern char** environ;   // macOS does not declare it
+
 namespace {
 
 int checks = 0;

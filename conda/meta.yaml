@@ -1,8 +1,8 @@
 {% set name = "tesseract-assembler" %}
-{% set version = "1.9.2.dev2" %}
-{# The sha256 below is still that of the v1.9.1b1 tarball. The one of v1.9.2.dev2 is pinned in a follow-up commit, after the tag: #}
-{# git archive --prefix=TesserACT-1.9.2.dev2/ v1.9.2.dev2 | gzip -n | sha256sum #}
-{# Beta: there is no conda package for 1.9.2.dev2; the recipe is kept consistent for the check. #}
+{% set version = "1.9.2.dev3" %}
+{# The sha256 below is still that of the v1.9.1b1 tarball. The one of v1.9.2.dev3 is pinned in a follow-up commit, after the tag: #}
+{# git archive --prefix=TesserACT-1.9.2.dev3/ v1.9.2.dev3 | gzip -n | sha256sum #}
+{# Beta: there is no conda package for 1.9.2.dev3; the recipe is kept consistent for the check. #}
 {% set sha256 = "b60db2f0febc71ad071c52d6c9bdff42f1e71908fb45077dddb8eb2a69afcf66" %}
 
 package:

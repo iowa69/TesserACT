@@ -19,7 +19,7 @@ set -uo pipefail
 # macOS comes with bash 3.2, where "${A[@]}" of an empty array counts as an unset variable: lists that may be
 # empty are written ${A[@]+"${A[@]}"}.
 
-VERSION="1.9.2.dev2"
+VERSION="1.9.2.dev3"
 # Where this script really lives, following symlinks without GNU readlink -f (macOS).
 src="${BASH_SOURCE[0]}"
 while [ -h "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case "$src" in /*) ;; *) src="$d/$src" ;; esac; done
