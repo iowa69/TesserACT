@@ -205,6 +205,11 @@ bool MapperStream::start(const std::string& command, bool feedStdin, std::string
     for (int fd : {toChild[0], toChild[1], fromChild[0], fromChild[1]}) {
         if (fd >= 0) ::fcntl(fd, F_SETFD, FD_CLOEXEC);
     }
+#ifdef F_SETNOSIGPIPE
+    // macOS sends the SIGPIPE of a failed write to the whole program, not to the thread that wrote (and blocks it):
+    // a mapper that ends early would end the run. EPIPE says the same.
+    if (feedStdin) ::fcntl(toChild[1], F_SETNOSIGPIPE, 1);
+#endif
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     if (feedStdin) posix_spawn_file_actions_adddup2(&fa, toChild[0], 0);

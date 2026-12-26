@@ -6,6 +6,7 @@
 //     a repeat copy in another piece, lower case, the ends of a sequence.
 //  5. run() on simulated genomes at 0.3x to 100x: planted wrong bases, a strand that fails with weak calls,
 //     repeats, gaps; threads, audit mode, unreadable input.
+#include <unistd.h>
 #include <zlib.h>
 
 #include <algorithm>

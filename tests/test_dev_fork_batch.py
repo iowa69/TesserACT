@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Synthetic-only integration checks; explicit binaries, no shipped build/run."""
-import argparse, ctypes, hashlib, json, os, pathlib, random, signal, subprocess, time
+import argparse, ctypes, hashlib, json, os, pathlib, random, signal, subprocess, sys, time
+
+if not sys.platform.startswith('linux'):   # the mode reads /proc; elsewhere the engine refuses it
+    print('developer fork batch: Linux only, not tested here'); sys.exit(0)
 
 p = argparse.ArgumentParser()
 p.add_argument('--binary', type=pathlib.Path, required=True)

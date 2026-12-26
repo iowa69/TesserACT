@@ -3,6 +3,7 @@
 #include "test_env.h"
 #include "seqio.h"
 
+#include <unistd.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>

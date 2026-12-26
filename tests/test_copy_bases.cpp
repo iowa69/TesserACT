@@ -1,5 +1,6 @@
 // TESSERACT_COPY_BASES: src/copy_bases.{h,cpp}. The letter of another repeat copy is replaced where fragments tied to
 // the unique flank refute it, and nowhere else.
+#include <unistd.h>
 #include <zlib.h>
 
 #include <cmath>
