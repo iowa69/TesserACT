@@ -161,7 +161,7 @@ bool safeSignalState(std::string& error) {
     }
     sigset_t mask;
     if (::sigprocmask(SIG_SETMASK, nullptr, &mask) != 0 ||
-        ::sigismember(&mask, SIGINT) || ::sigismember(&mask, SIGTERM)) {
+        sigismember(&mask, SIGINT) || sigismember(&mask, SIGTERM)) {
         error = "developer fork requires unblocked SIGINT and SIGTERM";
         return false;
     }
@@ -289,9 +289,9 @@ ForkBatch::Entry ForkBatch::enter(AssemblyOptions& o,const UnitigGraph& graph,co
             if (sigaction(SIGINT, &childDefault, nullptr) != 0 ||
                 sigaction(SIGTERM, &childDefault, nullptr) != 0) ::_exit(125);
             sigset_t childUnblock;
-            ::sigemptyset(&childUnblock);
-            ::sigaddset(&childUnblock, SIGINT);
-            ::sigaddset(&childUnblock, SIGTERM);
+            sigemptyset(&childUnblock);
+            sigaddset(&childUnblock, SIGINT);
+            sigaddset(&childUnblock, SIGTERM);
             if (::sigprocmask(SIG_UNBLOCK, &childUnblock, nullptr) != 0) ::_exit(125);
 #ifdef __linux__
             if(::prctl(PR_SET_PDEATHSIG,SIGTERM)!=0)::_exit(125);

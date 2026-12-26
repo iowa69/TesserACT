@@ -38,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: make -j"$(sysctl -n hw.ncpu)" CXX=clang++
+        run: make -k -j"$(sysctl -n hw.ncpu)" CXX=clang++   # -k: every error in one go
       - name: Test
         run: make check CXX=clang++
 
