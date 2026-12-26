@@ -5,6 +5,9 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 namespace ts {
 namespace util {
@@ -71,6 +74,12 @@ std::string dirname(const std::string& path) {
 }
 
 long long currentMemoryBytes() {
+#ifdef __APPLE__
+    mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return 0;
+    return static_cast<long long>(info.resident_size);
+#else
     // statm reports pages; field 2 is resident set size.
     std::FILE* f = std::fopen("/proc/self/statm", "r");
     if (!f) return 0;
@@ -79,6 +88,7 @@ long long currentMemoryBytes() {
     std::fclose(f);
     if (n != 2) return 0;
     return rss * static_cast<long long>(::sysconf(_SC_PAGESIZE));
+#endif
 }
 
 long long totalMemoryBytes() {
@@ -91,8 +101,11 @@ long long totalMemoryBytes() {
 long long peakMemoryBytes() {
     struct rusage ru;
     if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
-    // ru_maxrss is in kilobytes on Linux.
-    return static_cast<long long>(ru.ru_maxrss) * 1024;
+#ifdef __APPLE__
+    return static_cast<long long>(ru.ru_maxrss);          // bytes on macOS
+#else
+    return static_cast<long long>(ru.ru_maxrss) * 1024;   // kilobytes on Linux
+#endif
 }
 
 }  // namespace util

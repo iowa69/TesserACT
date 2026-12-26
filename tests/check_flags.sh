@@ -263,8 +263,19 @@ vd=$(differs "$TMP/base" "$TMP/v18off")
   && ok "v1.8 flags set to off (${#v18off[@]}): outputs identical to unset" || bad "v1.8 flags off" "outputs differ:$vd"
 nf="$(newfiles "$TMP/base")$(newfiles "$TMP/v18off")"
 [ -z "$nf" ] && ! grep -q '"evaluation"' "$TMP/base/report.json" "$TMP/v18off/report.json" \
-  && ! grep -qE 'id="(evaluation|graph)"' "$TMP/base/report.html" "$TMP/v18off/report.html" \
+  && ! grep -q 'id="evaluation"' "$TMP/base/report.html" "$TMP/v18off/report.html" \
   && ok "v1.8 off: no ledger, evaluation or figure output" || bad "v1.8 off" "new output present:$nf"
+
+# 1.9.2: report.html carries the assembly graph for the browser to draw (on by default, report-only).
+mkdir -p "$TMP/noview"
+env TESSERACT_GRAPH_VIEW=0 "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/noview" -t 4 > "$TMP/noview.log" 2>&1
+gd=$(differs "$TMP/base" "$TMP/noview")
+[ -s "$TMP/noview/contigs.fasta" ] && [ -z "$gd" ] && ! grep -qE 'id="graph"|PlastrDraw|graph-data' "$TMP/noview/report.html" \
+  && ok "TESSERACT_GRAPH_VIEW=0: no graph in the report, outputs identical" || bad "TESSERACT_GRAPH_VIEW=0" "outputs differ:$gd, or a graph in the report"
+[ "$(grep -c 'id="graph-data"' "$TMP/base/report.html")" -eq 1 ] && grep -q 'PlastrDraw' "$TMP/base/report.html" \
+  && [ "$(grep -o '<script' "$TMP/base/report.html" | wc -l)" -eq "$(grep -o '</script>' "$TMP/base/report.html" | wc -l)" ] \
+  && ! grep -oE '(src|href)="https?:[^"]*"' "$TMP/base/report.html" | grep -q . \
+  && ok "the report carries the graph and its drawing script, and asks for nothing from outside" || bad "graph in report.html" "missing, or an address outside the file"
 
 printf '%s\n' '#!/bin/sh' \
   'printf '"'"'<svg xmlns="http://www.w3.org/2000/svg"><title>%s segments</title></svg>\n'"'"' "$(grep -c "^S" "$1")" > "$2"' \
@@ -383,8 +394,8 @@ if [ -f "$RUNNER" ]; then
     && grep -qE '^ +(OK|WARN) +evaluation ' "$TMP/ron/SUMMARY.txt" \
     && ok "tesseract --ledger --evaluate on: decisions.tsv, graph.svg and their summary lines" \
     || bad "tesseract --ledger --evaluate on" "missing output or summary line"
-  # auto (the default of both): with plastr, node and a mapper on the PATH the runner asks for
-  # the figure and the evaluation by itself. Stand-ins, so the check does not depend on what is
+  # auto (the default of both): with a mapper on the PATH the runner asks for the evaluation by
+  # itself, and the browser draws the graph; plastr and node are used only by --graph-figure on. Stand-ins, so the check does not depend on what is
   # installed: this plastr accepts exactly `draw --help` and `draw GRAPH.gfa -o OUT.svg`.
   mkdir -p "$TMP/fakebin"
   printf '%s\n' '#!/bin/sh' '[ "$1" = draw ] || exit 2' '[ "$2" = --help ] && exit 0' \
@@ -392,17 +403,25 @@ if [ -f "$RUNNER" ]; then
     'for a in "$@"; do case "$a" in --highlight=*) [ -s "${a#--highlight=}" ] || exit 5;; esac; done' \
     'printf '"'"'<svg xmlns="http://www.w3.org/2000/svg"><title>plastr %s segments</title></svg>\n'"'"' "$(grep -c "^S" "$2")" > "$4"' \
     > "$TMP/fakebin/plastr"
-  printf '%s\n' '#!/bin/sh' 'echo v20.0.0' > "$TMP/fakebin/node"   # figure_possible asks for node --version (>= 18)
+  printf '%s\n' '#!/bin/sh' 'echo v20.0.0' > "$TMP/fakebin/node"   # nothing here may need it
   printf '%s\n' '#!/bin/sh' 'exit 0' > "$TMP/fakebin/minimap2"
   chmod +x "$TMP/fakebin/plastr" "$TMP/fakebin/node" "$TMP/fakebin/minimap2"
   PATH="$TMP/fakebin:$PATH" TESSERACT_ASM="$ABSBIN" bash "$RUNNER" -1 "$R1" -2 "$R2" -o "$TMP/rauto" -t 4 \
       --gc-robust off > "$TMP/rauto.log" 2>&1; rc=$?
   ad=$(differs "$TMP/roff" "$TMP/rauto")
-  [ "$rc" -eq 0 ] && [ -z "$ad" ] && [ ! -e "$TMP/rauto/decisions.tsv" ] \
-    && grep -q "<title>plastr $(grep -c '^S' "$TMP/rauto/assembly_graph.gfa") segments</title>" "$TMP/rauto/graph.svg" \
-    && grep -qE '^ +OK +graph figure ' "$TMP/rauto/SUMMARY.txt" \
-    && ok "tesseract, auto with plastr and node on the PATH: figure drawn by 'plastr draw GFA -o SVG', outputs identical" \
-    || bad "tesseract --graph-figure auto" "exit $rc, outputs differ:$ad, or no figure"
+  [ "$rc" -eq 0 ] && [ -z "$ad" ] && [ ! -e "$TMP/rauto/decisions.tsv" ] && [ ! -e "$TMP/rauto/graph.svg" ] \
+    && grep -q 'id="graph-data"' "$TMP/rauto/report.html" && grep -qE '^ +OK +graph picture ' "$TMP/rauto/SUMMARY.txt" \
+    && ! grep -q 'id="graph-data"' "$TMP/roff/report.html" && ! grep -q 'graph picture' "$TMP/roff/SUMMARY.txt" \
+    && ok "tesseract, auto: the graph is in report.html, no graph.svg, outputs identical; off: no graph in the report" \
+    || bad "tesseract --graph-figure auto" "exit $rc, outputs differ:$ad, or the graph is missing from (or left in) a report"
+  PATH="$TMP/fakebin:$PATH" TESSERACT_ASM="$ABSBIN" bash "$RUNNER" -1 "$R1" -2 "$R2" -o "$TMP/rfig" -t 4 \
+      --gc-robust off --evaluate off --graph-figure on > "$TMP/rfig.log" 2>&1; rc=$?
+  ad=$(differs "$TMP/roff" "$TMP/rfig")
+  [ "$rc" -eq 0 ] && [ -z "$ad" ] && grep -q 'id="graph-data"' "$TMP/rfig/report.html" \
+    && grep -q "<title>plastr $(grep -c '^S' "$TMP/rfig/assembly_graph.gfa") segments</title>" "$TMP/rfig/graph.svg" \
+    && grep -qE '^ +OK +graph figure ' "$TMP/rfig/SUMMARY.txt" \
+    && ok "tesseract --graph-figure on, plastr and node on the PATH: also graph.svg, by 'plastr draw GFA -o SVG', outputs identical" \
+    || bad "tesseract --graph-figure on" "exit $rc, outputs differ:$ad, or no figure"
   grep -q "^\[config\] TESSERACT_EVAL_MAPPER=$TMP/fakebin/minimap2\$" "$TMP/rauto/assembly.log" \
     && grep -q '"evaluation": {' "$TMP/rauto/report.json" \
     && grep -qE '^ +(OK|WARN) +evaluation ' "$TMP/rauto/SUMMARY.txt" \

@@ -12,6 +12,8 @@
 #include <vector>
 #include <unistd.h>
 
+extern char** environ;   // macOS does not declare it
+
 namespace ts { namespace env {
 namespace {
 
@@ -306,6 +308,7 @@ const Spec kTable[] = {
     K("TESSERACT_EVALUATE", Kind::Binary),                   // run the evaluation module (report-only)
     K("TESSERACT_EVAL_MAPPER", Kind::Text),                  // path of minimap2 or bwa for its read audit
     R("TESSERACT_EVAL_DEPTH", 0.0, 1e6),                     // read depth its audit samples to (default 125; 0 = every read)
+    K("TESSERACT_GRAPH_VIEW", Kind::Binary),                 // 1.9.2: report.html carries the assembly graph, drawn by the browser (default on, report-only)
     K("TESSERACT_GRAPH_FIGURE_CMD", Kind::Text),             // a command run as: CMD <gfa> <svg-out> (report-only)
     // ---- v1.8 WP-G flags ----
     K("TESSERACT_BUBBLE_GUARDS", Kind::Binary),              // F7 + R7: guards on every bubble rule (relative branch only for single-edit bubbles, weaker-flank test, no pop of a copy difference in a raised-depth region)

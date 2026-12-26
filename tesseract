@@ -16,8 +16,10 @@
 #                 map-back are summarised in OUT/SUMMARY.txt. If the reads look like an organism
 #                 that has a model, the summary says so -- it never applies the model by itself.
 set -uo pipefail
+# macOS comes with bash 3.2, where "${A[@]}" of an empty array counts as an unset variable: lists that may be
+# empty are written ${A[@]+"${A[@]}"}.
 
-VERSION="1.9.1b1"
+VERSION="1.9.2.dev1"
 # Where this script really lives, following symlinks without GNU readlink -f (macOS).
 src="${BASH_SOURCE[0]}"
 while [ -h "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case "$src" in /*) ;; *) src="$d/$src" ;; esac; done
@@ -101,10 +103,12 @@ REPORT OPTIONS (none of them changes contigs.fasta)
                        them and one integrity verdict, in report.html and report.json. Its read
                        audit needs minimap2 or bwa. auto: on when one of them is on the PATH.
                        on: also without a mapper (the read audit is then reported as not run).
-  --graph-figure MODE  auto (default) | on | off. Draw the assembly graph into report.html and
-                       graph.svg with Plastr. auto: on when plastr (with its 'draw' command,
-                       also in the 'plastr' conda environment) and node are found. on: try anyway; a figure that cannot be drawn
-                       is one line in the report, never a failed run.
+  --graph-figure MODE  auto (default) | on | off. auto: report.html shows the assembly graph,
+                       drawn by the browser that opens it, with nothing to install: by depth, by
+                       final contig or by GC, plasmids marked, to be saved as PNG or SVG.
+                       on: also write graph.svg, which needs Plastr (with its 'draw' command) and
+                       Node.js; a figure that cannot be drawn is one line in the report, never a
+                       failed run. off: neither.
   --ledger             write decisions.tsv: one row for every decision the assembler took on a
                        graph node or a join, with the numbers it was taken on
 
@@ -119,7 +123,7 @@ OUTPUT (in OUTDIR)
   SUMMARY.txt          what was checked, every warning, and what to do about it
   report.html          the run in a browser; report.json for scripts
   assembly_graph.gfa   the assembly graph (opens in Bandage)
-  graph.svg            the picture of that graph shown in report.html (with --graph-figure)
+  graph.svg            the picture of that graph as a file (with --graph-figure on)
   decisions.tsv        the decision ledger (with --ledger; decisions.tsv.gz when TESSERACT_LEDGER_GZIP_BYTES made it)
 
 EXIT STATUS
@@ -320,7 +324,7 @@ PROFILE=(TESSERACT_P2_LIBGUARD=1 TESSERACT_P2_CIRC=verify TESSERACT_P2_SPIKEIN=1
          TESSERACT_DEEP_NORM=30 TESSERACT_DEEP_NORM_MATE=both)
 [ -n "$SKETCH" ] && PROFILE+=(TESSERACT_P2_DETECT_REPORT=1 "TESSERACT_P2_DETECT_SKETCH=$SKETCH")
 ENVS=()
-for kv in "${PROFILE[@]}"; do k="${kv%%=*}"; [ -n "${!k:-}" ] || ENVS+=("$kv"); done
+for kv in ${PROFILE[@]+"${PROFILE[@]}"}; do k="${kv%%=*}"; [ -n "${!k:-}" ] || ENVS+=("$kv"); done
 # The GC-robust profile (gc-aware-repeat): relative erroneous-connection and bubble cuts, the
 # GC-aware repeat test, and the cross-source guard (a collapsed two-copy core whose both ends branch
 # counts as shared repeat evidence). Values the user sets in the environment win, as for the
@@ -329,14 +333,14 @@ GC_PROFILE=(TESSERACT_EC_RELATIVE=0.1 TESSERACT_BUBBLE_RELATIVE=0.3 TESSERACT_GC
             TESSERACT_CROSS_SOURCE_EXCLUSION=1)
 GC_BIAS_MIN=1.8
 GCENVS=()
-for kv in "${GC_PROFILE[@]}"; do k="${kv%%=*}"; [ -n "${!k:-}" ] || GCENVS+=("$kv"); done
+for kv in ${GC_PROFILE[@]+"${GC_PROFILE[@]}"}; do k="${kv%%=*}"; [ -n "${!k:-}" ] || GCENVS+=("$kv"); done
 # Self-calibration in auto mode belongs to the GC-robust profile: it changes the graph the
 # gc_bias statistic is measured on, so the first (default) attempt runs without it and the
 # re-assembly decision stays that of the plain run.
 SELFCAL_IN_GC=0
 [ "$SELFCALMODE" = auto ] && [ -z "${TESSERACT_SELFCAL:-}" ] && { GCENVS+=(TESSERACT_SELFCAL=1); SELFCAL_IN_GC=1; }
 GCAPPLIED=0
-[ "$GCROBUST" = on ] && { ENVS+=("${GCENVS[@]}"); GCAPPLIED=1; }
+[ "$GCROBUST" = on ] && { ENVS+=(${GCENVS[@]+"${GCENVS[@]}"}); GCAPPLIED=1; }
 # Self-calibration (1.8): strand evidence and a per-library error model decide weak branches
 # (additive: it only adds removals of one-strand error branches to the base rules). It gates
 # itself off where the library does not separate errors from real sequence. An explicit on/off
@@ -354,7 +358,8 @@ esac
 # them changes contigs.fasta. An explicit on/off on the command line wins over the environment;
 # in auto mode a value the user exported wins, as for the profiles above.
 #   --evaluate      TESSERACT_EVALUATE=1 plus TESSERACT_EVAL_MAPPER=<path of minimap2 or bwa>
-#   --graph-figure  TESSERACT_GRAPH_FIGURE_CMD=<command>, which the engine runs as CMD <gfa> <svg-out>
+#   --graph-figure  off: TESSERACT_GRAPH_VIEW=0 (report.html carries no graph)
+#                   on:  TESSERACT_GRAPH_FIGURE_CMD=<command>, which the engine runs as CMD <gfa> <svg-out>
 #   --ledger        TESSERACT_LEDGER=1
 UNSETS=()
 EVALMAPPER="${TESSERACT_EVAL_MAPPER:-}"
@@ -376,30 +381,8 @@ esac
 # (CMD <gfa> <svg-out> [<highlight-ids>]) and stops it after 120 s; the command is the
 # tesseract-draw-graph wrapper, which runs Plastr's headless `plastr draw` (PLASTR_BIN, plastr on
 # the PATH, or the `plastr` conda environment) and needs Node.js >= 18 (PATH, beside plastr, or
-# PLASTR_NODE). auto asks for the figure only when the drawer, a plastr with its draw command and
-# Node.js are all found; on asks regardless (a figure that cannot be drawn is one line in the report).
-find_plastr() {
-    local c d
-    [ -n "${PLASTR_BIN:-}" ] && { printf '%s\n' "$PLASTR_BIN"; return 0; }
-    command -v plastr 2>/dev/null && return 0
-    for d in "${CONDA_PREFIX:+$CONDA_PREFIX/envs/plastr}" "${CONDA_PREFIX:+$(dirname "$CONDA_PREFIX")/plastr}" "$HOME/miniconda3/envs/plastr" "$HOME/miniforge3/envs/plastr" \
-             "$HOME/mambaforge/envs/plastr" "$HOME/anaconda3/envs/plastr"; do
-        [ -n "$d" ] && [ -x "$d/bin/plastr" ] && { printf '%s\n' "$d/bin/plastr"; return 0; }
-    done
-    return 1
-}
-figure_possible() {
-    local pl nd
-    [ -n "$DRAWER" ] || return 1
-    pl="$(find_plastr)" || return 1
-    if [ -x "${PLASTR_NODE:-}" ]; then nd="$PLASTR_NODE"
-    else nd="$(PATH="$(dirname "$pl"):$PATH" command -v node 2>/dev/null)" || return 1; fi
-    [ -n "$nd" ] || return 1
-    local nv; nv="$("$nd" --version 2>/dev/null)" || return 1
-    nv="${nv#v}"; nv="${nv%%.*}"
-    [[ "$nv" =~ ^[0-9]+$ ]] && [ "$nv" -ge 18 ] || return 1   # plastr draw needs Node.js >= 18
-    PATH="$(dirname "$pl"):$PATH" "$pl" draw --help >/dev/null 2>&1
-}
+# PLASTR_NODE). Only --graph-figure on asks for it (a figure that cannot be drawn is one line in the
+# report); the picture in report.html needs none of this, the browser draws it.
 # The engine runs the command through /bin/sh (dash on Debian/Ubuntu), so quote for POSIX sh
 # (single quotes), not with bash's printf %q, whose $'...' form dash does not read.
 shq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
@@ -407,11 +390,9 @@ FIGDEFAULT="$(shq "${DRAWER:-tesseract-draw-graph}")"
 FIGCMD="${TESSERACT_GRAPH_FIGURE_CMD:-}"
 FIGON=0
 case "$GRAPHFIG" in
-    off)  [ -n "$FIGCMD" ] && UNSETS+=(-u TESSERACT_GRAPH_FIGURE_CMD) ;;
+    off)  ENVS+=(TESSERACT_GRAPH_VIEW=0); [ -n "$FIGCMD" ] && UNSETS+=(-u TESSERACT_GRAPH_FIGURE_CMD) ;;
     on)   FIGON=1; [ -n "$FIGCMD" ] || ENVS+=("TESSERACT_GRAPH_FIGURE_CMD=$FIGDEFAULT") ;;
-    auto) if [ -n "$FIGCMD" ]; then FIGON=1
-          elif figure_possible; then FIGON=1; ENVS+=("TESSERACT_GRAPH_FIGURE_CMD=$FIGDEFAULT" "PLASTR_BIN=$(find_plastr)")
-          fi ;;
+    auto) [ -n "$FIGCMD" ] && FIGON=1 ;;
 esac
 [ "$LEDGER" -eq 1 ] && ENVS+=(TESSERACT_LEDGER=1)
 
@@ -445,7 +426,7 @@ restore_attempt() {   # the retry failed: drop what it wrote and put the first a
     mv "$OUT/retry_failed.log" "$OUT/$1.failed.log" 2>/dev/null; rmdir "$OUT/$1" 2>/dev/null
 }
 say "assembling into $OUT $( [ -n "$ORG" ] && echo "with the $ORG model" || echo "(vanilla)") ..."
-env "${UNSETS[@]}" "${ENVS[@]}" "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" "${MODEL_ARGS[@]}" "${EXTRA[@]}" > "$OUT/assembly.log" 2>&1
+env ${UNSETS[@]+"${UNSETS[@]}"} ${ENVS[@]+"${ENVS[@]}"} "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} > "$OUT/assembly.log" 2>&1
 rc_v=$?
 # Very thin libraries (about 10x and below) can leave the default k ladder with nothing at its
 # top rung. Measured: S. aureus at ~10x gave 0 contigs with the default ladder and 1,590 contigs
@@ -463,7 +444,7 @@ if [ "$rc_v" -eq 0 ] && ! printf '%s\n' "${EXTRA[@]:-}" | grep -qxE -- '-k|--kme
     if [ "${got:-0}" -lt "$want" ] && awk -v d="${kdepth:-99}" 'BEGIN { exit !(d < 2) }'; then
         say "the assembly holds only ${got:-0} bp: retrying with a short k ladder (21,33,55) for thin data ..."
         stash_attempt attempt1_default_k
-        env "${UNSETS[@]}" "${ENVS[@]}" "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" -k 21,33,55 "${MODEL_ARGS[@]}" "${EXTRA[@]}" > "$OUT/assembly.log" 2>&1
+        env ${UNSETS[@]+"${UNSETS[@]}"} ${ENVS[@]+"${ENVS[@]}"} "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" -k 21,33,55 ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} > "$OUT/assembly.log" 2>&1
         rc_v=$?; RETRIED=1
         if [ "$rc_v" -ne 0 ]; then   # keep the first attempt: it is complete, only thin
             restore_attempt attempt1_default_k; rc_v=0; RETRIED=0; THINFAILED=1
@@ -479,7 +460,7 @@ if [ "$rc_v" -eq 0 ] && [ "$GCROBUST" = auto ] && [ -n "$GCBIAS" ] && \
     say "GC coverage bias ${GCBIAS}x: assembling again with the GC-robust profile ..."
     stash_attempt attempt1_gc_default
     KARGS=(); [ "$RETRIED" -eq 1 ] && KARGS=(-k 21,33,55)
-    env "${UNSETS[@]}" "${ENVS[@]}" "${GCENVS[@]}" "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" "${KARGS[@]}" "${MODEL_ARGS[@]}" "${EXTRA[@]}" > "$OUT/assembly.log" 2>&1
+    env ${UNSETS[@]+"${UNSETS[@]}"} ${ENVS[@]+"${ENVS[@]}"} ${GCENVS[@]+"${GCENVS[@]}"} "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" ${KARGS[@]+"${KARGS[@]}"} ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} > "$OUT/assembly.log" 2>&1
     rc_v=$?; GCRETRIED=1; GCAPPLIED=1
     if [ "$rc_v" -ne 0 ]; then   # keep the good first attempt and say so
         restore_attempt attempt1_gc_default; rc_v=0; GCRETRIED=0; GCAPPLIED=0; GCFAILED=1
@@ -635,6 +616,12 @@ check_dir() {   # $1 = assembly dir, $2 = label, $3 = assembler exit status
             esac
         fi
     fi
+    if [ "$GRAPHFIG" != off ] && [ -s "$d/report.html" ]; then
+        # No word when an older engine (or one told TESSERACT_GRAPH_VIEW=0) wrote the report.
+        case "$(grep -m1 '^\[graph-view\] status=' "$d/assembly.log" 2>/dev/null)" in
+            *"status=embedded"*) pf OK "graph picture" "in report.html, drawn by the browser" ;;
+        esac
+    fi
     if [ "$FIGON" -eq 1 ]; then
         local fgl; fgl="$(grep -m1 '^\[graph-figure\] status=' "$d/assembly.log" 2>/dev/null)"
         case "$fgl" in
@@ -657,7 +644,7 @@ check_dir() {   # $1 = assembly dir, $2 = label, $3 = assembler exit status
             pf WARN "ledger" "decisions.tsv was not written"
         fi
     fi
-    printf '%s\n' "metric	value" "${STATS[@]}" > "$d/assembly_stats.tsv"
+    printf '%s\n' "metric	value" ${STATS[@]+"${STATS[@]}"} > "$d/assembly_stats.tsv"
 }
 check_dir "$OUT" "$( [ -n "$ORG" ] && echo "assembly with the $ORG model" || echo "vanilla assembly")" "$rc_v"
 if [ -n "$GCBIAS" ]; then

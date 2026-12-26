@@ -131,7 +131,8 @@ BANNER
 if [ "$guided" = 1 ]; then
     step "Step 1 of 5: checking what this computer already has"
     missing=()
-    for tool in "$cxx" make curl sha256sum; do
+    shatool=sha256sum; command -v sha256sum >/dev/null 2>&1 || ! command -v shasum >/dev/null 2>&1 || shatool=shasum   # macOS
+    for tool in "$cxx" make curl "$shatool"; do
         if command -v "$tool" >/dev/null 2>&1; then ok "$tool"; else bad "$tool -- missing"; missing+=("$tool"); fi
     done
     if [ "${#missing[@]}" -gt 0 ]; then

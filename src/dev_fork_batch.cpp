@@ -19,7 +19,9 @@
 #include <iomanip>
 #include <limits.h>
 #include <sstream>
+#ifdef __linux__
 #include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -27,6 +29,8 @@
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char** environ;   // macOS does not declare it
 
 namespace ts { namespace dev { namespace {
 const std::array<const char*, 7> flags = {{
@@ -175,6 +179,9 @@ public:
 bool ForkBatch::prepare(const AssemblyOptions& o,std::string& error) {
     const char* requested=env::text("TESSERACT_DEV_FORK_BATCH");if(!requested)return true;
     enabled_=true;
+#ifndef __linux__
+    error="TESSERACT_DEV_FORK_BATCH works on Linux only";return false;   // it reads /proc
+#endif
     if(!*requested){error="TESSERACT_DEV_FORK_BATCH requires a manifest path";return false;}
     if(!o.organismModelPath.empty()||!o.organism.empty()||!o.isPanelPath.empty()||!o.isSitesPath.empty()||o.mapPolisher!=Mapper::None||!o.resolveRepeats){error="developer fork batch requires model-free paired resolution and no external mapper";return false;}
     if(env::text("TESSERACT_PLASMID_CLUSTERS")||env::text("TESSERACT_JOIN_DUMP")){error="developer fork batch forbids external dump/model-cluster paths";return false;}
@@ -286,7 +293,10 @@ ForkBatch::Entry ForkBatch::enter(AssemblyOptions& o,const UnitigGraph& graph,co
             ::sigaddset(&childUnblock, SIGINT);
             ::sigaddset(&childUnblock, SIGTERM);
             if (::sigprocmask(SIG_UNBLOCK, &childUnblock, nullptr) != 0) ::_exit(125);
-            if(::prctl(PR_SET_PDEATHSIG,SIGTERM)!=0||::getppid()!=parentPid_)::_exit(125);
+#ifdef __linux__
+            if(::prctl(PR_SET_PDEATHSIG,SIGTERM)!=0)::_exit(125);
+#endif
+            if(::getppid()!=parentPid_)::_exit(125);
             int log=::open((dir+"/diagnostic.log").c_str(),O_CREAT|O_EXCL|O_WRONLY,0644);
             if(log<0||::dup2(log,STDOUT_FILENO)<0||::dup2(log,STDERR_FILENO)<0)::_exit(125);
             if(log>STDERR_FILENO)::close(log);

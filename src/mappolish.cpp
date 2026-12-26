@@ -14,6 +14,8 @@
 
 #include "util.h"
 
+extern char** environ;   // macOS does not declare it
+
 namespace ts {
 
 const char* mapperName(Mapper m) {

@@ -188,10 +188,30 @@ void reportWriters(const fs::path& dir) {
     const Written base = write(rep, dir, "base");
     check(base.ok && !base.json.empty() && !base.html.empty(), "writers: the sample report is written");
     check(!has(base.json, "\"evaluation\""), "off: report.json has no evaluation key");
-    check(!has(base.html, "id=\"evaluation\"") && !has(base.html, "id=\"graph\"") && !has(base.html, "SECTION 12"),
+    check(!has(base.html, "id=\"evaluation\"") && !has(base.html, "id=\"graph\"") && !has(base.html, "SECTION 13"),
           "off: report.html has no optional section");
-    check(count(base.html, "<section id=") == 11 && has(base.html, ">11 Configuration</a>"),
-          "off: the eleven fixed sections");
+    check(count(base.html, "<section id=") == 12 && has(base.html, ">12 Configuration</a>") && !has(base.html, "SECTION #"),
+          "off: the twelve fixed sections, each with its number");
+    {
+        // Results first, then how they were made; the list above the page follows the same order.
+        const char* const order[] = {"assembly", "composition", "quality", "outputs", "run", "timeline",
+                                     "correction", "ladder", "simplify", "resolve", "polish", "config"};
+        size_t lastSection = 0, lastLink = 0, n = 0;
+        bool inOrder = true;
+        for (const char* id : order) {
+            const size_t sec = base.html.find("<section id=\"" + std::string(id) + "\"><div class=\"secnum\">SECTION " +
+                                              std::to_string(++n) + "</div>");
+            const size_t link = base.html.find("<li><a href=\"#" + std::string(id) + "\">" + std::to_string(n) + " ");
+            inOrder = inOrder && sec != std::string::npos && link != std::string::npos && sec > lastSection && link > lastLink;
+            lastSection = sec;
+            lastLink = link;
+        }
+        check(inOrder, "off: results first, methods after, numbered as they stand");
+        const size_t part = base.html.find("How it was made</h2>");
+        check(count(base.html, "How it was made</h2>") == 1 && base.html.find("id=\"outputs\"") < part &&
+                  part < base.html.find("<section id=\"run\""),
+              "off: one heading parts results and methods");
+    }
 
     // Content behind ran = false is not written.
     rep.evaluation.json = "{\"x\": 1}";
@@ -219,9 +239,10 @@ void reportWriters(const fs::path& dir) {
         if (at != std::string::npos) without.erase(at, line.size());
         check(without == base.json, "evaluation: report.json differs from off by that one line only");
     }
-    check(count(ev.html, "<section id=") == 12 && has(ev.html, "<section id=\"evaluation\"><div class=\"secnum\">SECTION 12</div><h2>Evaluation</h2>"),
-          "evaluation: section 12 of report.html");
-    check(has(ev.html, "<li><a href=\"#evaluation\">12 Evaluation</a></li>"), "evaluation: listed in the table of contents");
+    check(count(ev.html, "<section id=") == 13 && has(ev.html, "<section id=\"evaluation\"><div class=\"secnum\">SECTION 4</div><h2>Evaluation</h2>"),
+          "evaluation: section 4 of report.html");
+    check(has(ev.html, "<li><a href=\"#evaluation\">4 Evaluation</a></li>") && has(ev.html, ">13 Configuration</a>"),
+          "evaluation: listed in the table of contents, the later ones move on by one");
     {
         // A SUSPECT verdict caps the grade in judge() like "content missing"; REVIEW and PASS do not.
         AssemblyReport sus = rep;
@@ -234,30 +255,39 @@ void reportWriters(const fs::path& dir) {
         check(!has(write(pass, dir, "pass").html, "integrity suspect"), "evaluation: PASS does not qualify the grade");
     }
     check(count(ev.html, "<p>EVAL-BODY</p></section>") == 1, "evaluation: the fragment is inserted as it is");
-    check(ev.html.find("id=\"config\"") < ev.html.find("id=\"evaluation\"") &&
-              ev.html.find("id=\"evaluation\"") < ev.html.find("<footer>"),
-          "evaluation: after the fixed sections, before the footer");
+    check(ev.html.find("<section id=\"quality\"") < ev.html.find("<section id=\"evaluation\"") &&
+              ev.html.find("<section id=\"evaluation\"") < ev.html.find("<section id=\"outputs\""),
+          "evaluation: among the results, after the quality checks");
     check(!has(ev.html, "id=\"graph\""), "evaluation only: no graph section");
 
-    // Figure only: it takes number 12.
+    // Figure only: it stands in the first section, under the key numbers.
     rep.evaluation = evaluate::Result();
     rep.graphFigureHtml = "<p>FIG-BODY</p>";
     const Written fig = write(rep, dir, "fig");
     check(fig.json == base.json, "figure: report.json is unchanged");
-    check(has(fig.html, "<section id=\"graph\"><div class=\"secnum\">SECTION 12</div><h2>Assembly graph</h2>") &&
-              has(fig.html, "<li><a href=\"#graph\">12 Assembly graph</a></li>") &&
-              count(fig.html, "<p>FIG-BODY</p></section>") == 1 && !has(fig.html, "id=\"evaluation\""),
-          "figure only: section 12 of report.html");
+    auto inFirst = [](const std::string& html, const std::string& what) {
+        const size_t at = html.find(what);
+        return at != std::string::npos && at > html.find("<section id=\"assembly\"") && at < html.find("<section id=\"composition\"");
+    };
+    check(count(fig.html, "<section id=") == 12 && count(fig.html, "<div id=\"graph\">") == 1 &&
+              inFirst(fig.html, "<div id=\"graph\">") && inFirst(fig.html, "<p>FIG-BODY</p></div></section>") &&
+              !has(fig.html, "id=\"evaluation\""),
+          "figure only: in the first section of report.html");
+    {
+        AssemblyReport two = rep;
+        two.graphViewHtml = "<p>VIEW-BODY</p>";
+        const Written w = write(two, dir, "two");
+        check(inFirst(w.html, "<p>VIEW-BODY</p><details><summary>") && inFirst(w.html, "<p>FIG-BODY</p></details>"),
+              "view and figure: the view first, the fixed picture folded below it");
+    }
 
-    // Both: evaluation 12, graph 13.
+    // Both: the graph in the first section, Evaluation as section 4.
     rep.evaluation.ran = true;
     rep.evaluation.json = "{\"x\": 1}";
     rep.evaluation.html = "<p>EVAL-BODY</p>";
     const Written both = write(rep, dir, "both");
-    check(count(both.html, "<section id=") == 13 && has(both.html, ">12 Evaluation</a>") &&
-              has(both.html, ">13 Assembly graph</a>") && has(both.html, "SECTION 13</div><h2>Assembly graph</h2>") &&
-              both.html.find("id=\"evaluation\"") < both.html.find("id=\"graph\""),
-          "both: Evaluation is section 12 and Assembly graph section 13");
+    check(count(both.html, "<section id=") == 13 && has(both.html, ">4 Evaluation</a>") && inFirst(both.html, "<p>FIG-BODY</p>"),
+          "both: the graph in the first section, Evaluation as section 4");
     check(both.json == ev.json, "both: report.json carries the evaluation only");
 }
 

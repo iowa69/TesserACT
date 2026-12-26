@@ -2,7 +2,8 @@ name: build and test
 
 on:
   push:
-    branches: [main]
+    branches: [main, "v*"]
+  workflow_dispatch:
   pull_request:
 
 jobs:
@@ -26,6 +27,20 @@ jobs:
       # that is silently ignored fails nothing at runtime.
       - name: Test
         run: make check
+
+  # What a Mac has out of the box: Apple's clang, its C++ library, bash 3.2, no GNU tools.
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make -j"$(sysctl -n hw.ncpu)" CXX=clang++
+      - name: Test
+        run: make check CXX=clang++
 
   sanitizers:
     runs-on: ubuntu-latest

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -1080,6 +1081,7 @@ std::string css() {
     s += "section{background:var(--panel);border:1px solid var(--line);border-radius:12px;"
          "padding:18px;margin:20px 0;box-shadow:var(--shadow);scroll-margin-top:56px}"
          ".lede{color:var(--muted);font-size:13.5px;max-width:82ch;margin:0 0 14px}"
+         ".part{margin:34px 4px 12px;font-size:20px}"
          ".secnum{color:var(--muted);font-weight:600;font-size:12.5px;letter-spacing:.08em}";
 
     s += ".cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:10px;margin:12px 0}"
@@ -1259,39 +1261,29 @@ const char* kScript =
 
 // ------------------------------------------------------------------ sections
 
+// The page has two parts: what came out, then how it was made. A section does not know its number;
+// buildDocument counts them in the order they stand (kNumberMark) and lists them above the page.
+const char* const kNumberMark = "SECTION #";
+
 struct Section {
-    const char* id;
-    const char* label;
+    std::string id;
+    std::string label;   // entry in the list above the page, without the number
+    std::string html;    // the whole <section>
+    bool made;           // false: a result; true: how it was made
 };
 
-const Section kSections[] = {
-    {"run",         "1 Run"},
-    {"summary",     "2 Summary"},
-    {"timeline",    "3 Timeline"},
-    {"correction",  "4 Correction"},
-    {"ladder",      "5 k ladder"},
-    {"simplify",    "6 Simplification"},
-    {"resolve",     "7 Repeat resolution"},
-    {"polish",      "8 Polishing"},
-    {"composition", "9 Composition"},
-    {"outputs",     "10 Outputs"},
-    {"config",      "11 Configuration"},
-};
-
-std::string sectionOpen(const char* id, const char* number, const std::string& title,
-                        const std::string& lede) {
-    return "<section id=\"" + std::string(id) + "\"><div class=\"secnum\">" + number +
+std::string sectionOpen(const char* id, const std::string& title, const std::string& lede) {
+    return "<section id=\"" + std::string(id) + "\"><div class=\"secnum\">" + kNumberMark +
            "</div><h2>" + title + "</h2><p class=\"lede\">" + lede + "</p>";
 }
 
-// ---- 1. header + verdict
+// ---- the assembly: verdict, key numbers, graph
 
-std::string sectionRun(const AssemblyReport& rep, const Verdict& v) {
-    std::string s = sectionOpen("run", "SECTION 1", "The run and its verdict",
-        "TesserACT assembles short reads by building a de Bruijn graph over a ladder of k-mer "
-        "sizes, cleaning that graph, walking through repeats with paired-end evidence and "
-        "polishing the result against the reads. Everything below is what this particular run "
-        "observed about itself, in the order it happened.");
+std::string sectionAssembly(const AssemblyReport& rep, const Verdict& v) {
+    std::string s = sectionOpen("assembly", "The assembly",
+        "What came out of this run: the verdict, the key numbers and the assembly graph. N50 is the "
+        "length such that half the assembly sits in contigs at least that long; L50 is how many "
+        "contigs that takes.");
 
     s += "<div class=\"verdict\">";
     s += "<div><div class=\"vgrade " + v.cls + "\">" + v.grade + "</div>"
@@ -1310,6 +1302,59 @@ std::string sectionRun(const AssemblyReport& rep, const Verdict& v) {
         s += "</div>";
     }
     s += "</div></div>";
+
+    const double total = static_cast<double>(rep.totalLength);
+    s += "<div class=\"cards\">";
+    s += card("Contigs", fmtInt(static_cast<double>(rep.contigs.size())),
+              "L50 " + fmtInt(static_cast<double>(rep.l50)),
+              "Sequences written to contigs.fasta");
+    s += card("Total length", fmtBp(total), fmtInt(total) + " bp",
+              "Sum of every contig, gap bases included");
+    s += card("Largest", fmtBp(static_cast<double>(rep.largest)),
+              fmtPct(static_cast<double>(rep.largest), total) + " of total",
+              "Longest single contig");
+    s += card("N50", fmtBp(static_cast<double>(rep.n50)),
+              fmtInt(static_cast<double>(rep.n50)) + " bp",
+              "Half the assembly lies in contigs at least this long");
+    s += card("N90", fmtBp(static_cast<double>(rep.n90)),
+              fmtInt(static_cast<double>(rep.n90)) + " bp",
+              "90% of the assembly lies in contigs at least this long");
+    s += card("GC", fmtPctValue(rep.gcPercent, 2), "of called bases",
+              "G+C share, gap bases excluded");
+    s += card("Mean coverage", fmtNum(rep.meanCoverage, 1) + "x", "length-weighted",
+              "Mean k-mer depth across contigs, weighted by contig length");
+    s += card("Gap bases", fmtInt(static_cast<double>(rep.gapBases)),
+              fmtPct(static_cast<double>(rep.gapBases), total, 3) + " of total",
+              "N runs inserted by scaffolding");
+    s += card("GFA segments", rep.gfaSegments ? fmtInt(static_cast<double>(rep.gfaSegments))
+                                              : std::string("&mdash;"),
+              rep.gfaSegments ? fmtInt(static_cast<double>(rep.gfaLinks)) + " links"
+                              : std::string("graph not written"),
+              "Nodes and edges in assembly_graph.gfa");
+    s += card("Runtime", fmtDuration(rep.totalSeconds),
+              fmtInt(rep.threads) + " threads", "Total wall clock for the run");
+    s += "</div>";
+    // The graph: drawn by the browser (report_graph_view.h), by an external command (report_graph.h), or both.
+    if (!rep.graphViewHtml.empty() || !rep.graphFigureHtml.empty()) {
+        s += "<div id=\"graph\"><h4>Assembly graph</h4>"
+             "<p class=\"note\">Each line is a stretch of sequence the reads spell without ambiguity; where lines "
+             "meet, the reads allow more than one continuation.</p>";
+        s += rep.graphViewHtml;
+        if (rep.graphViewHtml.empty()) s += rep.graphFigureHtml;
+        else if (!rep.graphFigureHtml.empty())
+            s += "<details><summary>The same graph as a fixed picture (graph.svg)</summary>" + rep.graphFigureHtml + "</details>";
+        s += "</div>";
+    }
+    s += "</section>";
+    return s;
+}
+
+// ---- quality: what the run says about its own result
+
+std::string sectionQuality(const AssemblyReport& rep, const Verdict& v) {
+    std::string s = sectionOpen("quality", "Quality checks",
+        "What the run could check about its own result without a reference genome, and what the "
+        "score above rests on.");
 
     // Phase 2 emit-B: what the run measured about its own content (each block only with its flag).
     if (rep.p2.selfQa || rep.p2.ends || rep.p2.detect || rep.p2.provenance) {
@@ -1376,7 +1421,20 @@ std::string sectionRun(const AssemblyReport& rep, const Verdict& v) {
     s += "<p class=\"note\">Bands: 85+ excellent, 70+ good, 50+ fair, below 50 poor. "
          "No reference genome is involved, so this cannot detect a misassembly, contamination "
          "or a missing replicon &mdash; for those, read the coverage and GC scatters in "
-         "section 9 and open the graph in Bandage.</p></details>";
+         "the section Contigs and look at the assembly graph.</p></details>";
+
+    s += "</section>";
+    return s;
+}
+
+// ---- the run: what was asked for, on which reads
+
+std::string sectionRun(const AssemblyReport& rep) {
+    std::string s = sectionOpen("run", "The run",
+        "TesserACT assembles short reads by building a de Bruijn graph over a ladder of k-mer "
+        "sizes, cleaning that graph, walking through repeats with paired-end evidence and "
+        "polishing the result against the reads. From here on, the page tells what this particular "
+        "run observed about itself, in the order it happened.");
 
     // ---- run facts
     s += "<div class=\"grid2\"><div>";
@@ -1429,53 +1487,12 @@ std::string sectionRun(const AssemblyReport& rep, const Verdict& v) {
     return s;
 }
 
-// ---- 2. summary cards
+// ---- summary cards
 
-std::string sectionSummary(const AssemblyReport& rep) {
-    std::string s = sectionOpen("summary", "SECTION 2", "The assembly at a glance",
-        "N50 is the length such that half the assembly sits in contigs at least that long; N90 "
-        "does the same at 90%, and L50 is how many contigs it takes to reach half. Longer N50 "
-        "with fewer contigs means a more contiguous assembly.");
-
-    const double total = static_cast<double>(rep.totalLength);
-    s += "<div class=\"cards\">";
-    s += card("Contigs", fmtInt(static_cast<double>(rep.contigs.size())),
-              "L50 " + fmtInt(static_cast<double>(rep.l50)),
-              "Sequences written to contigs.fasta");
-    s += card("Total length", fmtBp(total), fmtInt(total) + " bp",
-              "Sum of every contig, gap bases included");
-    s += card("Largest", fmtBp(static_cast<double>(rep.largest)),
-              fmtPct(static_cast<double>(rep.largest), total) + " of total",
-              "Longest single contig");
-    s += card("N50", fmtBp(static_cast<double>(rep.n50)),
-              fmtInt(static_cast<double>(rep.n50)) + " bp",
-              "Half the assembly lies in contigs at least this long");
-    s += card("N90", fmtBp(static_cast<double>(rep.n90)),
-              fmtInt(static_cast<double>(rep.n90)) + " bp",
-              "90% of the assembly lies in contigs at least this long");
-    s += card("GC", fmtPctValue(rep.gcPercent, 2), "of called bases",
-              "G+C share, gap bases excluded");
-    s += card("Mean coverage", fmtNum(rep.meanCoverage, 1) + "x", "length-weighted",
-              "Mean k-mer depth across contigs, weighted by contig length");
-    s += card("Gap bases", fmtInt(static_cast<double>(rep.gapBases)),
-              fmtPct(static_cast<double>(rep.gapBases), total, 3) + " of total",
-              "N runs inserted by scaffolding");
-    s += card("GFA segments", rep.gfaSegments ? fmtInt(static_cast<double>(rep.gfaSegments))
-                                              : std::string("&mdash;"),
-              rep.gfaSegments ? fmtInt(static_cast<double>(rep.gfaLinks)) + " links"
-                              : std::string("graph not written"),
-              "Nodes and edges in assembly_graph.gfa");
-    s += card("Runtime", fmtDuration(rep.totalSeconds),
-              fmtInt(rep.threads) + " threads", "Total wall clock for the run");
-    s += "</div>";
-    s += "</section>";
-    return s;
-}
-
-// ---- 3. timeline
+// ---- timeline
 
 std::string sectionTimeline(const AssemblyReport& rep) {
-    std::string s = sectionOpen("timeline", "SECTION 3", "Where the time went",
+    std::string s = sectionOpen("timeline", "Where the time went",
         "Each k on the ladder costs three things: counting its k-mers, building the compacted "
         "graph from the ones that survive the abundance cutoff, and simplifying that graph. "
         "The stages around the ladder &mdash; correction, repeat resolution, polishing &mdash; "
@@ -1519,10 +1536,10 @@ std::string sectionTimeline(const AssemblyReport& rep) {
     return s;
 }
 
-// ---- 4. read error correction
+// ---- read error correction
 
 std::string sectionCorrection(const AssemblyReport& rep) {
-    std::string s = sectionOpen("correction", "SECTION 4", "Read error correction",
+    std::string s = sectionOpen("correction", "Read error correction",
         "A sequencing error creates a short run of k-mers that appear nowhere else in the data. "
         "This stage counts k-mers at the smallest k on the ladder, treats everything above the "
         "abundance cutoff as trusted, then anchors each read on a stretch of trusted k-mers and "
@@ -1572,7 +1589,7 @@ std::string sectionCorrection(const AssemblyReport& rep) {
     return s;
 }
 
-// ---- 5. the multi-k ladder
+// ---- the multi-k ladder
 
 std::string kmerHistogram(const KIteration& it) {
     // Index 0 is the count-zero bucket and is always empty; the chart starts at
@@ -1622,7 +1639,7 @@ std::string kmerHistogram(const KIteration& it) {
 }
 
 std::string sectionLadder(const AssemblyReport& rep) {
-    std::string s = sectionOpen("ladder", "SECTION 5", "The multi-k ladder",
+    std::string s = sectionOpen("ladder", "The multi-k ladder",
         "A de Bruijn graph breaks the reads into overlapping k-mers and joins them where they "
         "overlap by k&minus;1 bases. The choice of k is a trade-off with no single right answer: "
         "a small k keeps the graph connected through low-coverage regions but tangles every "
@@ -1753,10 +1770,10 @@ std::string sectionLadder(const AssemblyReport& rep) {
     return s;
 }
 
-// ---- 6. simplification
+// ---- simplification
 
 std::string sectionSimplify(const AssemblyReport& rep) {
-    std::string s = sectionOpen("simplify", "SECTION 6", "Graph simplification",
+    std::string s = sectionOpen("simplify", "Graph simplification",
         "The raw graph is full of structures that are artefacts rather than biology. Four "
         "operations run in rotation until nothing changes: <b>tip clipping</b> removes short "
         "dead-end branches whose coverage is weak next to the alternative at the branch point; "
@@ -1851,10 +1868,10 @@ std::string sectionSimplify(const AssemblyReport& rep) {
     return s;
 }
 
-// ---- 7. repeat resolution
+// ---- repeat resolution
 
 std::string sectionResolve(const AssemblyReport& rep) {
-    std::string s = sectionOpen("resolve", "SECTION 7", "Paired-end repeat resolution",
+    std::string s = sectionOpen("resolve", "Paired-end repeat resolution",
         "The compacted graph stops wherever a repeat creates a branch, even when the correct way "
         "through is obvious given the read pairs. This stage anchors reads onto unitigs using "
         "short probe k-mers, learns the fragment-length distribution from pairs that land on a "
@@ -1991,10 +2008,10 @@ std::string sectionResolve(const AssemblyReport& rep) {
     return s;
 }
 
-// ---- 8. polishing
+// ---- polishing
 
 std::string sectionPolish(const AssemblyReport& rep) {
-    std::string s = sectionOpen("polish", "SECTION 8", "Consensus polishing",
+    std::string s = sectionOpen("polish", "Consensus polishing",
         "Resolution stitches unitigs together, and any base the graph got wrong survives into the "
         "contigs. Polishing re-anchors the reads onto the finished sequence and takes a "
         "per-position majority, changing a base only where the depth and the agreement among "
@@ -2053,10 +2070,10 @@ std::string sectionPolish(const AssemblyReport& rep) {
     return s;
 }
 
-// ---- 9. composition
+// ---- composition
 
 std::string sectionComposition(const AssemblyReport& rep) {
-    std::string s = sectionOpen("composition", "SECTION 9", "Assembly composition",
+    std::string s = sectionOpen("composition", "Assembly composition",
         "Four views of the finished contigs. Together they answer two questions that the summary "
         "numbers cannot: is the contiguity concentrated in a few long pieces or spread thin, and "
         "does everything in the assembly look like it came from the same genome.");
@@ -2275,16 +2292,16 @@ std::string sectionComposition(const AssemblyReport& rep) {
     return s;
 }
 
-// ---- 10. outputs
+// ---- outputs
 
 std::string sectionOutputs(const AssemblyReport& rep) {
-    std::string s = sectionOpen("outputs", "SECTION 10", "How to use the outputs",
+    std::string s = sectionOpen("outputs", "How to use the outputs",
         "Four files land in the output directory. They describe the same assembly at different "
         "levels of commitment: the FASTA is the answer, the GFA is the evidence behind it.");
 
     s += "<h4>contigs.fasta</h4><p class=\"note\">The assembly, written longest first. Each header "
          "is <code>NODE_rank_length_L_cov_C</code>, where <code>L</code> is the sequence length and "
-         "<code>C</code> the mean k-mer coverage &mdash; the same coverage plotted in section 9, so "
+         "<code>C</code> the mean k-mer coverage &mdash; the same coverage plotted in the section Contigs, so "
          "you can grep the headers to find candidate plasmids without leaving the shell. Runs of "
          "<code>N</code> are scaffold gaps: order and orientation are supported by the read pairs, "
          "the bases in between are not known.</p>";
@@ -2324,10 +2341,10 @@ std::string sectionOutputs(const AssemblyReport& rep) {
     return s;
 }
 
-// ---- 11. configuration
+// ---- configuration
 
 std::string sectionConfig(const AssemblyReport& rep) {
-    std::string s = sectionOpen("config", "SECTION 11", "Effective configuration",
+    std::string s = sectionOpen("config", "Effective configuration",
         "The settings this run actually used, as recorded in the report.");
 
     s += "<details open><summary>Settings and stages</summary>";
@@ -2371,58 +2388,51 @@ std::string sectionConfig(const AssemblyReport& rep) {
     }
     s += "<p class=\"note\">Tuning knobs that were left at their defaults are not recorded "
          "individually in the report; the mode above determines them, and any explicit override "
-         "would appear on the command line in section 1.</p>";
+         "would appear on the command line in the section Run.</p>";
     s += "</details></section>";
     return s;
 }
 
-// ---- v1.8 optional sections
+// ---- the page's sections in order
 //
-// Two sections exist only when their module produced something: "Evaluation" (the fragment
-// evaluate::run returned, src/evaluate.h) and "Assembly graph" (the fragment
-// report_graph::render returned, src/report_graph.h). They are numbered after the fixed
-// sections, in this order, and each fragment is inserted as it is: the module that wrote it owns
-// its markup. With both off the list is empty and the document is the release's byte for byte.
+// Results first, then how they were made. "Evaluation" and "Self-calibration" exist only when their module produced
+// something (evaluate::run, src/evaluate.h; selfcal, src/selfcal.h); each fragment is inserted as it is, the module that
+// wrote it owns its markup.
 
-struct ExtraSection {
-    std::string id;
-    std::string label;   // table-of-contents entry, "12 Evaluation"
-    std::string html;    // the whole <section>
-};
-
-std::vector<ExtraSection> extraSections(const AssemblyReport& rep) {
-    std::vector<ExtraSection> out;
-    size_t number = sizeof(kSections) / sizeof(kSections[0]);
-    auto add = [&](const char* id, const std::string& title, const std::string& lede,
-                   const std::string& body) {
-        ++number;
-        ExtraSection x;
-        x.id = id;
-        x.label = std::to_string(number) + " " + title;
-        x.html = sectionOpen(id, ("SECTION " + std::to_string(number)).c_str(), title, lede) + body +
-                 "</section>";
-        out.push_back(std::move(x));
-    };
-    if (rep.evaluation.ran && !rep.evaluation.html.empty()) {
-        add("evaluation", "Evaluation",
-            "What the run can say about its own result without a reference: every place where a "
-            "contig crosses a junction of the graph, the read evidence for it, and one integrity "
-            "verdict.",
-            rep.evaluation.html);
-    }
-    if (!rep.selfcalHtml.empty()) {
-        add("selfcal", "Self-calibration",
-            "What the assembler learned about this library's strand behaviour while it assembled, and "
-            "what the strand rules did with it. Real sequence is read from both strands, a systematic "
-            "error from one; the numbers below are fitted from this library's own clear cases.",
-            rep.selfcalHtml);
-    }
-    if (!rep.graphFigureHtml.empty()) {
-        add("graph", "Assembly graph",
-            "The final assembly graph as a picture. Each line is a stretch of sequence the reads "
-            "spell without ambiguity; where lines meet, the reads allow more than one "
-            "continuation.",
-            rep.graphFigureHtml);
+std::vector<Section> allSections(const AssemblyReport& rep, const Verdict& v) {
+    std::vector<Section> out;
+    out.push_back({"assembly", "Assembly", sectionAssembly(rep, v), false});
+    out.push_back({"composition", "Contigs", sectionComposition(rep), false});
+    out.push_back({"quality", "Quality checks", sectionQuality(rep, v), false});
+    if (rep.evaluation.ran && !rep.evaluation.html.empty())
+        out.push_back({"evaluation", "Evaluation",
+                       sectionOpen("evaluation", "Evaluation",
+                                   "What the run can say about its own result without a reference: every place where a "
+                                   "contig crosses a junction of the graph, the read evidence for it, and one integrity "
+                                   "verdict.") + rep.evaluation.html + "</section>",
+                       false});
+    out.push_back({"outputs", "Output files", sectionOutputs(rep), false});
+    out.push_back({"run", "Run", sectionRun(rep), true});
+    out.push_back({"timeline", "Timeline", sectionTimeline(rep), true});
+    out.push_back({"correction", "Correction", sectionCorrection(rep), true});
+    if (!rep.selfcalHtml.empty())
+        out.push_back({"selfcal", "Self-calibration",
+                       sectionOpen("selfcal", "Self-calibration",
+                                   "What the assembler learned about this library's strand behaviour while it assembled, and "
+                                   "what the strand rules did with it. Real sequence is read from both strands, a systematic "
+                                   "error from one; the numbers below are fitted from this library's own clear cases.") +
+                           rep.selfcalHtml + "</section>",
+                       true});
+    out.push_back({"ladder", "k ladder", sectionLadder(rep), true});
+    out.push_back({"simplify", "Simplification", sectionSimplify(rep), true});
+    out.push_back({"resolve", "Repeat resolution", sectionResolve(rep), true});
+    out.push_back({"polish", "Polishing", sectionPolish(rep), true});
+    out.push_back({"config", "Configuration", sectionConfig(rep), true});
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const std::string n = std::to_string(i + 1);
+        const std::size_t at = out[i].html.find(kNumberMark);
+        if (at != std::string::npos) out[i].html.replace(at, std::strlen(kNumberMark), "SECTION " + n);
+        out[i].label = n + " " + out[i].label;
     }
     return out;
 }
@@ -2431,7 +2441,7 @@ std::vector<ExtraSection> extraSections(const AssemblyReport& rep) {
 
 std::string buildDocument(const AssemblyReport& rep) {
     const Verdict v = judge(rep);
-    const std::vector<ExtraSection> extra = extraSections(rep);
+    const std::vector<Section> sections = allSections(rep, v);
 
     std::string s;
     s += "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">";
@@ -2451,28 +2461,16 @@ std::string buildDocument(const AssemblyReport& rep) {
     s += "</div></div></header>";
 
     s += "<nav class=\"toc\" aria-label=\"Sections\"><ol>";
-    for (const Section& sec : kSections) {
-        s += "<li><a href=\"#" + std::string(sec.id) + "\">" + sec.label + "</a></li>";
-    }
-    for (const ExtraSection& x : extra) {
+    for (const Section& x : sections)
         s += "<li><a href=\"#" + x.id + "\">" + x.label + "</a></li>";
-    }
     s += "</ol></nav>";
 
     s += "<main class=\"wrap\">";
-    s += sectionRun(rep, v);
-    s += sectionSummary(rep);
-    s += sectionTimeline(rep);
-    s += sectionCorrection(rep);
-    s += sectionLadder(rep);
-    s += sectionSimplify(rep);
-    s += sectionResolve(rep);
-    s += sectionPolish(rep);
-    s += sectionComposition(rep);
-    s += sectionOutputs(rep);
-    s += sectionConfig(rep);
-    // v1.8 insertion point: the optional Evaluation and Assembly graph sections (none when off).
-    for (const ExtraSection& x : extra) s += x.html;
+    bool made = false;
+    for (const Section& x : sections) {
+        if (x.made && !made) { made = true; s += "<h2 class=\"part\">How it was made</h2>"; }
+        s += x.html;
+    }
     s += "<footer>Generated by tesseract-asm " + htmlEscape(rep.version) +
          " &middot; Giovanni Lorenzin, IOWA-BioTech"
          " &middot; this page is self-contained and makes no network requests.</footer>";

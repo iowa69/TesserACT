@@ -2,6 +2,7 @@
 // plus the counter lines and the report.json "p2" block of R2, R3 and F5. See p2_emit.h.
 #include "p2_emit.h"
 
+#include <iterator>
 #include <algorithm>
 #include <atomic>
 #include <cmath>

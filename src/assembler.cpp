@@ -66,6 +66,7 @@
 #include "tandem_cert.h"
 #include "read_coverage.h"
 #include "report_graph.h"
+#include "report_graph_view.h"
 #include "util.h"
 #include "v18_flags.h"
 #include "version.h"
@@ -3497,6 +3498,13 @@ bool Assembler::run(std::string& error) {
         report_.evaluation = evaluate::run(ev);
         report_.graphFigureHtml = report_graph::render(
             gfaWritten, opt_.outDir, report_.evaluation.ran ? report_.evaluation.highlightSegments : std::vector<std::string>());
+        // 1.9.2 (TESSERACT_GRAPH_VIEW, on): the graph as data, drawn by the browser that opens the report.
+        report_graph_view::Input gv;
+        gv.gfaPath = gfaWritten;
+        gv.names = ev.names;
+        gv.seqs = ev.seqs;
+        if (report_.evaluation.ran) gv.highlight = report_.evaluation.highlightSegments;
+        report_.graphViewHtml = report_graph_view::render(gv);
     }
 
     stats_.contigs = report_.contigs.size();   // == outSeqs.size() unless the 1.5 layout-only view cut scaffolds

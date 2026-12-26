@@ -172,6 +172,8 @@ struct AssemblyReport {
     // as report_graph::render returned it. Empty unless TESSERACT_GRAPH_FIGURE_CMD is set, and
     // then no section is written.
     std::string graphFigureHtml;
+    // 1.9.2: the same section drawn by the browser (src/report_graph_view.h); shown before the figure.
+    std::string graphViewHtml;
 
     // Recomputes the derived summary fields from `contigs`.
     void finalize();

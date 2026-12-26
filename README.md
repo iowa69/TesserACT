@@ -157,8 +157,11 @@ them off and give the beta 1 assembly). The table below was measured with beta 1
 - **Evaluation without a reference** (`--evaluate auto`): every junction a contig crosses is
   tested against the read pairs (spanning pairs, which side of a repeat the reads enter and
   leave on), with one integrity verdict in report.html and report.json. Needs minimap2 or bwa.
-- **Assembly graph picture** in report.html (`--graph-figure auto`) when Plastr with its `draw`
-  command is installed; otherwise the report says so in one line.
+- **Assembly graph picture** in report.html, drawn by the browser that opens it (nothing to
+  install, no network): coloured by depth, by final contig or by GC content, with the contigs
+  named as plasmids shaded and drawn larger than to scale, and buttons to save it as PNG or SVG.
+  `--graph-figure on` also writes graph.svg (needs [Plastr](https://github.com/iowa69/plaster) with
+  its `draw` command and Node.js), `off` leaves the graph out of the report.
 - **Decision ledger** (`--ledger`): decisions.tsv records every graph and join decision with the
   numbers it was taken on.
 
