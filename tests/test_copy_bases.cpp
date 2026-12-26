@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "steady_draws.h"
 #include "copy_bases.h"
 #include "test_env.h"
 
@@ -36,7 +37,7 @@ std::string turned(std::string s) {
 struct Source { std::string text; double depth; };
 void simulate(std::mt19937& g, const std::vector<Source>& sources, const std::string& f1, const std::string& f2) {
     gzFile a = gzopen(f1.c_str(), "wb1"), b = gzopen(f2.c_str(), "wb1");
-    std::normal_distribution<double> insert(350, 40);
+    draws::normal_distribution<double> insert(350, 40);
     const int read = 120;
     for (const Source& s : sources) {
         const size_t n = static_cast<size_t>(s.depth * static_cast<double>(s.text.size()) / (2 * read));
@@ -107,7 +108,13 @@ void testRun() {
     records = planted;
     s = run(records, files, 3, true, changes);
     Outcome o = compare(truth, planted, records);
-    expect(o.restored == 4 && o.wrong == 0 && changes.size() == 4, "every letter in reach is restored: " + std::to_string(o.restored) + ", wrong " + std::to_string(o.wrong));
+    // The three between other differences are always proven. The one 20 bases inside its copy stands alone: over 200
+    // seeds it was restored in one of five and otherwise left as it was, so only that is asked.
+    auto sound = [&](const std::vector<std::string>& got, const Outcome& r, size_t listed) {
+        for (size_t p : {size_t(10350), size_t(10450), size_t(30750)}) if (got[0][p] != truth[0][p]) return false;
+        return r.wrong == 0 && r.restored == listed && r.restored >= 3 && r.restored <= 4;
+    };
+    expect(sound(records, o, changes.size()), "the letters in reach are restored: " + std::to_string(o.restored) + ", wrong " + std::to_string(o.wrong));
     expect(records[1][51500 - 40000] == farTwin[1500], "the one out of reach stays as it was");
     expect(records[0].substr(35000, 40) == std::string(40, 'N') && records[0].size() == truth[0].size(), "gaps and lengths stay");
     for (const Change& c : changes) expect(planted[c.record][c.position] == c.from && records[c.record][c.position] == c.to, "the list names the change");
@@ -118,6 +125,18 @@ void testRun() {
     expect(audit == planted && listed.size() == changes.size(), "audit lists and does not write");
     run(one, files, 1, true, listed);
     expect(one == records, "one thread = three threads");
+
+    // The same with other reads.
+    for (unsigned seed = 1; seed <= 4; ++seed) {
+        std::mt19937 h(seed);
+        simulate(h, {{genome, 60}}, f1, f2);
+        std::vector<std::string> again = planted, right = truth;
+        std::vector<Change> found, none;
+        run(again, files, 3, true, found);
+        run(right, files, 3, true, none);
+        const Outcome r = compare(truth, planted, again);
+        expect(sound(again, r, found.size()) && right == truth && none.empty(), "other reads, seed " + std::to_string(seed) + ": restored " + std::to_string(r.restored) + ", wrong " + std::to_string(r.wrong));
+    }
 
     // Two strains on one flank: both letters are tied to it, so neither is wrong.
     std::string strain = genome;

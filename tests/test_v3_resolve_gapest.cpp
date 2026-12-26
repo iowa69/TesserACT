@@ -12,6 +12,7 @@
 //    pairs, so the fixed estimate must EQUAL the release one: the fix does not change the
 //    estimator. The short bias of that estimator at wide inserts (printed here) is NOT
 //    corrected: an analytic correction regressed on a real library (README).
+#include "steady_draws.h"
 #include "test_v3_resolve_util.h"
 
 #include <algorithm>
@@ -25,12 +26,12 @@ namespace {
 std::vector<Pair> simulate(const std::string& g, size_t nPairs, int L, double mu, double sigma, unsigned seed,
                            int minFrag, int maxFrag) {
     std::mt19937 rng(seed);
-    std::normal_distribution<double> nd(mu, sigma > 0 ? sigma : 1e-9);
+    draws::normal_distribution<double> nd(mu, sigma > 0 ? sigma : 1e-9);
     std::vector<Pair> out;
     while (out.size() < nPairs) {
         const int f = static_cast<int>(std::lround(nd(rng)));
         if (f < minFrag || f > maxFrag || static_cast<size_t>(f) > g.size()) continue;
-        std::uniform_int_distribution<size_t> ud(0, g.size() - static_cast<size_t>(f));
+        draws::uniform_int_distribution<size_t> ud(0, g.size() - static_cast<size_t>(f));
         const size_t s = ud(rng);
         std::string r1 = g.substr(s, static_cast<size_t>(L));
         std::string r2 = rc(g.substr(s + static_cast<size_t>(f) - static_cast<size_t>(L), static_cast<size_t>(L)));

@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "steady_draws.h"
 #include "counter.h"
 #include "test_env.h"
 #include "weak_kmer.h"
@@ -104,7 +105,7 @@ int main() {
     {
         // The bound against simulation: false witnesses land uniformly on the ends of the solid
         // k-mers; count those on vacant ends. The bound must hold in at least 95 % of libraries.
-        std::poisson_distribution<int> falseWitnesses(40);
+        draws::poisson_distribution<int> falseWitnesses(40);
         int held = 0;
         const int libs = 4000;
         const double S = 5000, V = 1000;   // vacant share 0.1: dense enough to see chance joins

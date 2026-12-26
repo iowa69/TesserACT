@@ -22,6 +22,13 @@ jobs:
       - name: Build
         run: make -j"$(nproc)" CXX=${{ matrix.cxx }}
 
+      - name: The same reads as on the other systems
+        run: bash tests/same_everywhere.sh same_${{ matrix.cxx }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: same_${{ matrix.cxx }}
+          path: same_${{ matrix.cxx }}.txt
+
       # All three suites: unit assertions, end-to-end assemblies on synthetic
       # data, and the flag audit. The last one exists because a documented flag
       # that is silently ignored fails nothing at runtime.
@@ -39,8 +46,29 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: make -k -j"$(sysctl -n hw.ncpu)" CXX=clang++   # -k: every error in one go
+      - name: The same reads as on the other systems
+        run: bash tests/same_everywhere.sh same_${{ matrix.os }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: same_${{ matrix.os }}
+          path: same_${{ matrix.os }}.txt
       - name: Test
         run: make -k -j3 check CXX=clang++   # -k: every failure in one go
+
+  # A result may not depend on the computer: the same reads give the same files on Linux and on a Mac.
+  same:
+    needs: [test, macos]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: same_*
+          merge-multiple: true
+      - name: Compare
+        run: |
+          ls same_*.txt; [ "$(ls same_*.txt | wc -l)" = 4 ]
+          bad=0; for f in same_*.txt; do echo "== $f"; diff "same_g++.txt" "$f" && echo "the same as Linux with g++" || bad=1; done; exit $bad
 
   sanitizers:
     runs-on: ubuntu-latest

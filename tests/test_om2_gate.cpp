@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "steady_draws.h"
 #include "om2_fixture.h"
 #include "seqio.h"
 
@@ -26,7 +27,7 @@ const int K = 31;
 std::string writeReads(const std::string& dir, const std::string& genome, double depth, unsigned seed,
                        Library& lib) {
     std::mt19937 g(seed);
-    std::normal_distribution<double> fl(400.0, 40.0);
+    draws::normal_distribution<double> fl(400.0, 40.0);
     const int rl = 100;
     const size_t pairs = static_cast<size_t>(depth * static_cast<double>(genome.size()) / (2.0 * rl));
     lib.r1 = dir + "/r1.fq";

@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "steady_draws.h"
 #include "base_certainty.h"
 #include "emit_post.h"
 #include "test_env.h"
@@ -89,7 +90,7 @@ static void testJudge() {
         bool same = true;
         for (int t = 0; t < 4; ++t) same &= std::abs(e.of(static_cast<size_t>(t)) / sum - p[t] / truth) < 1e-9;
         expect(same, "judge = enumeration, round " + std::to_string(round));
-        std::shuffle(calls.begin(), calls.end(), g);
+        draws::shuffle(calls.begin(), calls.end(), g);
         const Evidence f = judge(calls, c);
         expect(std::abs(oddsAgainst(e, 2) / oddsAgainst(f, 2) - 1) < 1e-9, "order of the calls");
     }
@@ -150,14 +151,14 @@ static void testDecide() {
 
 static void testLearning() {
     std::mt19937 g(2);
-    std::normal_distribution<double> noise(0, 1);
+    draws::normal_distribution<double> noise(0, 1);
     for (const double share : {0.02, 0.1, 0.4}) {
         // log odds of two normal groups 2m apart, unit m: log ratio = 2 m z
         std::vector<double> odds;
         double wrong = 0, expected = 0, sure = 0, sureWrong = 0;
         std::vector<char> truth;
         for (int i = 0; i < 6000; ++i) {
-            const bool w = std::uniform_real_distribution<double>(0, 1)(g) < share;
+            const bool w = draws::uniform_real_distribution<double>(0, 1)(g) < share;
             truth.push_back(w);
             wrong += w;
             odds.push_back(std::exp(2 * 1.5 * (noise(g) + (w ? 1.5 : -1.5))));
@@ -176,7 +177,7 @@ static void testLearning() {
 
     for (const double rate : {0.0, 0.03}) {
         std::vector<KnownStrand> known;
-        std::uniform_real_distribution<double> u(0, 1);
+        draws::uniform_real_distribution<double> u(0, 1);
         Calibration c;
         for (int i = 0; i < 40000; ++i) {
             KnownStrand k;
@@ -273,8 +274,8 @@ struct Weak { size_t molecule, position; int strand; char shown; };   // where o
 
 static void simulate(std::mt19937& g, const std::vector<Molecule>& molecules, const std::vector<Weak>& weak, const std::string& f1, const std::string& f2) {
     gzFile a = gzopen(f1.c_str(), "wb1"), b = gzopen(f2.c_str(), "wb1");
-    std::uniform_real_distribution<double> u(0, 1);
-    std::normal_distribution<double> size(400, 50);
+    draws::uniform_real_distribution<double> u(0, 1);
+    draws::normal_distribution<double> size(400, 50);
     int id = 0;
     for (size_t m = 0; m < molecules.size(); ++m) {
         const std::string& s = molecules[m].seq;

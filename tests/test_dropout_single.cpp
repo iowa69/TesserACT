@@ -16,6 +16,7 @@
 //   chimera-rich library, fold-backs, too little sequence to calibrate, deep and shallow
 //   replicons, threads; the weak bases: no second read, a second read, base qualities, a flank
 //   base the crossing read contradicts.
+#include "steady_draws.h"
 #include "dropout_bridge.h"
 #include "dropout_single.h"
 #include "graph.h"
@@ -81,7 +82,7 @@ ds::Calibration cleanLibrary() {
     c.windowMass = 2000;
     // 4096 control cuts: most are crossed as their windows predict, a few are near-empty.
     std::mt19937 rng(7);
-    std::lognormal_distribution<double> even(std::log(0.9), 0.25);
+    draws::lognormal_distribution<double> even(std::log(0.9), 0.25);
     for (int i = 0; i < 4096; ++i) c.multipliers.push_back(i % 200 == 0 ? 0.05 : even(rng));
     c.crossedControls = 4076;
     c.fragMedian = 380;
@@ -609,7 +610,7 @@ struct Library {
     // Fragments at `depth` over `s`, none touching [holeLo, holeHi).
     void cover(const std::string& s, double depth, size_t holeLo = 0, size_t holeHi = 0) {
         const size_t n = static_cast<size_t>(depth * static_cast<double>(s.size()) / (2.0 * kRead));
-        std::normal_distribution<double> fl(fragMean, fragSd);
+        draws::normal_distribution<double> fl(fragMean, fragSd);
         for (size_t i = 0; i < n; ++i) {
             const size_t len = static_cast<size_t>(std::max<double>(kRead, fl(rng)));
             if (len >= s.size()) continue;
@@ -1410,7 +1411,7 @@ void guardTests() {
             lib.fragSd = 30;
             chromosome(lib);
             const std::string P = randomSeq(20000), Q = randomSeq(20000), t = P + randomSeq(D) + Q;
-            std::normal_distribution<double> fl(700, 30);
+            draws::normal_distribution<double> fl(700, 30);
             for (int i = 0; i < static_cast<int>(20.0 * static_cast<double>(t.size()) / 300); ++i) {
                 const size_t len = static_cast<size_t>(fl(rng)), from = rng() % (t.size() - len);
                 auto bad = [&](size_t a) { return a < 20000 + D + 60 && a + 150 > 20000 - 60; };

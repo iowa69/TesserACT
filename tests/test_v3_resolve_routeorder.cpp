@@ -12,6 +12,7 @@
 //   TESSERACT_FIX_ROUTE_ORDER=1 (or TESSERACT_FIXES=1): identical bits at every -t.
 // Also a direct check of the mechanism on the header: stride-T striped permutations of one
 // span multiset change the bits unless the spans are put in canonical (sorted) order.
+#include "steady_draws.h"
 #include "test_v3_resolve_util.h"
 
 #include <cstring>
@@ -117,7 +118,7 @@ int main() {
         std::vector<ts::detail::RouteTrainingSequence> population;
         std::vector<uint64_t> histogram(1200, 0);
         std::mt19937 rng(5);
-        std::normal_distribution<double> nd(600, 60);
+        draws::normal_distribution<double> nd(600, 60);
         for (int i = 0; i < 200000; ++i) {
             const int f = static_cast<int>(std::lround(nd(rng)));
             if (f > 0 && f < 1200) ++histogram[static_cast<size_t>(f)];

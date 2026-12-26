@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "steady_draws.h"
 #include "assembler.h"
 
 extern char** environ;
@@ -58,7 +59,7 @@ void writeLibrary() {
     const std::string rep = genome.substr(5000, 600);
     genome.replace(20000, 600, rep);
     std::ofstream f1(tmpDir + "/r1.fq"), f2(tmpDir + "/r2.fq");
-    std::uniform_real_distribution<double> U(0, 1);
+    draws::uniform_real_distribution<double> U(0, 1);
     const int L = 150, insert = 400, pairs = 4000;
     int written = 0;
     for (int i = 0; i < pairs; ++i) {

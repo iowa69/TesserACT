@@ -34,6 +34,8 @@
 #include <utility>
 #include <vector>
 
+#include "steady_random.h"
+
 namespace route {
 
 // A limit for a single solve that does not depend on the machine, its load or the number of threads: the work is counted where nearly all
@@ -587,12 +589,12 @@ public:
         hasLoose = !deadGoal.empty();
         // start: random pairings of the exits, random or shortest walks between them
         auto walkTo = [&](int from, int goal, const std::vector<int>& d, bool rnd) { std::vector<int> p{ from }; while (p.back() != goal && p.size() < 80) { std::vector<int> c; int bd = 1 << 20; for (auto& e : suc[p.back()]) if (d[e.to] < (1 << 20) && (!anchor[e.to] || e.to == goal)) bd = std::min(bd, d[e.to]); if (bd >= (1 << 20)) return std::vector<int>(); for (auto& e : suc[p.back()]) if (d[e.to] < (1 << 20) && (!anchor[e.to] || e.to == goal) && (rnd || d[e.to] == bd)) c.push_back(e.to); p.push_back(c[rg() % c.size()]); } if (p.back() != goal) return std::vector<int>(); return p; };
-        int nStart = ports.size() <= 1 ? 12 : 24 + 8 * int(ports.size()); std::vector<State> starts; for (int k = 0; k < nStart; k++) { State few; for (int turn = 0; turn < 6; turn++) { std::vector<int> P = ports; std::shuffle(P.begin(), P.end(), rg); std::vector<char> used(P.size(), 0); State s; bool rnd = k % 3 == 2;
+        int nStart = ports.size() <= 1 ? 12 : 24 + 8 * int(ports.size()); std::vector<State> starts; for (int k = 0; k < nStart; k++) { State few; for (int turn = 0; turn < 6; turn++) { std::vector<int> P = ports; ::ts::steady::shuffle(P, rg); std::vector<char> used(P.size(), 0); State s; bool rnd = k % 3 == 2;
             auto join = [&](int from, bool toE) { std::vector<size_t> o(P.size()); std::iota(o.begin(), o.end(), 0); if (toE) std::stable_sort(o.begin(), o.end(), [&](size_t a, size_t b) { return (P[a] == (E ^ 1)) > (P[b] == (E ^ 1)); }); for (size_t q : o) if (!used[q] && P[q] != from) { int goal = P[q] ^ 1; auto& d = toPort[goal]; if (d[from] >= (1 << 20)) continue; auto w = walkTo(from, goal, d, rnd); if (w.empty()) continue; used[q] = 1; s.push_back(w); return true; }
                 if (!deadGoal.empty()) { size_t z = rg() % deadGoal.size(); for (size_t t = 0; t < deadGoal.size(); t++) { size_t q = (z + t) % deadGoal.size(); if (toDead[q][from] < (1 << 20) && deadGoal[q] != from) { auto w = walkTo(from, deadGoal[q], toDead[q], rnd); if (!w.empty()) { s.push_back(w); return true; } } } } s.push_back({ from }); return true; };
             join(A, k % 2 == 0); for (size_t q = 0; q < P.size(); q++) if (!used[q]) { used[q] = 1; join(P[q], false); }
             if (few.empty() || alone(s) < alone(few)) few = std::move(s); if (k % 4 == 3 || !alone(few)) break; } starts.push_back(std::move(few)); }
-        prepareGuide(); for (int k = 0; k < 10; k++) { State s; std::set<int> used; std::vector<int> P = ports; std::shuffle(P.begin(), P.end(), rg); if (k % 2) { P.erase(std::find(P.begin(), P.end(), E ^ 1)); P.push_back(A); P.insert(P.begin(), E ^ 1); } else P.insert(P.begin(), A);   // from A, from E, in turn
+        prepareGuide(); for (int k = 0; k < 10; k++) { State s; std::set<int> used; std::vector<int> P = ports; ::ts::steady::shuffle(P, rg); if (k % 2) { P.erase(std::find(P.begin(), P.end(), E ^ 1)); P.push_back(A); P.insert(P.begin(), E ^ 1); } else P.insert(P.begin(), A);   // from A, from E, in turn
             for (int n : P) if (!used.count(n)) { std::vector<int> w; for (int t = 0; t < 4; t++) { w = guided(n, rg, 1 + 0.5 * k); if (!w.empty() && !used.count(w.back() ^ 1) && (w.back() ^ 1) != n) break; w.clear(); } used.insert(n); if (w.empty()) w = { n }; else used.insert(w.back() ^ 1); if (w.back() == (A ^ 1)) w = flip(w); if (w[0] == A) s.insert(s.begin(), w); else s.push_back(w); }
             if (!s.empty() && s[0][0] == A) starts.push_back(std::move(s)); } std::rotate(starts.begin(), starts.end() - std::min<size_t>(10, starts.size()), starts.end());
         minAlone = minBlind = 1 << 20; for (auto& s : starts) { minAlone = std::min(minAlone, alone(s)); minBlind = std::min(minBlind, blind(s)); } pLone = std::log(deadGoal.empty() ? opt.pOpenClosed : opt.pOpen); for (auto& s : starts) tryState(std::move(s));

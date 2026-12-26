@@ -17,6 +17,7 @@
 //      a diverged repeat whose copies have their own flanks (nobody spans)    -> refused
 //      two ends of different abundance, thin calibration, flag-off mode       -> nothing joined
 //    with the bridge unitig (overlap shorter than k - 1) and the direct link (longer).
+#include "steady_draws.h"
 #include "tip_overlap.h"
 
 #include <cmath>
@@ -534,7 +535,7 @@ void sample(std::vector<Pair>& pairs, const std::string& genome, double depth, s
     const size_t n = static_cast<size_t>(depth * static_cast<double>(genome.size()) / (2.0 * static_cast<double>(readLen)));
     auto noisy = [&](std::string s) {
         for (char& c : s)
-            if (std::uniform_real_distribution<double>(0, 1)(rng) < error) c = other(c);
+            if (draws::uniform_real_distribution<double>(0, 1)(rng) < error) c = other(c);
         return s;
     };
     for (size_t i = 0; i < n; ++i) {

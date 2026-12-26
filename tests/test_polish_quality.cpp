@@ -1,3 +1,4 @@
+#include "steady_draws.h"
 #include "polish_quality.h"
 #include "test_env.h"
 #include <algorithm>
@@ -78,7 +79,7 @@ int main() {
                 o.base=3-o.base;o.orientation=1-o.orientation;
             }
         }
-        std::shuffle(fragments.begin(),fragments.end(),rng);
+        draws::shuffle(fragments.begin(),fragments.end(),rng);
         for(auto os:fragments) {
             std::reverse(os.begin(),os.end());addFragment(reverse,os.data(),os.size());
             for(auto& o:os){o.base=3-o.base;o.orientation=1-o.orientation;}addFragment(renamed,os.data(),os.size());

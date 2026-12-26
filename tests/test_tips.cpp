@@ -11,6 +11,7 @@
 // 4. tandem arrays (periods 12 to 60) and short dispersed elements at the junction, one molecule copied with
 //    its mates swapped, a short K, reads without qualities.
 // 5. with TESSERACT_SINGLE_GUARD: one fragment supports one join, a bridge on one fragment needs both rules.
+#include "steady_draws.h"
 #include "tip_overlap.h"
 
 #include <cmath>
@@ -148,12 +149,12 @@ void sample(std::vector<Pair>& pairs, const std::string& genome, double depth, u
     std::mt19937 rng(seed);
     const size_t n = static_cast<size_t>(depth * static_cast<double>(genome.size()) / 200.0);
     auto noisy = [&](std::string s) {
-        for (char& c : s) if (std::uniform_real_distribution<double>(0, 1)(rng) < 0.002) c = other(c);
+        for (char& c : s) if (draws::uniform_real_distribution<double>(0, 1)(rng) < 0.002) c = other(c);
         return s;
     };
     for (size_t i = 0; i < n; ++i) {
         const size_t len = 250 + rng() % 101, at = rng() % (genome.size() - len + 1);
-        if (at < holeHi && at + len > holeLo && std::uniform_real_distribution<double>(0, 1)(rng) >= keep) continue;
+        if (at < holeHi && at + len > holeLo && draws::uniform_real_distribution<double>(0, 1)(rng) >= keep) continue;
         const std::string f = genome.substr(at, len);
         std::string a = f.substr(0, 100), b = rc(f).substr(0, 100);
         if (rng() & 1) std::swap(a, b);

@@ -9,6 +9,7 @@
 //    the arms' own depth chimeric joins appear, with it none.
 // 5. The resolver on a chromosome with plasmids at those levels. Every contig must be a piece of a molecule. Flag 0, the
 //    audit, and a library without control junctions give the same contigs as no flag.
+#include "steady_draws.h"
 #include "test_v3_resolve_util.h"
 #include "test_env.h"
 
@@ -56,14 +57,14 @@ void exactMath() {
     std::mt19937 rng(5);
     for (double shape : {4.0, 20.0})
         for (double depth : {0.3, 1.0, 10.0, 100.0}) {
-            std::gamma_distribution<double> rate(shape, 1 / shape);
+            draws::gamma_distribution<double> rate(shape, 1 / shape);
             int over = 0;
             const int draws = 20000;
             const double exposure = 8;   // events per copy of the chromosome's depth
             for (int i = 0; i < draws; ++i) {
                 const double x = depth, y = 1.0;
-                const double n = std::poisson_distribution<int>(exposure * x * rate(rng))(rng);
-                const double m = std::poisson_distribution<int>(exposure * y * rate(rng))(rng);
+                const double n = draws::poisson_distribution<int>(exposure * x * rate(rng))(rng);
+                const double m = draws::poisson_distribution<int>(exposure * y * rate(rng))(rng);
                 over += shareLowerBound({n, exposure, -1}, {{m, exposure, -1}}, cal(shape)) > x / (x + y);
             }
             char what[160];
@@ -82,16 +83,16 @@ void exactMath() {
     expect(worst < 1e-10, "events of all copies: the tail is the negative binomial sum");
 
     std::vector<Control> controls;
-    std::gamma_distribution<double> rate(6.0, 1 / 6.0);
+    draws::gamma_distribution<double> rate(6.0, 1 / 6.0);
     for (int i = 0; i < 4000; ++i) {
         const double mu = 2 + i % 30;
-        controls.push_back({static_cast<double>(std::poisson_distribution<int>(0.7 * mu * rate(rng))(rng)), mu});
+        controls.push_back({static_cast<double>(draws::poisson_distribution<int>(0.7 * mu * rate(rng))(rng)), mu});
     }
     const Calibration c = calibrate(controls);
     expect(c.ready && std::fabs(c.rho - 0.7) < 0.03 && c.shape > 4.5 && c.shape < 8, "calibration recovers rate 0.7 and shape 6");
     controls.resize(kMinControls - 1);
     for (double shape : {4.0, 12.0}) {
-        std::gamma_distribution<double> depth(shape, 1 / shape);
+        draws::gamma_distribution<double> depth(shape, 1 / shape);
         std::vector<std::pair<double, double>> pairs;
         for (int i = 0; i < 4000; ++i) { const double level = 1 + i % 50; pairs.emplace_back(level * depth(rng), level * depth(rng)); }
         const double got = depthShape(pairs);
@@ -187,7 +188,7 @@ void levels() {
     std::printf("a repeat shared with the chromosome, longer than a fragment, 200000 draws per level\n");
     std::mt19937 rng(11);
     const double shape = 8, exposure = 8;
-    std::gamma_distribution<double> rate(shape, 1 / shape);
+    draws::gamma_distribution<double> rate(shape, 1 / shape);
     const Calibration c = cal(shape);
     for (double x : {0.3, 1.0, 3.0, 10.0, 100.0}) {
         int right = 0, wrong = 0;
@@ -195,8 +196,8 @@ void levels() {
         for (int i = 0; i < draws; ++i) {
             double n[2][2];   // [side][0 = M, 1 = chromosome]
             for (auto& side : n) {
-                side[0] = std::poisson_distribution<int>(exposure * x * rate(rng))(rng);
-                side[1] = std::poisson_distribution<int>(exposure * rate(rng))(rng);
+                side[0] = draws::poisson_distribution<int>(exposure * x * rate(rng))(rng);
+                side[1] = draws::poisson_distribution<int>(exposure * rate(rng))(rng);
             }
             int pick[2];
             double share[2];
@@ -227,12 +228,12 @@ void levels() {
 struct Outcome { double joined = 0, chimeric = 0; };
 Outcome dropouts(double drop, double ratio, double level, bool armDepth, int draws, double elsewhere = 0, bool blind = false) {
     std::mt19937 rng(29);
-    std::uniform_real_distribution<double> u(0, 1);
-    std::gamma_distribution<double> local(12, 1 / 12.0), spread(12, 1 / 12.0);
+    draws::uniform_real_distribution<double> u(0, 1);
+    draws::gamma_distribution<double> local(12, 1 / 12.0), spread(12, 1 / 12.0);
     auto events = [&](double mean, bool canDrop = true) {
         double m = mean * local(rng);
         if (canDrop && u(rng) < drop) m *= 0.05 + 0.45 * u(rng);
-        return static_cast<double>(std::poisson_distribution<int>(std::max(1e-9, m))(rng));
+        return static_cast<double>(draws::poisson_distribution<int>(std::max(1e-9, m))(rng));
     };
     Outcome out;
     constexpr int kLibraries = 40;
@@ -438,7 +439,7 @@ Result run(const World& w, const char* flag, const char* odds = nullptr) {
         const std::string s = spell(w, m), twice = s + s;
         const size_t len = 100;
         const double fragments = theta * m.depth * static_cast<double>(s.size()) / (2.0 * (len - kK + 1));
-        std::normal_distribution<double> size(400, 50);
+        draws::normal_distribution<double> size(400, 50);
         std::vector<size_t> dropout, none;   // on the doubled circle
         size_t at = 0;
         for (size_t i = 0; i < m.parts.size(); ++i) {

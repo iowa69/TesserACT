@@ -7,6 +7,7 @@
 //      copies of a repeat, an inverted repeat longer than the molecules, missing partners, a mixed sample; the
 //      limit of work; depth alone never says who belongs to whom;
 //   3. the resolver: nothing laid = the sequences of before; a laid walk stays, also with the joint repeat solver.
+#include "steady_draws.h"
 #include "test_v3_resolve_util.h"
 #include "test_env.h"
 #include "repeat_joint.h"
@@ -124,8 +125,8 @@ struct World {
 
 constexpr int kRead = 150;
 void sequence(const std::string& t, double pairsPerBase, std::mt19937& rng, const std::string& lost, std::vector<Pair>& out) {
-    std::normal_distribution<double> length(430, 60);
-    std::uniform_real_distribution<double> U(0, 1);
+    draws::normal_distribution<double> length(430, 60);
+    draws::uniform_real_distribution<double> U(0, 1);
     const size_t hole = lost.empty() ? std::string::npos : t.find(lost);
     const long n = static_cast<long>(pairsPerBase * static_cast<double>(t.size()));
     for (long i = 0; i < n; ++i) {
@@ -482,8 +483,8 @@ World makeSkips(int length, unsigned seed) {
     }
     w.genome += w.S[kPlaces];
     std::mt19937 rng(seed + 5000);
-    std::normal_distribution<double> N(0, 1), fragment(430, 60);
-    std::uniform_real_distribution<double> U(0, 1);
+    draws::normal_distribution<double> N(0, 1), fragment(430, 60);
+    draws::uniform_real_distribution<double> U(0, 1);
     std::vector<double> depth(w.genome.size(), 1);
     const double keep = std::exp(-1.0 / 40);
     double e = N(rng);

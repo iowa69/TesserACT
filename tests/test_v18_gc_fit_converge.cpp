@@ -15,6 +15,7 @@
 #include <map>
 #include <random>
 
+#include "steady_draws.h"
 #include "resolve_evidence.h"
 #include "test_env.h"
 #include "test_v3_resolve_util.h"
@@ -24,7 +25,7 @@ using namespace v3r;
 namespace {
 
 std::string gcSeq(size_t n, double gc, std::mt19937& rng) {
-    std::uniform_real_distribution<double> u(0.0, 1.0);
+    draws::uniform_real_distribution<double> u(0.0, 1.0);
     std::string s(n, 'A');
     for (char& b : s) {
         const bool strong = u(rng) < gc;
@@ -36,8 +37,8 @@ std::string gcSeq(size_t n, double gc, std::mt19937& rng) {
 
 ts::UnitigGraph graphOf(bool biased, unsigned seed) {
     std::mt19937 rng(seed);
-    std::normal_distribution<double> noise(0.0, biased ? 0.05 : 0.30);
-    std::uniform_real_distribution<double> u(0.0, 1.0);
+    draws::normal_distribution<double> noise(0.0, biased ? 0.05 : 0.30);
+    draws::uniform_real_distribution<double> u(0.0, 1.0);
     ts::UnitigGraph g;
     g.setK(31);
     const double theta = 50.0;

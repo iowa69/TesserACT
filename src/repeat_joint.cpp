@@ -20,6 +20,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "steady_random.h"
+
 namespace ts {
 namespace rjoint {
 
@@ -323,8 +325,8 @@ inline double prior(const Th& t) {
     for (int i = 0; i < P; ++i) { double z = (t[i] - m[i]) / s[i]; l -= .5 * z * z; if (std::abs(z) > 6) return -1e100; }
     double d = t[2] - t[0]; if (d > -.3) l -= 30 * (d + .3) * (d + .3); return l; }
 inline std::vector<Th> learn(const std::vector<Rep>& D, int mx, int steps, std::vector<Th> start, std::mt19937& g) {
-    std::normal_distribution<double> z; std::uniform_real_distribution<double> u;
-    std::vector<int> ord(D.size()), use; std::iota(ord.begin(), ord.end(), 0); std::shuffle(ord.begin(), ord.end(), g); double cost = 0;
+    steady::Normal z;
+    std::vector<int> ord(D.size()), use; std::iota(ord.begin(), ord.end(), 0); steady::shuffle(ord, g); double cost = 0;
     for (int i : ord) { double c = D[i].K * std::pow(2., D[i].K) + 4 * D[i].K * D[i].K; if (cost + c > 4e5 && use.size() >= 30) continue; cost += c; use.push_back(i); }
     Tab T; auto f = [&](const Th& t) { double l = prior(t); if (l < -1e99) return l; table(t, mx, T); for (int i : use) l += pairings(D[i], T, nullptr, 0); return std::isfinite(l) ? l : -1e100; };
     Th best = start[0]; double fb = -1e200; for (auto& t : start) { double v = f(t); if (v > fb) { fb = v; best = t; } }
@@ -334,7 +336,7 @@ inline std::vector<Th> learn(const std::vector<Rep>& D, int mx, int steps, std::
         for (int it = 0; it < n; ++it) {
             if (it % 25 == 0) for (int i = 0; i < P; ++i) for (int j = 0; j <= i; ++j) { double s = C[i][j] + (i == j ? 1e-5 : 0); for (int k = 0; k < j; ++k) s -= A[i][k] * A[j][k]; A[i][j] = i == j ? std::sqrt(std::max(s, 1e-9)) : s / A[j][j]; }
             Th p = t; double e[P]; for (double& x : e) x = z(g); for (int i = 0; i < P; ++i) for (int j = 0; j <= i; ++j) p[i] += sc * A[i][j] * e[j];
-            double fp = f(p), a = std::min(1., std::exp(std::min(0., fp - ft))); if (u(g) < a) { t = p; ft = fp; }
+            double fp = f(p), a = std::min(1., std::exp(std::min(0., fp - ft))); if (steady::uniform(g) < a) { t = p; ft = fp; }
             if (it < burn) { double r = 1 / std::pow(it + 2., .6); sc *= std::exp(r * (a - .27)); double d[P]; for (int i = 0; i < P; ++i) { d[i] = t[i] - mean[i]; mean[i] += r * d[i]; } for (int i = 0; i < P; ++i) for (int j = 0; j < P; ++j) C[i][j] += r * (d[i] * d[j] - C[i][j]); }
             else if ((it - burn) % 10 == 0) keep.push_back(t); } }
     return keep; }

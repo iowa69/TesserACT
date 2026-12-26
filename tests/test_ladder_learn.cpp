@@ -8,6 +8,7 @@
 //    junctions are kept, junctions of two loci at 0.3, 1, 10 and 100 times the depth, of neighbouring copies, across a
 //    deleted stretch, over a stretch hard to read and from one chimeric molecule are not; both strands and any number of threads say the same.
 // 4. Thin data, no qualities: nothing is kept, the gate decides as before. The gate with and without a judge.
+#include "steady_draws.h"
 #include "ladder_learn.h"
 
 #include <algorithm>
@@ -44,7 +45,7 @@ Evidence seen(uint32_t agree, uint32_t contra, uint32_t straddle, uint32_t copy 
 struct Library {
     std::mt19937 rng{7};
     std::vector<std::array<std::string, 4>> reads;   // r1, q1, r2, q2
-    double uniform() { return std::uniform_real_distribution<double>(0, 1)(rng); }
+    double uniform() { return draws::uniform_real_distribution<double>(0, 1)(rng); }
     // One end of a molecule: Q37 with 1 error in 2000; a quarter of the reads fail towards the end, Q12 with 1 in 6 wrong, mostly G.
     std::pair<std::string, std::string> end(const std::string& molecule, size_t length) {
         std::string s = molecule.substr(0, length), q(s.size(), static_cast<char>(33 + 37));
@@ -64,7 +65,7 @@ struct Library {
     void sequence(const std::string& s, double depth) {
         const size_t n = static_cast<size_t>(std::lround(depth * static_cast<double>(s.size()) / 300));
         for (size_t i = 0; i < n; ++i) {
-            const size_t insert = static_cast<size_t>(std::max(160.0, std::normal_distribution<double>(380, 50)(rng)));
+            const size_t insert = static_cast<size_t>(std::max(160.0, draws::normal_distribution<double>(380, 50)(rng)));
             if (s.size() <= insert) continue;
             const size_t at = rng() % (s.size() - insert);
             std::string m = s.substr(at, insert);
@@ -97,7 +98,7 @@ struct Library {
 
 std::string mutate(std::string s, double rate, unsigned seed) {
     std::mt19937 rng(seed);
-    for (char& c : s) if (std::uniform_real_distribution<double>(0, 1)(rng) < rate) c = c == 'A' ? 'C' : c == 'C' ? 'G' : c == 'G' ? 'T' : 'A';
+    for (char& c : s) if (draws::uniform_real_distribution<double>(0, 1)(rng) < rate) c = c == 'A' ? 'C' : c == 'C' ? 'G' : c == 'G' ? 'T' : 'A';
     return s;
 }
 // `left` + word + `right`: a junction over the word, with 150 bases on either side.
@@ -255,7 +256,7 @@ void simulation() {
         const Hard h{dna(700, 200 + n), dna(60, 300 + n), dna(700, 400 + n)};
         const std::string whole = h.left + h.word + dna(100, 500 + n) + h.word + h.right;
         for (int i = 0; i < 230; ++i) {
-            const size_t insert = static_cast<size_t>(std::max(160.0, std::normal_distribution<double>(490, 40)(lib.rng))), at = lib.rng() % (whole.size() - insert);
+            const size_t insert = static_cast<size_t>(std::max(160.0, draws::normal_distribution<double>(490, 40)(lib.rng))), at = lib.rng() % (whole.size() - insert);
             auto enters = [](size_t a) { return a + 150 > 762 && a < 858; };
             if (!enters(at) && !enters(at + insert - 150)) lib.molecule(whole.substr(at, insert));
         }

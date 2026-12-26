@@ -10,6 +10,7 @@
 #include <vector>
 #include <unistd.h>
 
+#include "steady_draws.h"
 #include "gap_posterior.h"
 #include "graph.h"
 #include "seqio.h"
@@ -24,7 +25,7 @@ void check(bool ok, const std::string& what) {
     if (!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", what.c_str()); }
 }
 std::mt19937 rng(20471);
-double unit() { return std::uniform_real_distribution<double>(0, 1)(rng); }
+double unit() { return draws::uniform_real_distribution<double>(0, 1)(rng); }
 std::string bases(size_t n) {
     std::string s(n, 'A');
     for (char& c : s) c = "ACGT"[rng() % 4];
@@ -32,7 +33,7 @@ std::string bases(size_t n) {
 }
 InsertModel normalInserts(double mean, double sd) {
     std::vector<uint64_t> h(5001, 0);
-    std::normal_distribution<double> d(mean, sd);
+    draws::normal_distribution<double> d(mean, sd);
     for (int i = 0; i < 200000; ++i) { const double x = d(rng); if (x >= 80 && x <= 5000) ++h[static_cast<size_t>(x)]; }
     return fitInserts(h);
 }
@@ -184,7 +185,7 @@ int main() {
             u.coverage = depth;
             g.nodes.push_back(u);
             for (size_t i = 0; i < g.nodes.size(); i += 2) g.nodes[i].seq = reverseComplement(g.nodes[i].seq);
-            std::normal_distribution<double> insert(400, 80);
+            draws::normal_distribution<double> insert(400, 80);
             std::vector<Pair> pairs;
             const size_t fragments = static_cast<size_t>(depth * static_cast<double>(genome.size()) / 400);
             // The rest of the library: another replicon at 30x, so that rates can be measured at 0.3x too.

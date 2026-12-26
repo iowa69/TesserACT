@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "steady_draws.h"
 #include "test_env.h"
 #include "thin_cores.h"
 
@@ -28,7 +29,7 @@ std::string rc(const std::string& s) { std::string r(s.rbegin(), s.rend()); for 
 
 // Pairs of 150 b, fragments 400 +- 60; 1 base in 200 wrong; one pair in 500 joins two far places.
 void sequence(const std::string& g, double depth, std::vector<std::string>& out, int fragment = 400) {
-    std::normal_distribution<double> length(fragment, fragment * 0.15);
+    draws::normal_distribution<double> length(fragment, fragment * 0.15);
     const size_t n = static_cast<size_t>(static_cast<double>(g.size()) * depth / 300.0);
     for (size_t i = 0; i < n; ++i) {
         const size_t f = static_cast<size_t>(std::max(151.0, length(rng)));
@@ -274,7 +275,7 @@ int main() {
         const std::string s = randomSeq(60), uA = randomSeq(3000), vA = randomSeq(3000), uB = randomSeq(3000), vB = randomSeq(3000);
         const std::string rep = uA + s + vA + randomSeq(500) + uB + s + vB;
         std::vector<std::string> reads;
-        std::normal_distribution<double> length(140, 30);
+        draws::normal_distribution<double> length(140, 30);
         for (const std::string* g : {&chrom, &rep}) for (size_t i = 0; i < g->size() / 15; ++i) {   // 20x, the adapter left on
             const size_t f = static_cast<size_t>(std::max(60.0, length(rng))), p = rng() % (g->size() - f);
             const std::string m = g->substr(p, f);

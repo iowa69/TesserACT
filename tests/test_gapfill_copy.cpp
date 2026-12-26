@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "steady_draws.h"
 #include "gapfill.h"
 #include "gapfill_copy.h"
 #include "gapfill_thread.h"
@@ -37,7 +38,7 @@ constexpr size_t L = 150;
 // Fragments of 400 +- 60 bases over `g` at `depth` reads per base, 0.3 % errors.
 // Without the fragments that have a read over a base in [holeFrom, holeTo).
 void sample(std::vector<Fragment>& out, const std::string& g, double depth, size_t holeFrom = 0, size_t holeTo = 0) {
-    std::normal_distribution<double> size(400, 60);
+    draws::normal_distribution<double> size(400, 60);
     const int n = static_cast<int>(depth * static_cast<double>(g.size()) / (2 * L));
     auto damaged = [&](std::string s) { for (char& c : s) if (rng() % 1000 < 3) c = other(c); return s; };
     for (int i = 0; i < n; ++i) {
