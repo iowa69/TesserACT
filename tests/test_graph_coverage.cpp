@@ -1,3 +1,4 @@
+#include "steady_draws.h"
 #include "graph_coverage.h"
 #include "test_env.h"
 
@@ -37,7 +38,7 @@ int main(){
         // Every piece is <2k: the estimator must still represent all 5000
         // independent graph bases. Full stored-sequence length is not mass.
         check(ts::graphLengthWeightedMedianCoverage(split)==30,"arbitrary unitig splitting preserves estimate");
-        std::shuffle(split.nodes.begin(),split.nodes.end(),random);
+        draws::shuffle(split.nodes.begin(),split.nodes.end(),random);
         check(ts::graphLengthWeightedMedianCoverage(split)==30,"node-order invariant");
     }
     ts::UnitigGraph fragmented;fragmented.setK(127);
@@ -80,7 +81,7 @@ int main(){
             add(split,remaining,original.second);
         }
         check(ts::graphEligibleLengthWeightedMedianCoverage(split)==30,"eligible-preserving splits leave conditional median unchanged");
-        std::shuffle(split.nodes.begin(),split.nodes.end(),random);
+        draws::shuffle(split.nodes.begin(),split.nodes.end(),random);
         check(ts::graphEligibleLengthWeightedMedianCoverage(split)==30,"conditional estimator is node-order invariant");
     }
     check(ts::graphEligibleLengthWeightedMedianCoverage(equal)==10,"eligible weighted half-mass tie uses lower median");

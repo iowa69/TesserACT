@@ -10,6 +10,7 @@
 #include <map>
 #include <random>
 
+#include "steady_draws.h"
 #include "join_odds.h"
 #include "test_env.h"
 #include "test_v18_wpr_fixtures.h"
@@ -170,20 +171,20 @@ void levelTests() {
     std::mt19937_64 rng(11);
     const int W = 640;
     const auto h = bell(320, 80, 700);
-    std::normal_distribution<double> length(320, 80);
-    std::uniform_real_distribution<double> U(0, 1);
+    draws::normal_distribution<double> length(320, 80);
+    draws::uniform_real_distribution<double> U(0, 1);
     for (const double depth : {0.3, 1.0, 10.0, 100.0}) {
         // The rest of the library is a 5 Mb chromosome at 60x; a chimeric mate falls on 1 read in 5000.
         const double readsAll = 5e6 * 60 / 150, falseRate = 2.0 / (5000.0 * readsAll);
         const double deep = 0.45 * readsAll * readsAll;
         long right = 0, wrong = 0, real = 0;
         for (int rep = 0; rep < 12; ++rep) {
-            const long long decoys = std::poisson_distribution<long long>(falseRate * deep)(rng);
+            const long long decoys = draws::poisson_distribution<long long>(falseRate * deep)(rng);
             const jo::Calibration c = jo::calibrate(h, 10, W, decoys, decoys, decoys / 50, deep);
             const int P = 100;
             std::vector<std::vector<int>> reach(P);
             for (auto& v : reach) {
-                const int n = std::poisson_distribution<int>(depth * W / 300.0)(rng);
+                const int n = draws::poisson_distribution<int>(depth * W / 300.0)(rng);
                 for (int i = 0; i < n; ++i) v.push_back(1 + static_cast<int>(U(rng) * W));
             }
             std::map<std::pair<int, int>, std::vector<int>> links;
@@ -198,7 +199,7 @@ void levelTests() {
             for (int i = 0; i < P; ++i)
                 for (int j = i + 1; j < P; ++j) {
                     const double mu = falseRate * static_cast<double>(reach[static_cast<size_t>(i)].size() * reach[static_cast<size_t>(j)].size());
-                    const int n = mu > 0 ? std::poisson_distribution<int>(mu)(rng) : 0;
+                    const int n = mu > 0 ? draws::poisson_distribution<int>(mu)(rng) : 0;
                     for (int q = 0; q < n; ++q) links[{i, j}].push_back(2 + static_cast<int>(U(rng) * W));
                 }
             std::vector<double> total(P, 0.0), ratio;

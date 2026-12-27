@@ -21,6 +21,7 @@
 #include "seqio.h"
 #include "tandem_cert.h"
 #include "util.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace tipov {
@@ -897,7 +898,7 @@ RepeatContent addDecoys(const UnitigGraph& g, int W, int maxL, std::vector<Layou
             forEachWord(g.nodes[u].seq, [&](uint64_t key, bool fwd, size_t p) {
                 if ((mix64(key) & 3) == 0) words.push_back({key, u, static_cast<uint32_t>(p), fwd});   // one in four: a repeat of 60 bases holds 30
             });
-    std::sort(words.begin(), words.end(), [](const Word& a, const Word& b) { return std::tie(a.key, a.u, a.pos) < std::tie(b.key, b.u, b.pos); });
+    ::steady::sort(words.begin(), words.end(), [](const Word& a, const Word& b) { return std::tie(a.key, a.u, a.pos) < std::tie(b.key, b.u, b.pos); });
     std::map<std::tuple<uint32_t, uint32_t, bool, long>, std::vector<std::pair<long, long>>> tried;   // stretches seen on each diagonal
     size_t made = 0;
     for (size_t i = 0; i < words.size();) {
@@ -1126,7 +1127,7 @@ std::vector<Candidate> findCandidates(const UnitigGraph& g, int maxOverlap) {
             }
         }
     }
-    std::sort(out.begin(), out.end(), [](const Candidate& x, const Candidate& y) {
+    ::steady::sort(out.begin(), out.end(), [](const Candidate& x, const Candidate& y) {
         if (x.ua != y.ua) return x.ua < y.ua;
         if (x.ea != y.ea) return x.ea < y.ea;
         if (x.ub != y.ub) return x.ub < y.ub;
@@ -1358,7 +1359,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
                     }
                 }
                 if (hits.empty()) continue;
-                std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+                ::steady::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
                     if (a.layout != b.layout) return a.layout < b.layout;
                     if (a.strand != b.strand) return a.strand < b.strand;
                     return a.dx < b.dx;
@@ -1464,7 +1465,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
         }
     }
     // Deterministic whatever the thread count.
-    std::sort(placed.begin(), placed.end(), [](const Placed& a, const Placed& b) {
+    ::steady::sort(placed.begin(), placed.end(), [](const Placed& a, const Placed& b) {
         if (a.layout != b.layout) return a.layout < b.layout;
         if (a.pairId != b.pairId) return a.pairId < b.pairId;
         return a.read < b.read;
@@ -1479,7 +1480,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
     // The pileup of a differing position counts fragments, not reads: two mates that both cover
     // it are one molecule read twice (one count where they agree, none where they do not), and
     // fragments with the same two ends and strand are one molecule copied (as for the votes).
-    std::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) {
+    ::steady::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) {
         if (a.layout != b.layout) return a.layout < b.layout;
         if (a.pairId != b.pairId) return a.pairId < b.pairId;
         return std::tie(a.strand, a.start) < std::tie(b.strand, b.start);
@@ -1551,7 +1552,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
     // chimera, a mate of another copy). Fewer than kMinControls spans: every span is taken.
     int spanMedian = 0;
     {
-        std::sort(spans.begin(), spans.end());
+        ::steady::sort(spans.begin(), spans.end());
         st.spans = spans.size();
         if (spans.size() >= static_cast<size_t>(kMinControls)) {
             const size_t cut = static_cast<size_t>(std::floor(kFitP * static_cast<double>(spans.size())));
@@ -1703,7 +1704,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
             held[p.layout] += 1;
             if (p.read < pairedTotal) on.push_back({p.pairId, layouts[p.layout].node, p.layout});
         }
-        std::sort(on.begin(), on.end(), [](const On& a, const On& b) { return std::tie(a.pairId, a.layout) < std::tie(b.pairId, b.layout); });
+        ::steady::sort(on.begin(), on.end(), [](const On& a, const On& b) { return std::tie(a.pairId, a.layout) < std::tie(b.pairId, b.layout); });
         double pairs = 0, apart = 0, windows = 0, bases = 0;
         for (size_t a = 0; a < on.size();) {
             size_t b = a;
@@ -1727,7 +1728,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
             ++li;   // disjoint pairs
         }
         if (dev.size() >= static_cast<size_t>(kMinControls)) {
-            std::sort(dev.begin(), dev.end());
+            ::steady::sort(dev.begin(), dev.end());
             const double sd = 1.4826 * dev[dev.size() / 2];
             st.depthSd = std::sqrt(std::max(0.0, (sd * sd - sampling / static_cast<double>(dev.size())) / 2.0));
         }

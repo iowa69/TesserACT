@@ -25,6 +25,7 @@
 #include "tip_overlap.h"
 #include "util.h"
 #include "v18_flags.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -748,7 +749,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
             };
             // The placement most of the anchors give: (first of them, how many); v is sorted.
             auto bestPlace = [&](std::vector<THit>& v) {
-                std::sort(v.begin(), v.end(), byPlace);
+                ::steady::sort(v.begin(), v.end(), byPlace);
                 size_t bestLo = 0, bestN = 0;
                 for (size_t a = 0; a < v.size();) {
                     size_t b = a;
@@ -985,7 +986,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                 for (size_t x = 0; !anyStd && x < hits.size(); ++x) anyStd = hits[x].end < nStd;
                 if (anyStd) ++localHit[static_cast<size_t>(tid)];
                 if (hits.size() < 2 && !sl) continue;
-                std::sort(hits.begin(), hits.end(), [](const Hit& x, const Hit& y) {
+                ::steady::sort(hits.begin(), hits.end(), [](const Hit& x, const Hit& y) {
                     if (x.end != y.end) return x.end < y.end;
                     if (x.enter != y.enter) return x.enter < y.enter;
                     return x.pos < y.pos;
@@ -1156,7 +1157,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
     }
     sampleRss();
     // Deterministic whatever the thread count.
-    std::sort(noms.begin(), noms.end(), [](const Nom& x, const Nom& y) {
+    ::steady::sort(noms.begin(), noms.end(), [](const Nom& x, const Nom& y) {
         if (x.a != y.a) return x.a < y.a;
         if (x.b != y.b) return x.b < y.b;
         return x.read < y.read;
@@ -1439,7 +1440,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
             cal.meanReadLen = cal.reads > 0 ? bases / cal.reads : 0;
         }
         // Fragments anchored in each terminal window.
-        std::sort(win.begin(), win.end());
+        ::steady::sort(win.begin(), win.end());
         win.erase(std::unique(win.begin(), win.end()), win.end());
         std::vector<uint32_t> winOf(ends.size(), 0);
         for (const auto& x : win) ++winOf[x.first];
@@ -1467,8 +1468,8 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                 }
                 cal.depthPairs[level] = static_cast<int>(dev.size());
                 if (dev.empty()) continue;
-                std::sort(dev.begin(), dev.end());
-                std::sort(counting.begin(), counting.end());
+                ::steady::sort(dev.begin(), dev.end());
+                ::steady::sort(counting.begin(), counting.end());
                 const double sampling = counting[counting.size() / 2];
                 const double sd = 1.4826 * dev[dev.size() / 2];   // robust sd of the log ratio
                 const double var = (sd * sd - sampling) / 2.0;
@@ -1589,10 +1590,10 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                     }
                 }
             }
-            std::sort(outward.begin(), outward.end());
+            ::steady::sort(outward.begin(), outward.end());
             auto byEnd = [](const PairRec& x, const PairRec& y) { return x.end != y.end ? x.end < y.end : x.pairId < y.pairId; };
-            std::sort(leaving.begin(), leaving.end(), byEnd);
-            std::sort(entering.begin(), entering.end(), byEnd);
+            ::steady::sort(leaving.begin(), leaving.end(), byEnd);
+            ::steady::sort(entering.begin(), entering.end(), byEnd);
         }
         auto pairsOf = [](const std::vector<PairRec>& v, uint32_t end) {
             auto lo = std::lower_bound(v.begin(), v.end(), end, [](const PairRec& x, uint32_t e) { return x.end < e; });
@@ -1614,7 +1615,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
         // shows a few by chance (errors that repeat, minor variants): entryNull is how many of at
         // least the same share of the local depth the stretches of the OTHER ends lead one to expect
         // between the tip and that place. The place reported is the one hardest to explain by chance.
-        std::sort(entries.begin(), entries.end(), [](const EntryRec& x, const EntryRec& y) {
+        ::steady::sort(entries.begin(), entries.end(), [](const EntryRec& x, const EntryRec& y) {
             if (x.end != y.end) return x.end < y.end;
             if (x.at != y.at) return x.at < y.at;
             return x.read < y.read;
@@ -1736,7 +1737,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
         };
 
         // Control cuts: crossing fragments of each cut, and the false nominations between cuts.
-        std::sort(cnoms.begin(), cnoms.end(), byEndsThenRead);
+        ::steady::sort(cnoms.begin(), cnoms.end(), byEndsThenRead);
         const std::vector<SGroup> cgroups = groupOf(cnoms);
         std::vector<uint32_t> cross(cix.cuts, 0);
         std::vector<size_t> crossAt(cix.cuts, ~size_t{0});   // a crossing nomination of the cut
@@ -1844,7 +1845,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                     if (winOf[i] > 0) w.push_back(winOf[i]);
                     expectedFalse += dsingle::falseNominations(cal, static_cast<double>(winOf[i]), static_cast<double>(ends[i].len)) / 2.0;
                 }
-                std::sort(w.begin(), w.end());
+                ::steady::sort(w.begin(), w.end());
                 if (!w.empty()) thinWindow = static_cast<double>(w[w.size() / 2]);
             }
             for (size_t lo : falseOnce) {
@@ -1883,14 +1884,14 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
         std::vector<Nom> all = noms;
         for (Nom& n : xnoms) all.push_back(std::move(n));
         std::vector<Nom>().swap(xnoms);
-        std::sort(all.begin(), all.end(), byEndsThenRead);
+        ::steady::sort(all.begin(), all.end(), byEndsThenRead);
         const std::vector<SGroup> sgroups = groupOf(all);
         std::vector<uint32_t> partners(nReal, 0);
         for (const SGroup& gr : sgroups) {
             ++partners[all[gr.lo].a];
             if (all[gr.lo].b != all[gr.lo].a) ++partners[all[gr.lo].b];
         }
-        std::sort(over.begin(), over.end(), [](const OverRec& x, const OverRec& y) {
+        ::steady::sort(over.begin(), over.end(), [](const OverRec& x, const OverRec& y) {
             if (x.end != y.end) return x.end < y.end;
             return x.read < y.read;
         });
@@ -2519,7 +2520,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                 return o;
             };
             auto comp = [](char c) { return codeBase(3 - baseCode(c)); };
-            std::sort(tipReads.begin(), tipReads.end(), [](const TipRead& x, const TipRead& y) {
+            ::steady::sort(tipReads.begin(), tipReads.end(), [](const TipRead& x, const TipRead& y) {
                 return std::tie(x.end, x.read, x.tip, x.reversed) < std::tie(y.end, y.read, y.tip, y.reversed);
             });
             std::vector<size_t> tipAt(static_cast<size_t>(nReal) + 1, 0);
@@ -2678,7 +2679,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                 for (size_t i = 0; i < tnoms.size(); ++i) { tnoms[i].elsewhere = elsewhere[i]; repeated += elsewhere[i]; }
             }
             auto order = [](const Nom& x, const Nom& y) { return std::tie(x.a, x.b, x.read, x.g, y.elsewhere, y.held) < std::tie(y.a, y.b, y.read, y.g, x.elsewhere, x.held); };   // seen from both ends: the doubtful one stays
-            std::sort(tnoms.begin(), tnoms.end(), order);
+            ::steady::sort(tnoms.begin(), tnoms.end(), order);
             tnoms.erase(std::unique(tnoms.begin(), tnoms.end(), [](const Nom& x, const Nom& y) {
                             return x.a == y.a && x.b == y.b && x.read == y.read && x.g == y.g; }), tnoms.end());
             // Partners: every end either scan pairs it with.
@@ -2832,7 +2833,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                     }
                 }
                 for (auto& kv : byFragment) {   // two mates on one column are one molecule: the surer base speaks
-                    std::sort(kv.second.begin(), kv.second.end(), [](const auto& x, const auto& y) {
+                    ::steady::sort(kv.second.begin(), kv.second.end(), [](const auto& x, const auto& y) {
                         return std::make_tuple(std::get<0>(x), std::get<2>(x), std::get<1>(x)) < std::make_tuple(std::get<0>(y), std::get<2>(y), std::get<1>(y)); });
                     size_t last = ~size_t{0};
                     for (const auto& w : kv.second) {

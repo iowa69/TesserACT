@@ -6,6 +6,7 @@
 //   3. the whole stage on read files: 1 and 5 threads, log only, files that do not exist;
 //   4. the bases a join wrote, judged once more: a wrong one is N, a right one stays, a wrong stretch is not written.
 // Whatever is joined must stand in the genome base by base; everything else must stay open.
+#include "steady_draws.h"
 #include "test_v3_resolve_util.h"
 #include "test_env.h"
 #include "one_place.h"
@@ -33,7 +34,7 @@ struct Reads {
 // Pairs of 2 x 150 bases, `depth` fold, one base in 300 wrong and known as doubtful. Molecules 330 +- 40.
 void sequence(Reads& r, const std::string& genome, double depth, unsigned seed, bool circle = false) {
     std::mt19937 rng(seed);
-    std::normal_distribution<double> length(330, 40);
+    draws::normal_distribution<double> length(330, 40);
     const std::string g = circle ? genome + genome.substr(0, 1000) : genome;
     const size_t n = static_cast<size_t>(depth * static_cast<double>(genome.size()) / 300);
     for (size_t i = 0; i < n; ++i) {

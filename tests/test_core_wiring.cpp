@@ -5,6 +5,7 @@
 #include <random>
 #include <set>
 
+#include "steady_draws.h"
 #include "core_wiring.h"
 #include "test_env.h"
 #include "test_v18_wpr_fixtures.h"
@@ -23,8 +24,8 @@ void expect(bool ok, const std::string& what) {
     if (!ok) { ++failed; std::printf("FAIL %s\n", what.c_str()); }
 }
 std::mt19937 rng(11);
-double poisson(double m) { return m > 0 ? std::poisson_distribution<int>(m)(rng) : 0; }
-double gammaRate(double shape) { return std::gamma_distribution<double>(shape, 1.0 / shape)(rng); }
+double poisson(double m) { return m > 0 ? draws::poisson_distribution<int>(m)(rng) : 0; }
+double gammaRate(double shape) { return draws::gamma_distribution<double>(shape, 1.0 / shape)(rng); }
 
 Calibration calibrated(double rate = 1.0, double rho = 20.0, int windows = 200) {
     Calibration c;
@@ -105,7 +106,7 @@ void simulatedErrorRate() {
             const bool simple = it % 2 == 0;
             std::vector<int> p(static_cast<size_t>(n));
             for (int i = 0; i < n; ++i) p[static_cast<size_t>(i)] = i;
-            std::shuffle(p.begin(), p.end(), rng);
+            draws::shuffle(p.begin(), p.end(), rng);
             for (int i = 0; i < n; ++i) t[static_cast<size_t>(i * n + p[static_cast<size_t>(i)])] = 1;
             if (!simple) for (int x = 0; x < 2; ++x) ++t[rng() % t.size()];
             Evidence e = square(n, std::vector<double>(t.size(), 0), m);
@@ -163,7 +164,7 @@ struct Genome {
     static void sample(std::vector<wpr::Pair>& out, const std::string& s, double kmerDepth) {
         const size_t read = 150;
         const double pairs = kmerDepth * static_cast<double>(s.size()) / (2.0 * (read - k + 1));
-        std::normal_distribution<double> ins(420, 70);
+        draws::normal_distribution<double> ins(420, 70);
         for (int i = 0, n = static_cast<int>(poisson(pairs)); i < n; ++i) {
             const size_t f = static_cast<size_t>(std::max(160.0, ins(rng)));
             wpr::fragment(out, s, rng() % (s.size() - f), f, read);
@@ -293,7 +294,7 @@ void longFragmentsAndThreads() {
     G.longer = Genome::dna(300000, 7);
     G.g.nodes[8].seq = G.longer;
     std::vector<wpr::Pair> p;
-    std::normal_distribution<double> ins(2500, 200);
+    draws::normal_distribution<double> ins(2500, 200);
     for (const std::string* s : {&G.copy1, &G.copy2, &G.longer})
         for (int i = 0, n = static_cast<int>(60.0 * static_cast<double>(s->size()) / 148); i < n; ++i) {
             const size_t f = static_cast<size_t>(std::max(160.0, ins(rng)));

@@ -1,6 +1,7 @@
 #include "seqio.h"
 #include "polish_quality.h"
 #include "defaults.h"
+#include "steady_sort.h"
 
 #include <zlib.h>
 
@@ -823,7 +824,7 @@ void SequenceStore::rememberInput() {
 
 void SequenceStore::sortReplaced() {
     // In place: the order of change is part of the key. Only the first change of a position is kept.
-    std::sort(replacedBases_.begin(), replacedBases_.end(), [](const Replaced& a, const Replaced& b) {
+    ::steady::sort(replacedBases_.begin(), replacedBases_.end(), [](const Replaced& a, const Replaced& b) {
         return a.at != b.at ? a.at < b.at : a.change < b.change; });
     replacedBases_.erase(std::unique(replacedBases_.begin(), replacedBases_.end(),
                                      [](const Replaced& a, const Replaced& b) { return a.at == b.at; }), replacedBases_.end());
@@ -892,7 +893,7 @@ std::vector<MateSeed> uniqueMateSeeds(const std::vector<int>& codes) {
         word = ((word << 2) | static_cast<uint64_t>(codes[i])) & seedMask;
         if (++valid >= seedLength) seeds.emplace_back(word, i + 1 - seedLength);
     }
-    std::sort(seeds.begin(), seeds.end());
+    ::steady::sort(seeds.begin(), seeds.end());
     size_t kept = 0;
     for (size_t i = 0; i < seeds.size();) {
         size_t j = i + 1;
@@ -911,7 +912,7 @@ MateRescueStats rescueMateOverlaps(SequenceStore& reads,
     MateRescueStats stats;
     if (!reads.paired() || maskedReadIds.empty()) return stats;
     std::vector<uint32_t> eligible = maskedReadIds;
-    std::sort(eligible.begin(), eligible.end());
+    ::steady::sort(eligible.begin(), eligible.end());
     eligible.erase(std::unique(eligible.begin(), eligible.end()), eligible.end());
     std::vector<int> a, b;
     size_t previousPair = SIZE_MAX;
@@ -947,7 +948,7 @@ MateRescueStats rescueMateOverlaps(SequenceStore& reads,
             ++ia;
             ++ib;
         }
-        std::sort(offsets.begin(), offsets.end());
+        ::steady::sort(offsets.begin(), offsets.end());
         offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
         if (offsets.size() > 32) { ++stats.ambiguousOverlaps; continue; }
         int chosen = -1, plausible = 0;

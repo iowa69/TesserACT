@@ -8,6 +8,7 @@
 
 #include "graph.h"
 #include "seqio.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace tandem {
@@ -228,9 +229,9 @@ void calibrateSpan(const SpanLibrary& lib, double scale, double alpha, int minJo
         s.freeGain.push_back(freeGain(y, z, ae, core));
         s.freeGainWithoutLoudest.push_back(freeGainWithoutLoudest(y, ae, core));
     }
-    std::sort(s.freeGain.begin(), s.freeGain.end());
-    std::sort(s.freeGainWithoutLoudest.begin(), s.freeGainWithoutLoudest.end());
-    std::sort(wrong.begin(), wrong.end(), [](double a, double b) { return a > b; });
+    ::steady::sort(s.freeGain.begin(), s.freeGain.end());
+    ::steady::sort(s.freeGainWithoutLoudest.begin(), s.freeGainWithoutLoudest.end());
+    ::steady::sort(wrong.begin(), wrong.end(), [](double a, double b) { return a > b; });
     const double worst = wrong[std::min(wrong.size() - 1, static_cast<size_t>(alpha * static_cast<double>(wrong.size())))];
     const double bar = std::log((1.0 - alpha) / alpha);
     s.weight = worst > bar ? bar / worst : 1.0;
@@ -390,7 +391,7 @@ SpanLibrary collectSpans(const UnitigGraph& g, const SequenceStore& reads, const
         placed += l.placed;
         stray += l.stray;
     }
-    for (auto* v : {&all, &joins}) { std::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
+    for (auto* v : {&all, &joins}) { ::steady::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
     for (const auto& x : all) {
         PairSpan& s = spans[static_cast<size_t>(x[0])];
         if (x[1] >= kSpanSeed && x[2] >= kSpanSeed && x[1] <= s.maxA && x[2] <= s.maxE) s.ae.push_back({x[1], x[2]});

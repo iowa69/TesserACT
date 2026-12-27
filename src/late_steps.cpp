@@ -1,0 +1,150 @@
+// See late_steps.h.
+#include "late_steps.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <iterator>
+#include <set>
+#include <tuple>
+
+#include "envflags.h"
+#include "label_depth.h"
+#include "records_copy.h"
+#include "second_layer.h"
+#include "short_pieces.h"
+#include "steady_sort.h"
+
+namespace ts {
+namespace late {
+
+Modes modes() { return {mosaic::mode(), secondlayer::mode(), static_cast<int>(env::integer("TESSERACT_RING_PROOF", 0))}; }
+
+double shown(double depth) {
+    char text[64];
+    std::snprintf(text, sizeof(text), "%.4f", depth);
+    return std::strtod(text, nullptr);
+}
+
+UnitigGraph shown(const UnitigGraph& g, const LabelDepth* label) {
+    UnitigGraph s;
+    s.setK(g.k());
+    s.nodes = g.nodes;
+    for (Unitig& n : s.nodes) {
+        if (n.deleted) { n = Unitig(); n.deleted = true; continue; }
+        n.coverage = shown(label ? (*label)(n.seq, n.coverage) : n.coverage);
+        for (std::vector<Link>& side : n.ends) {
+            side.erase(std::remove_if(side.begin(), side.end(), [&](const Link& l) { return g.nodes[l.to].deleted; }), side.end());
+            ::steady::sort(side.begin(), side.end(), [](const Link& a, const Link& b) { return std::tie(a.to, a.toEnd) < std::tie(b.to, b.toEnd); });
+        }
+    }
+    return s;
+}
+
+namespace {
+
+void asShown(RecordsCopy& c, const LabelDepth* label) {
+    const auto printed = [&](const std::string& s, double depth) { return shown(label ? (*label)(s, depth) : depth); };
+    for (EmitPiece& p : c.pieces) p.cov = printed(p.seq, p.cov);
+    for (size_t s = 0; s < c.scaffolds.size(); ++s) c.covs[s] = printed(c.scaffolds[s], c.covs[s]);
+    // base_certainty.tsv has no row for a base that stays without a doubt.
+    c.uncertain.erase(std::remove_if(c.uncertain.begin(), c.uncertain.end(), [](const certainty::Site& y) {
+        return y.action == certainty::Action::Keep || y.action == certainty::Action::Mixed;
+    }), c.uncertain.end());
+    // Nor does it say more of a base that no read shows than its letter, or call the first and the last letter of a contig masked.
+    std::set<std::pair<size_t, size_t>> ends;
+    for (const EmitPiece& p : c.pieces) {
+        if (p.drop || p.seq.empty()) continue;
+        const size_t a = p.objBegin + p.cutFrontSeq.size();
+        ends.insert({p.scaffold, a});
+        ends.insert({p.scaffold, a + p.seq.size() - 1});
+    }
+    for (certainty::Site& y : c.uncertain) {
+        if (y.action == certainty::Action::Unseen) y.best = y.written;
+        else if (y.action == certainty::Action::Mask && ends.count({y.record, y.position})) y.action = certainty::Action::Doubt;
+    }
+}
+
+std::vector<std::string> textsOf(const oneplace::Records& r, const std::vector<Piece>& behind) {
+    std::vector<std::string> t = oneplace::written(r).texts;
+    for (const Piece& p : behind) t.push_back(p.text);
+    return t;
+}
+
+std::vector<uint64_t> wordsOf(const std::vector<std::string>& texts) {
+    std::vector<uint64_t> w;
+    for (const std::string& t : texts) shortpieces::eachWord(t, [&](uint64_t x) { w.push_back(x); }, [] {});
+    ::steady::sort(w.begin(), w.end());
+    w.erase(std::unique(w.begin(), w.end()), w.end());
+    return w;
+}
+
+// A contig that got the letters of its own copy no longer shows those of the other one. Where that copy stands in no other record, a segment of
+// the graph that is too short for one still has it. Segments that show nothing of what was lost are not asked: where a contig differs from them,
+// it was corrected on purpose.
+void addLost(std::vector<Piece>& pieces, const std::vector<std::string>& before, const oneplace::Records& r, size_t least) {
+    if (!r.graph) return;
+    std::vector<uint64_t> lost;
+    {
+        const std::vector<uint64_t> had = wordsOf(before), has = wordsOf(textsOf(r, pieces));
+        std::set_difference(had.begin(), had.end(), has.begin(), has.end(), std::back_inserter(lost));
+    }
+    if (lost.empty()) return;
+    for (const Unitig& n : r.graph->nodes) {
+        if (n.deleted || n.seq.size() >= least) continue;
+        bool shows = false;
+        shortpieces::eachWord(n.seq, [&](uint64_t x) { shows = shows || std::binary_search(lost.begin(), lost.end(), x); }, [] {});
+        if (shows) pieces.push_back({n.seq, n.coverage});
+    }
+}
+
+// Those of the short pieces that still show something new.
+void keepNeeded(std::vector<Piece>& pieces, const oneplace::Records& r) {
+    std::vector<std::string> texts;
+    for (const Piece& p : pieces) texts.push_back(p.text);
+    std::vector<Piece> now;
+    for (const size_t i : shortpieces::missing(oneplace::written(r).texts, texts, {})) now.push_back(pieces[i]);
+    pieces.swap(now);
+}
+
+}  // namespace
+
+Done run(Task& t, const Modes& m) {
+    Done d;
+    d.opened.mode = m.mosaic;
+    d.layer.mode = m.layer;
+    if (!m.any()) return d;
+    RecordsCopy now(*t.records);
+    oneplace::Applied rows = *t.placed;
+    std::vector<Piece> behind = *t.behind;
+    asShown(now, t.label);
+    UnitigGraph graph;
+    if (t.records->graph) { graph = shown(*t.records->graph, t.label); now.rec.graph = &graph; }
+
+    if (m.mosaic && !t.pairs) { d.opened.idle = "library guard"; std::fprintf(stderr, "[mosaic] mode=%d idle=library guard\n", m.mosaic); }
+    if (m.layer && !t.pairs) { d.layer.idle = "library guard"; std::fprintf(stderr, "[second-layer] mode=%d idle=library guard\n", m.layer); }
+    if (m.mosaic && t.pairs) {
+        const std::vector<std::string> had = textsOf(now.rec, behind);
+        d.opened = mosaic::open(now.rec, rows, t.libraries, t.threads, m.mosaic, t.least);
+        if (d.opened.rewritten && t.pieces) addLost(behind, had, now.rec, t.least);
+        if (d.opened.wrote()) keepNeeded(behind, now.rec);
+    }
+    if (m.layer && t.pairs) {
+        std::vector<std::string> texts;
+        for (const Piece& p : behind) texts.push_back(p.text);
+        d.layer = secondlayer::run(now.rec, texts, t.libraries, t.threads, m.layer, rows);
+        if (d.layer.wrote()) keepNeeded(behind, now.rec);
+    }
+    if (m.ring && now.rec.recordStage) {
+        const size_t back = p2::takeBackCircles(now.pieces, now.tags, *now.rec.recordStage, m.ring == 1);
+        if (m.ring == 1) d.circles = back;
+    }
+    if (!d.wrote()) return d;
+    now.moveTo(*t.records);
+    std::swap(*t.placed, rows);
+    t.behind->swap(behind);
+    return d;
+}
+
+}  // namespace late
+}  // namespace ts

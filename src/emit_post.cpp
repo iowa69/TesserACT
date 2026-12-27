@@ -14,6 +14,7 @@
 
 #include "envflags.h"
 #include "kmer.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -72,7 +73,7 @@ std::vector<Dovetail> findTerminalDovetails(const std::vector<std::string>& seqs
             }
         }
     }
-    std::sort(out.begin(), out.end(), [](const Dovetail& x, const Dovetail& y) {
+    ::steady::sort(out.begin(), out.end(), [](const Dovetail& x, const Dovetail& y) {
         if (x.len != y.len) return x.len > y.len;      // longest first: it decides the end
         if (x.a != y.a) return x.a < y.a;
         if (x.b != y.b) return x.b < y.b;
@@ -142,7 +143,7 @@ std::vector<char> markContained(const std::vector<std::string>& seqs,
     if (seqs.size() <= 1) return contained;
     std::vector<size_t> byLen(seqs.size());
     for (size_t i = 0; i < byLen.size(); ++i) byLen[i] = i;
-    std::sort(byLen.begin(), byLen.end(), [&](size_t a, size_t b) {
+    ::steady::sort(byLen.begin(), byLen.end(), [&](size_t a, size_t b) {
         if (seqs[a].size() != seqs[b].size()) return seqs[a].size() > seqs[b].size();
         return seqs[a] < seqs[b];          // total order, so the result is reproducible
     });
@@ -449,7 +450,7 @@ TrimStats trimTerminalOverlaps(std::vector<std::string>& seqs, const TrimConfig&
         for (const Dovetail& d : dv) baseCut[baselineVictim(d, seqs, oneVictim)] = 1;
         std::vector<size_t> ends;
         for (const auto& kv : adj) ends.push_back(kv.first);
-        std::sort(ends.begin(), ends.end());
+        ::steady::sort(ends.begin(), ends.end());
         std::unordered_map<size_t, int> colour;
         struct Comp { std::vector<size_t> side[2]; bool bip = true; };
         std::vector<Comp> comps;
@@ -468,8 +469,8 @@ TrimStats trimTerminalOverlaps(std::vector<std::string>& seqs, const TrimConfig&
                     else if (it->second == colour[e]) c.bip = false;
                 }
             }
-            std::sort(c.side[0].begin(), c.side[0].end());
-            std::sort(c.side[1].begin(), c.side[1].end());
+            ::steady::sort(c.side[0].begin(), c.side[0].end());
+            ::steady::sort(c.side[1].begin(), c.side[1].end());
             comps.push_back(std::move(c));
         }
         st.components = comps.size();
@@ -1086,7 +1087,7 @@ void computeContigStats(const std::vector<std::string>& records,
         rep.contigTotal += l;
         rep.contigLargest = std::max(rep.contigLargest, l);
     }
-    std::sort(lens.begin(), lens.end(), std::greater<size_t>());
+    ::steady::sort(lens.begin(), lens.end(), std::greater<size_t>());
     size_t acc = 0;
     rep.contigN50 = 0;
     for (size_t l : lens) {

@@ -1,4 +1,5 @@
 #include "p2_kmer.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 
@@ -47,7 +48,7 @@ size_t FixedCountTable::slotOfH(uint64_t canon, uint64_t h) const {
 }
 
 void FixedCountTable::freeze(bool filter) {
-    std::sort(pending_.begin(), pending_.end());
+    ::steady::sort(pending_.begin(), pending_.end());
     pending_.erase(std::unique(pending_.begin(), pending_.end()), pending_.end());
     size_t cap = 16;
     while (cap < pending_.size() * 2 + 16) cap <<= 1;

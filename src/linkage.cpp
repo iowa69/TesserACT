@@ -1,4 +1,5 @@
 #include "linkage.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <cmath>
@@ -110,7 +111,7 @@ void LinkageCounter::count(const SequenceStore& reads, int threads, int minHits)
             if (hits.empty()) continue;
             present.clear();
             for (const auto& h : hits) if (h.second >= static_cast<uint32_t>(minHits)) present.push_back(h.first);
-            std::sort(present.begin(), present.end());
+            ::steady::sort(present.begin(), present.end());
             for (size_t a = 0; a < present.size(); ++a) {
                 ++L.single[present[a]];
                 for (size_t b = a + 1; b < present.size(); ++b) ++L.pair[pairKey(present[a], present[b])];

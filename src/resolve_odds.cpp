@@ -18,6 +18,7 @@
 #include "copy_test.h"
 #include "join_odds.h"
 #include "resolve.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -112,7 +113,7 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
     }
     // Copies of one fragment (same two starts) are one observation.
     const auto key = [](const PairLink& l) { return std::make_tuple(l.a, l.b, l.x, l.y); };
-    std::sort(links.begin(), links.end(), [&](const PairLink& p, const PairLink& q) { return key(p) < key(q); });
+    ::steady::sort(links.begin(), links.end(), [&](const PairLink& p, const PairLink& q) { return key(p) < key(q); });
     links.erase(std::unique(links.begin(), links.end(), [&](const PairLink& p, const PairLink& q) { return key(p) == key(q); }), links.end());
 
     // Decoys: at least one read lies too deep in its own chain for any join of the two ends to explain it.
@@ -187,7 +188,7 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
         e.minAnchor = kMap_;
         const double ratio = joinodds::likelihoodRatio(e, cal);
         // The gap as the release estimates it: the mean fragment less the median of the bases seen.
-        std::sort(e.spans.begin(), e.spans.end());
+        ::steady::sort(e.spans.begin(), e.spans.end());
         int gap = std::max(e.minGap, static_cast<int>(insert_.mean) - e.spans[e.spans.size() / 2]), overlap = 0;
         if (joinodds::accept(ratio / static_cast<double>(liveEnds)))   // the rest is not joined whatever its rivals
             overlap = joinodds::provenOverlap(e, cal, tails[kv.first.first], reverseComplement(tails[kv.first.second]), accident);
@@ -207,7 +208,7 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
     for (Rated& r : rated)
         r.posterior = joinodds::posteriorOdds(r.ratio, std::max(0.0, total[r.a] - r.ratio), std::max(0.0, total[r.b] - r.ratio),
                                               static_cast<double>(liveEnds));
-    std::sort(rated.begin(), rated.end(), [](const Rated& p, const Rated& q) {
+    ::steady::sort(rated.begin(), rated.end(), [](const Rated& p, const Rated& q) {
         return p.posterior != q.posterior ? p.posterior > q.posterior : std::make_pair(p.a, p.b) < std::make_pair(q.a, q.b);
     });
 

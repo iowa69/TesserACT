@@ -9,6 +9,7 @@
 #include <sstream>
 
 #include "kmer.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace om2 {
@@ -160,7 +161,7 @@ std::vector<SiteChoice> allocateSite(const SiteInput& s, const AllocParams& p, A
             const double top = *std::max_element(L.prior.begin(), L.prior.end());
             order.emplace_back(-top, i);
         }
-        std::sort(order.begin(), order.end());
+        ::steady::sort(order.begin(), order.end());
         for (const auto& oi : order) {
             const size_t i = oi.second;
             const SiteLocus& L = s.loci[i];

@@ -2,6 +2,7 @@
 #include <set>
 #include "assembler.h"
 #include "thin_cores.h"
+#include "late_steps.h"
 #include "defaults.h"
 #include "polish_quality.h"
 
@@ -66,9 +67,11 @@
 #include "tandem_cert.h"
 #include "read_coverage.h"
 #include "report_graph.h"
+#include "report_graph_view.h"
 #include "util.h"
 #include "v18_flags.h"
 #include "version.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -235,7 +238,7 @@ size_t Assembler::rescueLadderContigs(const std::vector<std::string>& reserve,
     std::vector<const std::string*> order;
     order.reserve(reserve.size());
     for (const std::string& s : reserve) order.push_back(&s);
-    std::sort(order.begin(), order.end(),
+    ::steady::sort(order.begin(), order.end(),
               [](const std::string* a, const std::string* b) { return a->size() > b->size(); });
 
     size_t added = 0;
@@ -471,7 +474,7 @@ std::set<std::pair<uint64_t, uint64_t>> nominateOverTipIndex(
         std::vector<uint32_t> nodesSorted;
         nodesSorted.reserve(tipOf.size());
         for (const auto& kv : tipOf) nodesSorted.push_back(static_cast<uint32_t>(kv.first >> 1));
-        std::sort(nodesSorted.begin(), nodesSorted.end());
+        ::steady::sort(nodesSorted.begin(), nodesSorted.end());
         nodesSorted.erase(std::unique(nodesSorted.begin(), nodesSorted.end()), nodesSorted.end());
         for (uint32_t u : nodesSorted) {
             const std::string& seq = g.nodes[u].seq;
@@ -2565,7 +2568,7 @@ bool Assembler::run(std::string& error) {
         std::vector<std::pair<size_t, uint32_t>> byBases;   // (-bases, old group)
         byBases.reserve(groupBases.size());
         for (const auto& kv : groupBases) byBases.emplace_back(kv.second, kv.first);
-        std::sort(byBases.begin(), byBases.end(), [](const auto& a, const auto& b) {
+        ::steady::sort(byBases.begin(), byBases.end(), [](const auto& a, const auto& b) {
             if (a.first != b.first) return a.first > b.first;
             return a.second < b.second;   // total order; unordered_map iteration is not one
         });
@@ -2609,7 +2612,7 @@ bool Assembler::run(std::string& error) {
 
     std::vector<size_t> order(seqs.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    ::steady::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         const size_t ba = blockOf(a), bb = blockOf(b);
         if (ba != bb) return ba < bb;
         const int pa = phaseOf(a), pb = phaseOf(b);
@@ -2923,7 +2926,8 @@ bool Assembler::run(std::string& error) {
         return true;
     };
     const int onePlace = oneplace::mode(), endSolver = endstage::mode();
-    const bool scaffoldsLater = p2cfg.recordStage() || onePlace == 1 || endSolver == 1;   // all three edit records
+    const late::Modes lateModes = late::modes();
+    const bool scaffoldsLater = p2cfg.recordStage() || onePlace == 1 || endSolver == 1 || lateModes.any();   // all of them edit records
     if (gapBasesTotal > 0 && !scaffoldsLater) {
         if (!writeScaffoldFiles()) return false;
     }
@@ -3041,13 +3045,68 @@ bool Assembler::run(std::string& error) {
     std::fprintf(stderr, "%s\n", p2::formatSpikeinCounters(p2cfg, p2res.st).c_str());
 
     // TESSERACT_END_SOLVER (end_stage.h) and TESSERACT_ONE_PLACE (one_place.h): the last joining steps, on the contigs as
-    // they would be written now. Every table below is made from the records they leave.
+    // they would be written now. Behind them the late steps (late_steps.h) ask the finished contigs once more. Every table below is
+    // made from the records they leave.
     oneplace::Applied placed;
-    if ((onePlace != 0 || endSolver != 0) && !splitSeqs.empty()) {
-        if (report_.resolve.libGuard.fired) {                  // no call from the pairs of such a library
+    late::Done late;
+    // The depths of the records are those of the graph; the late steps leave them as they are printed.
+    const auto printedDepthOf = [&](const std::string& seq, double depth) { return late.wrote() ? depth : labelDepth_(seq, depth); };
+    // Bases that only the graph shows: short pieces of repeats behind the contigs (short_pieces.h). They are records of
+    // contigs.fasta alone; the scaffolds, the tables and the contig statistics describe the contigs before them. With
+    // --min-contig the user has said how short a record may be, so nothing shorter is written.
+    std::vector<std::string> shortSeqs;
+    std::vector<double> shortCov;
+    const bool shortPieces = env::integer("TESSERACT_SHORT_PIECES", 0) == 1 && opt_.minContigLen == 0;
+    const auto walkedSegments = [&] {             // segments that a contig walks through
+        std::vector<char> walked(graph.nodes.size(), 0);
+        for (const GfaPath& w : outPathOf)
+            for (const uint64_t o : w.oriented) if ((o >> 1) < walked.size()) walked[o >> 1] = 1;
+        return walked;
+    };
+    const auto pickShort = [&](const std::vector<std::string>& shown, const std::vector<char>& walked) {     // which of shortSeqs to write
+        std::vector<char> inWalk;
+        shortSeqs.clear();
+        shortCov.clear();
+        for (size_t u = 0; u < graph.nodes.size(); ++u) {
+            const Unitig& n = graph.nodes[u];
+            if (n.deleted || n.seq.size() >= minLen) continue;
+            if (u < thinDna.foreign.size() && thinDna.foreign[u]) continue;   // the thin organism's
+            shortSeqs.push_back(n.seq);
+            shortCov.push_back(n.coverage);
+            inWalk.push_back(walked[u]);
+        }
+        return shortpieces::missing(shown, shortSeqs, inWalk);
+    };
+    // The late steps can take minutes. Whoever stops the program there finds the letters of the contigs as they were, short pieces too; the file
+    // goes when contigs.fasta is written. Circles are checked by the late steps, so no name says "circular" yet.
+    const std::string firstLayerPath = opt_.outDir + "/contigs.first_layer.fasta";
+    const auto keepFirstLayer = [&](std::vector<std::string> texts, const std::vector<late::Piece>& behind) {
+        std::vector<std::string> names;
+        for (const EmitPiece& p : pieces) {
+            if (p.drop) continue;
+            std::string tag = p.tag;
+            const size_t circle = tag.find("_circular");
+            if (circle != std::string::npos) tag.erase(circle, 9);
+            char name[256];
+            std::snprintf(name, sizeof(name), "NODE_%zu_length_%zu_cov_%.4f%s", names.size() + 1, p.seq.size(), labelDepth_(p.seq, p.cov), tag.c_str());
+            names.emplace_back(name);
+        }
+        for (const late::Piece& p : behind) {
+            texts.push_back(p.text);
+            names.push_back("NODE_" + std::to_string(names.size() + 1) + "_length_" + std::to_string(p.text.size()) + "_short");
+        }
+        std::string why;
+        if (names.size() != texts.size() || !writeFasta(firstLayerPath, texts, names, 80, why)) std::fprintf(stderr, "[late] the contigs before the late steps are not on disk: %s\n", why.c_str());
+        else std::fprintf(stderr, "[late] the contigs before the late steps (circles not named yet) are in %s until these are done\n", firstLayerPath.c_str());
+    };
+    std::vector<late::Piece> behind;  // the short pieces, as chosen before the late steps
+    if ((onePlace != 0 || endSolver != 0 || lateModes.any()) && !splitSeqs.empty()) {
+        const bool pairs = !report_.resolve.libGuard.fired;    // no call from the pairs of such a library
+        if (!pairs) {
             if (endSolver != 0) std::fprintf(stderr, "[end-solver] mode=%d idle=library guard\n", endSolver);
             if (onePlace != 0) std::fprintf(stderr, "[one-place] mode=%d idle=library guard\n", onePlace);
-        } else {
+        }
+        {
             std::vector<certainty::Library> files;
             for (const Library& lib : opt_.libraries) files.push_back({lib.r1, lib.r2, lib.interleaved});
             oneplace::Records rec;
@@ -3063,10 +3122,34 @@ bool Assembler::run(std::string& error) {
             rec.uncertain = &uncertain;
             rec.judged = &judgedSeqs;
             rec.graph = &graph;
-            placed = endSolver ? endstage::run(rec, files, opt_.threads, endSolver, onePlace) : oneplace::run(rec, files, opt_.threads, onePlace);
+            if (pairs && endSolver) placed = endstage::run(rec, files, opt_.threads, endSolver, onePlace);
+            else if (pairs && onePlace) placed = oneplace::run(rec, files, opt_.threads, onePlace);
+            if (lateModes.any()) {
+                const std::vector<std::string> shown = oneplace::written(rec).texts;
+                if (shortPieces)
+                    for (const size_t i : pickShort(shown, walkedSegments()))
+                        behind.push_back({shortSeqs[i], late::shown(labelDepth_(shortSeqs[i], shortCov[i]))});
+                keepFirstLayer(shown, behind);
+                late::Task task;
+                task.records = &rec;
+                task.placed = &placed;
+                task.behind = &behind;
+                task.pieces = shortPieces;
+                task.label = &labelDepth_;
+                task.libraries = files;
+                task.threads = opt_.threads;
+                task.least = minLen;
+                task.pairs = pairs;
+                late = late::run(task, lateModes);
+                report_.mosaicJson = mosaic::json(late.opened);
+                report_.mosaicHtml = mosaic::html(late.opened);
+                report_.secondLayerJson = secondlayer::json(late.layer);
+                report_.secondLayerHtml = secondlayer::html(late.layer);
+                report_.secondLayerLinks = late.layer.links;
+            }
         }
     }
-    if (placed.joins + placed.links > 0) {
+    if (placed.joins + placed.links > 0 || late.wrote()) {
         live.clear();
         splitSeqs.clear();
         for (size_t i = 0; i < pieces.size(); ++i) if (!pieces[i].drop) { live.push_back(i); splitSeqs.push_back(pieces[i].seq); }
@@ -3076,7 +3159,7 @@ bool Assembler::run(std::string& error) {
         gapBasesTotal = 0;
         for (size_t s = 0; s < outSeqs.size(); ++s) {
             char name[224];
-            const double printedDepth = labelDepth_(outSeqs[s], outCovs[s]);
+            const double printedDepth = printedDepthOf(outSeqs[s], outCovs[s]);
             std::snprintf(name, sizeof(name), "NODE_%zu_length_%zu_cov_%.4f%s", s + 1, outSeqs[s].size(), printedDepth, outTags[s].c_str());
             outNames.emplace_back(name);
             ContigRecord rec;
@@ -3109,44 +3192,33 @@ bool Assembler::run(std::string& error) {
         EmitPiece& p = pieces[live[j]];
         char nm[256];
         std::snprintf(nm, sizeof(nm), "NODE_%zu_length_%zu_cov_%.4f%s",
-                      j + 1, p.seq.size(), labelDepth_(p.seq, p.cov), p.tag.c_str());
+                      j + 1, p.seq.size(), printedDepthOf(p.seq, p.cov), p.tag.c_str());
         p.name = nm;
         splitNames.emplace_back(nm);
     }
     // fix 17: the contig statistics describe the records contigs.fasta holds.
     computeContigStats(splitSeqs, outSeqs, report_);
+    if (lateModes.layer) secondlayer::toLedger(late.layer, pieces, finalK);
 
-    // Bases that only the graph shows: short pieces of repeats behind the contigs (short_pieces.h). They are records of
-    // contigs.fasta alone; the scaffolds, the tables and the contig statistics describe the contigs before them. Chosen
-    // here because the self-check has to know what the file holds. With --min-contig the user has said how short a
-    // record may be, so nothing shorter is written.
-    std::vector<std::string> shortSeqs;
-    std::vector<double> shortCov;
+    // The short pieces are chosen here because the self-check has to know what the file holds.
     std::vector<size_t> pick;
-    if (env::integer("TESSERACT_SHORT_PIECES", 0) == 1 && opt_.minContigLen == 0) {
-        std::vector<char> walked(graph.nodes.size(), 0);
-        for (const GfaPath& w : outPathOf)
-            for (const uint64_t o : w.oriented) if ((o >> 1) < walked.size()) walked[o >> 1] = 1;
-        std::vector<char> inWalk;
-        for (size_t u = 0; u < graph.nodes.size(); ++u) {
-            const Unitig& n = graph.nodes[u];
-            if (n.deleted || n.seq.size() >= minLen) continue;
-            if (u < thinDna.foreign.size() && thinDna.foreign[u]) continue;   // the thin organism's
-            shortSeqs.push_back(n.seq);
-            shortCov.push_back(n.coverage);
-            inWalk.push_back(walked[u]);
-        }
+    if (shortPieces) {
         // The solver for ends leaves a letter open where the reads hold two versions of a repeat. The file shows N there:
         // a piece that holds one of them is not shown by the letter that stands under the N.
         std::vector<std::string> shown;
-        if (endSolver == 1) {
+        if (endSolver == 1 || late.wrote()) {
             shown = splitSeqs;
             for (size_t j = 0; j < live.size(); ++j) {
                 const EmitPiece& p = pieces[live[j]];
                 certainty::applyMask(shown[j], splitNames[j], judgedSeqs, uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), nullptr);
             }
         }
-        pick = shortpieces::missing(endSolver == 1 ? shown : splitSeqs, shortSeqs, inWalk);
+        if (late.wrote()) {                       // the late steps have chosen them
+            shortSeqs.clear();
+            shortCov.clear();
+            for (const late::Piece& p : behind) { shortSeqs.push_back(p.text); shortCov.push_back(p.depth); }
+            pick = shortpieces::missing(shown, shortSeqs, {});
+        } else pick = pickShort(shown.empty() ? splitSeqs : shown, walkedSegments());
     }
     // Phase 2 emit-B (default off): ends.tsv and lower-case unsupported tips, k-mer self-QA and the
     // detection report, from one pass over the raw read files. Runs on the records exactly as they
@@ -3158,6 +3230,15 @@ bool Assembler::run(std::string& error) {
         p2::EmitBRecords pr;
         pr.outDir = opt_.outDir;
         pr.seqs = &splitSeqs;
+        // Where the second layer leaves a letter open, the records hold a placeholder: nobody should look for it in the reads.
+        std::vector<std::string> audited;
+        std::vector<size_t> recordOf(pieces.size(), 0);
+        for (size_t j = 0; j < live.size(); ++j) recordOf[live[j]] = j;
+        if (!late.layer.blanks.empty()) {
+            audited = splitSeqs;
+            for (const secondlayer::Letter& t : late.layer.blanks) audited[recordOf[t.piece]][t.at] = 'N';
+            pr.seqs = &audited;
+        }
         pr.names = &splitNames;
         for (const size_t i : pick) pr.shortPieces.push_back(shortSeqs[i]);
         for (size_t j : live) pr.covs.push_back(pieces[j].cov);
@@ -3170,6 +3251,8 @@ bool Assembler::run(std::string& error) {
             if (!y.outLeft.empty()) { pr.stretches.push_back(y.outLeft); pr.stretches.push_back(y.outRight); }
         if (!pr.stretches.empty()) pr.stretchTips = &rawTips;
         p2Replaced = p2::runEmitBRecords(pr, p2state, p2Written);
+        if (p2Replaced)   // back to the letters of the records; the mask below writes the N
+            for (const secondlayer::Letter& t : late.layer.blanks) p2Written[recordOf[t.piece]][t.at] = splitSeqs[recordOf[t.piece]][t.at];
         size_t at = 0;
         for (dsingle::Junction& y : singleJunctions)
             if (!y.outLeft.empty() && at + 1 < rawTips.size()) {
@@ -3234,12 +3317,13 @@ bool Assembler::run(std::string& error) {
         for (size_t i = 0; i < pick.size(); ++i) {
             const std::string& q = shortSeqs[pick[i]];
             bases += q.size();
-            fine = std::fprintf(f, ">NODE_%zu_length_%zu_cov_%.4f_short\n", splitNames.size() + i + 1, q.size(), labelDepth_(q, shortCov[pick[i]])) > 0 && fine;
+            fine = std::fprintf(f, ">NODE_%zu_length_%zu_cov_%.4f_short\n", splitNames.size() + i + 1, q.size(), printedDepthOf(q, shortCov[pick[i]])) > 0 && fine;
             for (size_t at = 0; at < q.size(); at += 80) fine = std::fprintf(f, "%s\n", q.substr(at, 80).c_str()) > 0 && fine;
         }
         if (std::fclose(f) != 0 || !fine) { error = "cannot write " + contigPath; return false; }
         std::fprintf(stderr, "[short-pieces] considered=%zu written=%zu bases=%zu\n", shortSeqs.size(), pick.size(), bases);
     }
+    if (lateModes.any()) std::remove(firstLayerPath.c_str());
     for (const std::string& line : p2::formatCircleLr(p2res, pieces)) std::fprintf(stderr, "%s\n", line.c_str());
     if (p2cfg.recordStage()) {
         std::string p2err;
@@ -3497,6 +3581,13 @@ bool Assembler::run(std::string& error) {
         report_.evaluation = evaluate::run(ev);
         report_.graphFigureHtml = report_graph::render(
             gfaWritten, opt_.outDir, report_.evaluation.ran ? report_.evaluation.highlightSegments : std::vector<std::string>());
+        // 1.9.2 (TESSERACT_GRAPH_VIEW, on): the graph as data, drawn by the browser that opens the report.
+        report_graph_view::Input gv;
+        gv.gfaPath = gfaWritten;
+        gv.names = ev.names;
+        gv.seqs = ev.seqs;
+        if (report_.evaluation.ran) gv.highlight = report_.evaluation.highlightSegments;
+        report_.graphViewHtml = report_graph_view::render(gv);
     }
 
     stats_.contigs = report_.contigs.size();   // == outSeqs.size() unless the 1.5 layout-only view cut scaffolds
@@ -3553,7 +3644,7 @@ void AssemblyReport::finalize() {
     std::vector<size_t> lens;
     lens.reserve(contigs.size());
     for (const ContigRecord& c : contigs) lens.push_back(c.length);
-    std::sort(lens.begin(), lens.end(), std::greater<size_t>());
+    ::steady::sort(lens.begin(), lens.end(), std::greater<size_t>());
     size_t acc = 0;
     n50 = n90 = l50 = 0;
     for (size_t i = 0; i < lens.size(); ++i) {

@@ -13,6 +13,7 @@
 #include <unordered_map>
 
 #include "p2_json.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace p2 {
@@ -52,7 +53,7 @@ inline bool readKmer(const SequenceStore& rs, size_t r, uint32_t p, uint64_t& fw
 
 double lengthWeightedMedian(std::vector<std::pair<double, size_t>> v) {
     if (v.empty()) return 0;
-    std::sort(v.begin(), v.end());
+    ::steady::sort(v.begin(), v.end());
     double tot = 0;
     for (const auto& x : v) tot += static_cast<double>(x.second);
     double acc = 0;
@@ -71,7 +72,7 @@ std::string endName(const std::vector<std::string>& names, size_t rec, int end, 
 
 double medianOf(std::vector<uint32_t> v) {
     if (v.empty()) return 0;
-    std::sort(v.begin(), v.end());
+    ::steady::sort(v.begin(), v.end());
     const size_t n = v.size();
     if (n % 2) return v[n / 2];
     return (static_cast<double>(v[n / 2 - 1]) + static_cast<double>(v[n / 2])) / 2.0;
@@ -395,7 +396,7 @@ void EndsAudit::computeStructure() {
             tot.pairs += a.pairs;
             readRows_.insert(readRows_.end(), a.pool.begin(), a.pool.end());
         }
-        std::sort(readRows_.begin(), readRows_.end());
+        ::steady::sort(readRows_.begin(), readRows_.end());
         readRows_.erase(std::unique(readRows_.begin(), readRows_.end()), readRows_.end());
         rowPool_.assign(rows_.size(), std::vector<uint64_t>());
         poolBits_.assign((nreads + 63) / 64, 0);
@@ -415,7 +416,7 @@ void EndsAudit::computeStructure() {
             r.matesOtherEnd = tot.otherEnd[E];
             r.selfWrap = tot.selfWrap[E];
             std::vector<std::pair<size_t, uint32_t>> p = part[E];
-            std::sort(p.begin(), p.end(), [&](const auto& a, const auto& b) {
+            ::steady::sort(p.begin(), p.end(), [&](const auto& a, const auto& b) {
                 if (a.first != b.first) return a.first > b.first;
                 return a.second < b.second;
             });
@@ -541,7 +542,7 @@ void EndsAudit::finishTips(const FixedCountTable& raw, const std::string& poolSo
     std::vector<double>& use = d5.empty() ? dall : d5;
     double g = 0;
     if (!use.empty()) {
-        std::sort(use.begin(), use.end());
+        ::steady::sort(use.begin(), use.end());
         const size_t n = use.size();
         g = n % 2 ? use[n / 2] : (use[n / 2 - 1] + use[n / 2]) / 2.0;
     }

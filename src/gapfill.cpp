@@ -26,6 +26,7 @@
 #include "util.h"
 #include "v18_flags.h"
 #include "weak_kmer.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -106,7 +107,21 @@ struct Walker {
     // unexplored. The walk returns at exactly the release points; this only records it.
     bool truncated = false;
 
-    void walk(Kmer cur, std::string& out, uint16_t weakest) {
+    // One base of the path being tried: its continuations, and which of them is being followed.
+    // The path lies in a vector, not on the stack of the thread. A level of a function that calls
+    // itself took 416 bytes, and a thread has 512 KiB on a Mac: a gap of 1,300 bases ended the run.
+    struct Cand { int base; uint16_t count; };
+    struct Level {
+        Kmer cur;
+        Cand cands[4];
+        int nc = 0;
+        int i = 0;
+        uint16_t weakest = 0;
+        bool below = false;   // cands[i] is the last base of `out`, and what follows it has been tried
+    };
+    std::vector<Level> levels{};
+
+    void enter(const Kmer& cur, uint16_t weakest) {
         if (solutions.size() >= kMaxSolutions) return;
         if (expansions > kMaxExpansions) { truncated = true; return; }
         ++expansions;
@@ -114,28 +129,45 @@ struct Walker {
         // Candidate next bases, strongest first: a real continuation is
         // normally the deepest one, so the best answer is found early and the
         // rest of the search only has to weigh what else could fit.
-        struct Cand { int base; uint16_t count; };
-        Cand cands[4];
-        int nc = 0;
+        Level l;
+        l.cur = cur;
+        l.weakest = weakest;
         for (int b = 0; b < 4; ++b) {
-            const Kmer nxt = pushBack(cur, b, k);
-            const uint16_t c = local.at(nxt, k);
-            if (c >= minCount) cands[nc++] = {b, c};
+            const uint16_t c = local.at(pushBack(cur, b, k), k);
+            if (c >= minCount) l.cands[l.nc++] = {b, c};
         }
         // Insertion sort by hand: with at most four candidates std::sort's
         // threshold machinery costs more than the sort, and it makes GCC's
         // bounds analysis complain about a fixed array it cannot overrun.
-        for (int i = 1; i < nc; ++i) {
-            const Cand key = cands[i];
+        for (int i = 1; i < l.nc; ++i) {
+            const Cand key = l.cands[i];
             int j = i - 1;
-            while (j >= 0 && cands[j].count < key.count) { cands[j + 1] = cands[j]; --j; }
-            cands[j + 1] = key;
+            while (j >= 0 && l.cands[j].count < key.count) { l.cands[j + 1] = l.cands[j]; --j; }
+            l.cands[j + 1] = key;
         }
+        levels.push_back(l);
+    }
 
-        for (int i = 0; i < nc; ++i) {
-            const Kmer nxt = pushBack(cur, cands[i].base, k);
-            const uint16_t w = std::min(weakest, cands[i].count);
-            out.push_back(codeBase(cands[i].base));
+    void walk(const Kmer& seed, std::string& out, uint16_t weakest) {
+        levels.clear();
+        enter(seed, weakest);
+        while (!levels.empty()) {
+            Level& l = levels.back();
+            if (l.below) {
+                l.below = false;
+                out.pop_back();
+                if (solutions.size() >= kMaxSolutions) { levels.pop_back(); continue; }
+                if (expansions > kMaxExpansions) {
+                    if (l.i + 1 < l.nc) truncated = true;
+                    levels.pop_back();
+                    continue;
+                }
+                ++l.i;
+            }
+            if (l.i >= l.nc) { levels.pop_back(); continue; }
+            const Kmer nxt = pushBack(l.cur, l.cands[l.i].base, k);
+            const uint16_t w = std::min(l.weakest, l.cands[l.i].count);
+            out.push_back(codeBase(l.cands[l.i].base));
             // `minLen` is k: the walk has to have written the whole target
             // k-mer itself before the prefix in front of it is the gap. A
             // shorter hit would mean the target overlaps the left flank, which
@@ -146,16 +178,12 @@ struct Walker {
                 // the bases that fill the gap are everything before it.
                 solutions.push_back({out.substr(0, out.size() - static_cast<size_t>(k)), w});
                 out.pop_back();
-                if (solutions.size() >= kMaxSolutions) return;
+                if (solutions.size() >= kMaxSolutions) { levels.pop_back(); continue; }
+                ++l.i;
                 continue;
             }
-            if (out.size() < maxLen) walk(nxt, out, w);
-            out.pop_back();
-            if (solutions.size() >= kMaxSolutions) return;
-            if (expansions > kMaxExpansions) {
-                if (i + 1 < nc) truncated = true;
-                return;
-            }
+            l.below = true;
+            if (out.size() < maxLen) enter(nxt, w);   // `l` is not valid after this
         }
     }
 };
@@ -531,7 +559,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 bucket[g].insert(bucket[g].end(), v.begin(), v.end());
                 std::vector<uint32_t>().swap(v);
             }
-            std::sort(bucket[g].begin(), bucket[g].end());
+            ::steady::sort(bucket[g].begin(), bucket[g].end());
             bucket[g].erase(std::unique(bucket[g].begin(), bucket[g].end()), bucket[g].end());
             stats.readsRecruited += bucket[g].size();
             if (useInputN) {
@@ -1420,7 +1448,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 auto add = [&](const Kmer& km, uint32_t) { seen.push_back(km); };
                 if (hadInputN(r)) forEachKmer(reads, r, W, add);
                 else forEachKmerRaw(reads, r, W, add);
-                std::sort(seen.begin(), seen.end());
+                ::steady::sort(seen.begin(), seen.end());
                 seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
                 for (const Kmer& km : seen) {
                     uint16_t& c = out[km];
@@ -1550,7 +1578,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                             auto& v = local[static_cast<size_t>(t)][i];
                             cbucket[i].insert(cbucket[i].end(), v.begin(), v.end());
                         }
-                        std::sort(cbucket[i].begin(), cbucket[i].end());
+                        ::steady::sort(cbucket[i].begin(), cbucket[i].end());
                         cbucket[i].erase(std::unique(cbucket[i].begin(), cbucket[i].end()), cbucket[i].end());
                     }
                 }

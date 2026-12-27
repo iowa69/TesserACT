@@ -23,22 +23,40 @@ from thousands of closed genomes of the species can lay out your chromosome alon
 conserved gene order of its relatives, joining pieces that short reads alone cannot place.
 Models are optional and used only when you ask.
 
-## What is new in 1.9.1 beta 1
+## What is new in 1.9.2
 
-**This is a beta: it is for testing, not for routine diagnostics.** Compare it with 1.7.0 on your
-own data and report what you see. 1.7.0 stays the stable release.
+**This is the stable release of the 1.9 line. It replaces 1.7.0**, on Linux, macOS (Apple Silicon and Intel) and Windows
+([TesserACT-Win](https://github.com/iowa69/TesserACT-Win), a portable program with a window, same version number, same engine).
 
-- **The program chooses its rules by itself.** No switch is needed: the 31 settings of this version
+- **The program chooses its rules by itself.** No switch is needed: the 34 settings of this version
   act on every run, and what they need to know is measured in your own reads. `TESSERACT_RULES=release` turns
   them all off and gives the behaviour of 1.8.0 beta 2. One rule alone is turned off by its own
   name, for example `TESSERACT_ONE_PLACE=0`. The list is in [`src/rules.cpp`](src/rules.cpp).
-- **New since 1.9.0 beta 1: a solver for contig ends** (`TESSERACT_END_SOLVER`). Just before the last joining step the program
+
+New since 1.9.1 beta 1:
+
+- **A second look at thin places** (`TESSERACT_SECOND_LAYER`). Every genome has places with few reads, and a thin library
+  has many. When the assembly is finished, three independent solvers look at every open contig end. A join is written only
+  when the strictest of them and at least one other name the same neighbour at the same distance, and the raw reads bear it out. Letters that are not proven are
+  written as N. Where only the neighbour is certain, `scaffolds.fasta` links the two contigs with N and `contigs.fasta` keeps them apart.
+- **Wrong joins are found and opened again** (`TESSERACT_MOSAIC`). Where a sequence stands several times in a genome, a contig
+  can start in one copy and go on in another. The reads show it: some leave the contig at one point, others enter it a little
+  later, and none goes through. The contig gets the letters of its own copy when the reads give them, and is opened otherwise.
+  This prefers precision to length: it also opens places where the two sides do belong together and only the letters between them
+  came from another copy. So an assembly can have a few contigs more than with 1.9.1.
+- **Circular only with proof of the length** (`TESSERACT_RING_PROOF`). A contig loses the name `_circular` when a part of it can
+  come round again within the reach of one read pair, because nobody can say then how often it does. The sequence stays complete.
+- **The assembly graph in the report.** `report.html` opens with the result: the numbers, then a picture of the assembly graph
+  in several views. Closed circles and plasmids are drawn as circles and marked. The methods stand further down.
+- **The same assembly on every system.** The same reads give the same files on Linux, on both kinds of Mac and on Windows.
+
+The rules that 1.9.1 beta 1 already had:
+
+- **A solver for contig ends** (`TESSERACT_END_SOLVER`). Just before the last joining step the program
   asks once more what follows every contig end. The ways through the graph and the sequenced fragments alone, without the
   graph, give one probability for every possible neighbour, and "none of them" is always one of the answers. A join is
   written only at 0.99 or more. When the neighbour is proven but the sequence between is not, `scaffolds.fasta` links the
   two contigs with N and `contigs.fasta` keeps them apart.
-- **Also new since 1.9.0 beta 1.** The depth of a plasmid that was thinned before the assembly counts all of its reads, and the
-  self-check warns when sequence of very high depth stands only in pieces under 500 bases.
 - **A solver for the knots of the graph** (`TESSERACT_ROUTE_SOLVER`). Where several contigs meet at the
   same repeats, the solver lists the possible ways through and weighs them with the fragments, the crossing reads
   and the depth. A way is written only when it is found from both of its ends with a probability of at least 0.99. Where
@@ -60,7 +78,7 @@ own data and report what you see. 1.7.0 stays the stable release.
   N of the estimated length.
 - **The certainty of every base** (`TESSERACT_BASE_CERTAINTY`). The finished contigs are read against the
   reads once more. A base that is wrong with a probability of at least 5 %, judged on 3 or more
-  fragments, is written as N. **`contigs.fasta` can therefore hold single N now.** Checked against finished
+  fragments, is written as N. **`contigs.fasta` can therefore hold single N.** Checked against finished
   genomes in ten assemblies, 42 of 45 such bases were indeed wrong. No base is replaced by another one in this step.
   `base_certainty.tsv` lists every base written as N, every other base in doubt and every base without
   a read, with the most probable base, the probability of an error and the number of fragments.
@@ -79,14 +97,13 @@ own data and report what you see. 1.7.0 stays the stable release.
   not counted as contigs and are not part of `scaffolds.fasta`, `replicons.tsv` or the statistics. `--min-contig`
   leaves them out.
 
-**Known weaknesses.** In a library with strong GC bias and many read errors that repeat at the same place, single bases in
-collapsed repeats can be those of another copy, and the assembly can stay in a few more pieces than with SPAdes.
-With about 25-fold depth or less and short fragments, repeats longer than a fragment can be joined wrongly.
+**Known weaknesses.** Contigs at about 6-fold depth or less are not reliable base by base.
 When no fragment spans a stretch that stands several times in a row, the number of copies is decided by the depth, and it can
-come out too low (two places in K20 of the tables below, where SPAdes makes the same errors).
-Repeat copies that 1.9.0 beta 1 left out are written now; about one letter in 500 there can be that of a sister copy.
-A linear molecule whose two ends repeat each other, as in many phages, is usually marked circular (65 of 70 made-up cases).
+come out too low. In a library with strong GC bias and many read errors that repeat at the same place, single bases in
+collapsed repeats can be those of another copy.
+A linear molecule whose two ends repeat each other, as in many phages, is usually marked circular.
 A small plasmid with very many copies can stay open or in two or three pieces; its sequence is there, at very high depth.
+For single isolates only: a mixture of organisms is not what this version is made for.
 
 ### Results
 
@@ -97,44 +114,41 @@ Hidden length errors: 10 bases or more lost or added inside a contig.
 
 | Genome | Contigs | NGA50 | Misassemblies | Mismatches per 100 kb | Hidden length errors |
 |---|---|---|---|---|---|
-| K1 | 103 / 70 | 179,217 / 239,477 | 1 / 0 | 1.01 / 0.50 | 8 / 2 |
-| K2 | 148 / 88 | 135,648 / 230,968 | 1 / 2 | 3.16 / 2.04 | 10 / 6 |
-| K3 | 75 / 62 | 276,182 / 302,298 | 2 / 0 | 1.57 / 0.20 | 7 / 0 |
-| K4 | 84 / 72 | 270,586 / 291,802 | 1 / 0 | 1.33 / 0.61 | 3 / 0 |
-| K5 | 93 / 61 | 141,964 / 286,323 | 0 / 0 | 6.93 / 5.48 | 13 / 4 |
-| K6 | 146 / 107 | 129,352 / 185,719 | 0 / 1 | 2.28 / 3.42 | 11 / 8 |
+| K1 | 103 / 68 | 179,217 / 239,477 | 1 / 0 | 1.01 / 0.50 | 8 / 2 |
+| K2 | 148 / 87 | 135,648 / 230,968 | 1 / 2 | 3.16 / 1.97 | 10 / 6 |
+| K3 | 75 / 64 | 276,182 / 302,298 | 2 / 0 | 1.57 / 0.15 | 7 / 0 |
+| K4 | 84 / 69 | 270,586 / 291,802 | 1 / 0 | 1.33 / 0.61 | 3 / 0 |
+| K5 | 93 / 58 | 141,964 / 289,963 | 0 / 0 | 6.93 / 5.48 | 13 / 4 |
+| K6 | 146 / 105 | 129,352 / 185,719 | 0 / 1 | 2.28 / 3.42 | 11 / 8 |
 | K7 | 100 / 53 | 159,643 / 378,418 | 0 / 0 | 2.71 / 0.67 | 8 / 5 |
 | K8 | 69 / 38 | 209,763 / 398,376 | 0 / 0 | 0.60 / 0.14 | 8 / 1 |
-| K9 | 114 / 104 | 246,761 / 326,983 | 4 / 1 | 0.46 / 0.04 | 1 / 1 |
+| K9 | 114 / 101 | 246,761 / 326,983 | 4 / 1 | 0.46 / 0.04 | 1 / 1 |
 | K10 | 39 / 30 | 468,392 / 468,041 | 0 / 0 | 0.06 / 0.00 | 1 / 0 |
-| all | 971 / 685 | mean 221,750 / 310,840 | 9 / 4 | mean 2.01 / 1.31 | 70 / 27 |
+| all | 971 / 673 | mean 221,750 / 311,204 | 9 / 4 | mean 2.01 / 1.30 | 70 / 27 |
 
-Genomes that were kept aside. They are the same as for 1.9.0, and the new rule was developed without them:
+Genomes that were kept aside; no rule was developed on them:
 
 Each cell: SPAdes / this version. Contigs of at least 500 bases, scored with QUAST against the finished genome of the same isolate.
 Hidden length errors: 10 bases or more lost or added inside a contig.
 
 | Genome | Contigs | NGA50 | Misassemblies | Mismatches per 100 kb | Hidden length errors |
 |---|---|---|---|---|---|
-| K11 | 161 / 74 | 185,769 / 203,010 | 0 / 0 | 1.08 / 0.86 | 5 / 7 |
+| K11 | 161 / 73 | 185,769 / 203,010 | 0 / 0 | 1.08 / 0.86 | 5 / 7 |
 | K12 | 75 / 64 | 322,481 / 322,490 | 3 / 4 | 1.59 / 1.53 | 0 / 0 |
-| K13 | 114 / 85 | 209,303 / 220,382 | 1 / 0 | 0.76 / 0.43 | 0 / 0 |
+| K13 | 114 / 85 | 209,303 / 220,382 | 1 / 0 | 0.76 / 0.36 | 0 / 0 |
 | K14 | 26 / 15 | 739,807 / 764,509 | 0 / 0 | 0.97 / 0.10 | 3 / 0 |
 | K15 | 64 / 39 | 217,329 / 399,857 | 0 / 0 | 0.34 / 0.17 | 10 / 1 |
 | K16 | 54 / 44 | 308,807 / 308,881 | 0 / 0 | 0.04 / 0.05 | 4 / 0 |
 | K17 | 34 / 26 | 407,163 / 714,815 | 0 / 0 | 0.59 / 0.00 | 3 / 1 |
-| K18 | 163 / 162 | 39,242 / 34,210 | 7 / 6 | 6.51 / 4.12 | 4 / 5 |
+| K18 | 163 / 160 | 39,242 / 34,210 | 7 / 5 | 6.51 / 3.83 | 4 / 5 |
 | K19 | 18 / 15 | 385,947 / 423,733 | 0 / 0 | 0.25 / 0.00 | 1 / 0 |
 | K20 | 172 / 170 | 69,352 / 53,361 | 6 / 0 | 3.87 / 0.53 | 42 / 7 |
 | K21 | 62 / 49 | 189,803 / 163,253 | 0 / 1 | 1.69 / 0.80 | 5 / 4 |
-| K22 | 190 / 166 | 30,006 / 31,231 | 0 / 0 | 0.44 / 1.76 | 2 / 3 |
-| K23 | 253 / 235 | 114,024 / 114,204 | 0 / 1 | 2.11 / 0.29 | 0 / 0 |
-| all | 1386 / 1144 | mean 247,617 / 288,764 | 17 / 12 | mean 1.56 / 0.82 | 79 / 28 |
+| K22 | 190 / 166 | 30,006 / 31,231 | 0 / 0 | 0.44 / 1.69 | 2 / 3 |
+| K23 | 253 / 237 | 114,024 / 114,204 | 0 / 1 | 2.11 / 0.16 | 0 / 0 |
+| all | 1386 / 1143 | mean 247,617 / 288,764 | 17 / 11 | mean 1.56 / 0.78 | 79 / 28 |
 
-## What is new in 1.8.0 beta 2
-
-This is a **beta**: try it, compare it with 1.7.0, and report what you see. 1.7.0 stays the
-stable release.
+## What came with 1.8.0 beta 2
 
 Beta 2 over beta 1: the gap-nomination step runs in parallel with identical output (about 40%
 less wall time on a nine-library panel), and two statistical certificates now cross single-copy
@@ -157,8 +171,11 @@ them off and give the beta 1 assembly). The table below was measured with beta 1
 - **Evaluation without a reference** (`--evaluate auto`): every junction a contig crosses is
   tested against the read pairs (spanning pairs, which side of a repeat the reads enter and
   leave on), with one integrity verdict in report.html and report.json. Needs minimap2 or bwa.
-- **Assembly graph picture** in report.html (`--graph-figure auto`) when Plastr with its `draw`
-  command is installed; otherwise the report says so in one line.
+- **Assembly graph picture** in report.html, drawn by the browser that opens it (nothing to
+  install, no network): coloured by depth, by final contig or by GC content, with the contigs
+  named as plasmids shaded and drawn larger than to scale, and buttons to save it as PNG or SVG.
+  `--graph-figure on` also writes graph.svg (needs [Plastr](https://github.com/iowa69/plaster) with
+  its `draw` command and Node.js), `off` leaves the graph out of the report.
 - **Decision ledger** (`--ledger`): decisions.tsv records every graph and join decision with the
   numbers it was taken on.
 

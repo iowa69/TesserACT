@@ -1,5 +1,6 @@
 #include "gapfill_copy.h"
 #include "kmer.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <atomic>
@@ -650,7 +651,7 @@ template <class Fn> void inParallel(size_t n, int threads, Fn&& fn) {
 class Census {
 public:
     void add(const std::string& s) { each(s, [&](size_t, uint64_t h) { all_.push_back(h); }); }
-    void close() { std::sort(all_.begin(), all_.end()); }
+    void close() { ::steady::sort(all_.begin(), all_.end()); }
     template <class Fn> static void each(const std::string& s, Fn&& fn) {
         Kmer fwd = 0, back = 0;
         int valid = 0;
@@ -799,8 +800,8 @@ void learn(const std::vector<Site>& sites, size_t first, const std::vector<std::
     {
         std::vector<int> full, few;
         for (size_t j = 0; j < tries.size(); ++j) if (tries[j].closed && j % 3 != 2) (j % 3 ? few : full).push_back(tries[j].carried);
-        std::sort(full.begin(), full.end());
-        std::sort(few.begin(), few.end());
+        ::steady::sort(full.begin(), full.end());
+        ::steady::sort(few.begin(), few.end());
         long best = -1;
         for (int c : few) {
             const long good = (std::upper_bound(few.begin(), few.end(), c) - few.begin()) + (full.end() - std::upper_bound(full.begin(), full.end(), c));
@@ -933,7 +934,7 @@ std::vector<Outcome> run(const std::vector<std::string>& contigs, const Sequence
             }
         });
         for (auto& v : got) { all.insert(all.end(), v.begin(), v.end()); std::vector<std::pair<uint32_t, uint32_t>>().swap(v); }
-        std::sort(all.begin(), all.end());
+        ::steady::sort(all.begin(), all.end());
         all.erase(std::unique(all.begin(), all.end()), all.end());
         std::unordered_map<uint64_t, std::vector<uint32_t>>().swap(where);
     }

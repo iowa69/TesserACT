@@ -8,6 +8,7 @@
 
 #include "envflags.h"
 #include "kmer.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace locus {
@@ -252,7 +253,7 @@ public:
                                              (static_cast<uint64_t>(p + 1 - kSeed) << 1) | (fwd == canon ? 0u : 1u)});
             }
         }
-        std::sort(index_.begin(), index_.end(), [](const Occurrence& a, const Occurrence& b) {
+        ::steady::sort(index_.begin(), index_.end(), [](const Occurrence& a, const Occurrence& b) {
             return a.kmer != b.kmer ? a.kmer < b.kmer : a.where < b.where; });
     }
 
@@ -402,7 +403,7 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
     std::vector<int> inserts;
     for (size_t p = 0; p < pairs; ++p) if (const int x = insertAt(p); x > 0) inserts.push_back(x);
     if (inserts.empty()) { st.idle = "no-placed-pairs"; return st; }
-    std::sort(inserts.begin(), inserts.end());
+    ::steady::sort(inserts.begin(), inserts.end());
     const size_t cut = static_cast<size_t>(static_cast<double>(inserts.size()) / (2.0 * kWrongCost));
     st.insertLow = inserts[cut];
     st.insertHigh = inserts[inserts.size() - 1 - cut];
@@ -530,7 +531,7 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
     // little, because what counts is how many fragments cross it.
     std::vector<Exit> exits;
     for (const auto& l : left) exits.insert(exits.end(), l.begin(), l.end());
-    std::sort(exits.begin(), exits.end(), [](const Exit& a, const Exit& b) { return a.column != b.column ? a.column < b.column : a.pair < b.pair; });
+    ::steady::sort(exits.begin(), exits.end(), [](const Exit& a, const Exit& b) { return a.column != b.column ? a.column < b.column : a.pair < b.pair; });
     std::vector<size_t> places;
     for (size_t i = 0; i < exits.size();) {
         size_t j = i + 1, fragments = 1;

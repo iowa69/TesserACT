@@ -30,6 +30,7 @@ namespace {
 using ts::kVersion;
 }  // namespace
 #include "util.h"
+#include "steady_sort.h"
 
 namespace {
 
@@ -409,7 +410,7 @@ int main(int argc, char** argv) {
                     if (occ[h.kmer] != 1) continue;
                     pm.markers.push_back(model.internMarker(h.kmer));
                 }
-                std::sort(pm.markers.begin(), pm.markers.end());
+                ::steady::sort(pm.markers.begin(), pm.markers.end());
                 pm.markers.erase(std::unique(pm.markers.begin(), pm.markers.end()),
                                  pm.markers.end());
                 model.addPlasmid(std::move(pm));

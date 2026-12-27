@@ -10,6 +10,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmisleading-indentation"      // many short statements on one line
 #include "route_solution.h"
+#include "steady_sort.h"
 #pragma GCC diagnostic pop
 
 #include <algorithm>
@@ -121,7 +122,7 @@ private:
         std::vector<int> goals;
         for (const int e : k.exits) if (e / 2 != from / 2 && dist[static_cast<size_t>(e ^ 1)] > 0) goals.push_back(e ^ 1);
         if (goals.empty()) { out.why = "no other end within reach"; return; }
-        std::sort(goals.begin(), goals.end(), [&](int x, int y) { return dist[static_cast<size_t>(x)] != dist[static_cast<size_t>(y)] ? dist[static_cast<size_t>(x)] < dist[static_cast<size_t>(y)] : x < y; });
+        ::steady::sort(goals.begin(), goals.end(), [&](int x, int y) { return dist[static_cast<size_t>(x)] != dist[static_cast<size_t>(y)] ? dist[static_cast<size_t>(x)] < dist[static_cast<size_t>(y)] : x < y; });
 
         route::Work& w = route::work();
         route::Answer best;

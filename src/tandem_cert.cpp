@@ -11,6 +11,7 @@
 #include "graph.h"
 #include "seqio.h"
 #include "tandem_count.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace tandem {
@@ -234,7 +235,7 @@ void scanReads(const UnitigGraph& g, const SequenceStore& reads, const std::vect
     };
     // Adds, for every (key, sub), the larger of the two mates' counts.
     auto fold = [](std::vector<Hit>& hits, const auto& add) {
-        std::sort(hits.begin(), hits.end());
+        ::steady::sort(hits.begin(), hits.end());
         for (size_t i = 0; i < hits.size();) {
             size_t j = i;
             uint64_t c[2] = {0, 0};
@@ -1004,7 +1005,7 @@ Table build(const UnitigGraph& g, const SequenceStore& reads, const std::vector<
                 logs.push_back(std::log(b / (r1 + r2)));
             }
             if (logs.size() >= static_cast<size_t>(params.minWindows)) {
-                std::sort(logs.begin(), logs.end());
+                ::steady::sort(logs.begin(), logs.end());
                 const size_t h = logs.size() / 2;
                 e.ratioCenter = logs.size() % 2 ? logs[h] : 0.5 * (logs[h - 1] + logs[h]);
                 double ss = 0;

@@ -21,6 +21,7 @@
 
 #include <random>
 
+#include "steady_draws.h"
 #include "gapfill.h"
 #include "gapfill_thread.h"
 #include "test_env.h"
@@ -439,7 +440,7 @@ void simulatedRepeatTest() {
                     std::vector<Pair> pr;
                     auto sim = [&](const std::string& s, double d, size_t dipLo, size_t dipHi, double keep) {
                         const size_t n = static_cast<size_t>(d * static_cast<double>(s.size()) / 300.0);
-                        std::normal_distribution<double> ins(350, 60);
+                        draws::normal_distribution<double> ins(350, 60);
                         for (size_t i = 0; i < n; ++i) {
                             const size_t f = static_cast<size_t>(std::max(160.0, ins(rng)));
                             if (f >= s.size()) continue;

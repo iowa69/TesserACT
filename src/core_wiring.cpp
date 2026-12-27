@@ -1,4 +1,5 @@
 #include "core_wiring.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <array>
@@ -667,7 +668,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
             h.erase(std::remove_if(h.begin(), h.end(), [&](const auto& x) { return labels[x.first].dead[x.second] != 0; }), h.end());
         for (Label& L : labels) {
             for (size_t w = 0; w < L.words.size(); ++w) if (!L.dead[w]) L.at.push_back(L.words[w].second);
-            std::sort(L.at.begin(), L.at.end());
+            ::steady::sort(L.at.begin(), L.at.end());
         }
 
         // One pass over the templates.
@@ -706,7 +707,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
                     }
                 }
                 if (hits.size() < 2) continue;
-                std::sort(hits.begin(), hits.end());
+                ::steady::sort(hits.begin(), hits.end());
                 for (size_t a = 0; a < hits.size(); ++a) for (size_t b = a + 1; b < hits.size(); ++b) {
                     const uint32_t x = hits[a].first, y = hits[b].first;
                     if (groupOf[x] == groupOf[y]) {

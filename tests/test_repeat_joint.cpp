@@ -6,6 +6,7 @@
 //      be crossed by a fragment, one of 1500 bp that cannot, one whose two copies differ in one base;
 //      a join that contradicts a safe pair is taken apart and neither is made;
 //   3. the hook in the resolver: 0 and unset change nothing, 2 only writes, 1 joins.
+#include "steady_draws.h"
 #include "test_v3_resolve_util.h"
 #include "test_env.h"
 #include "repeat_joint.h"
@@ -25,7 +26,7 @@ void solverAlone() {
     expect(seenLength(-76, 127) == 226 && seenLength(0, 31) == 110 && seenLength(-400, 127) == 0,
            "repeat length as the reads see it: shortest path + 2(k-1) + 50, never negative");
     std::mt19937 rng(5);
-    std::normal_distribution<double> length(450, 60);
+    draws::normal_distribution<double> length(450, 60);
     std::vector<int> known;
     for (int i = 0; i < 5000; ++i) known.push_back(static_cast<int>(length(rng)));
     auto one = [&](int minimum) { int v = 0; while (v < minimum) v = static_cast<int>(length(rng)); return v; };
@@ -363,7 +364,7 @@ void moleculesCount(const Small& s, const ts::SequenceStore& reads) {
     // The solver: a very deep library (fragments arrive sorted by length), and an entrance nobody saw.
     using namespace ts::rjoint;
     std::mt19937 rng(7);
-    std::normal_distribution<double> length(300, 90);
+    draws::normal_distribution<double> length(300, 90);
     auto one = [&](int minimum) { int v = 0; while (v < minimum || v < 60) v = static_cast<int>(length(rng)); return v; };
     std::vector<int> known;
     for (int i = 0; i < 20000; ++i) known.push_back(one(60));
@@ -397,7 +398,7 @@ void moleculesCount(const Small& s, const ts::SequenceStore& reads) {
         for (const int x : seen) mean += std::max(0, x - tl);
         Repeat r{2, tl, {}};
         for (int i = 0; i < 2; ++i) {
-            std::poisson_distribution<int> number(.1 * mean / static_cast<double>(seen.size()));
+            draws::poisson_distribution<int> number(.1 * mean / static_cast<double>(seen.size()));
             for (int n = number(pick); n > 0; --n) r.fragments.push_back({i, i, len(tl)});
         }
         if (pick() % 100 < 2) r.fragments.push_back({0, 1, len(tl)});

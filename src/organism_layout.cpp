@@ -8,6 +8,7 @@
 
 #include "graph.h"
 #include "om2_ledger.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -270,7 +271,7 @@ LayoutStats layoutByModel(const OrganismModel& model, std::vector<std::string>& 
         // goes. A fixed 2 kb window placed three contigs out of 142 for exactly that
         // reason. Two per cent of the contig's length tracks the accumulation; the floor
         // keeps short contigs from being judged on a window narrower than one repeat.
-        std::sort(votes[c].begin(), votes[c].end(),
+        ::steady::sort(votes[c].begin(), votes[c].end(),
                   [](const Vote& a, const Vote& b) { return a.start < b.start; });
         const int64_t kTol = std::max<int64_t>(
             10000, static_cast<int64_t>(contigs[c].size()) / 25);
@@ -300,7 +301,7 @@ LayoutStats layoutByModel(const OrganismModel& model, std::vector<std::string>& 
 
     // Two contigs cannot occupy the same stretch of the layout. Taking the better
     // supported one first means a repeat copy never displaces the sequence that belongs.
-    std::sort(placed.begin(), placed.end(),
+    ::steady::sort(placed.begin(), placed.end(),
               [](const Placement& a, const Placement& b) { return a.markers > b.markers; });
     std::vector<Placement> chosen;
     for (const Placement& p : placed) {
@@ -317,7 +318,7 @@ LayoutStats layoutByModel(const OrganismModel& model, std::vector<std::string>& 
         if (clash) { ++st.dropped; ++st.unplaced; continue; }
         chosen.push_back(p);
     }
-    std::sort(chosen.begin(), chosen.end(),
+    ::steady::sort(chosen.begin(), chosen.end(),
               [](const Placement& a, const Placement& b) { return a.start < b.start; });
     st.placed = chosen.size();
 

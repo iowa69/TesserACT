@@ -12,6 +12,7 @@
 #include <unordered_set>
 
 #include "kmer.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace om2 {
@@ -79,7 +80,7 @@ double nowMs() {
 // Length-weighted median depth over nodes >= 2k (gate_eval.theta_of).
 double weightedMedian(std::vector<std::pair<double, long>>& xs) {
     if (xs.empty()) return 0;
-    std::sort(xs.begin(), xs.end());
+    ::steady::sort(xs.begin(), xs.end());
     long tot = 0;
     for (const auto& x : xs) tot += x.second;
     long acc = 0;
@@ -239,7 +240,7 @@ std::unique_ptr<EvidenceIndex> EvidenceIndex::build(const UnitigGraph& g,
             ix->index_.push_back(Ent{fp, u, static_cast<uint32_t>((pos << 1) | static_cast<size_t>(strand))});
         });
     }
-    std::sort(ix->index_.begin(), ix->index_.end(), [](const Ent& a, const Ent& b) {
+    ::steady::sort(ix->index_.begin(), ix->index_.end(), [](const Ent& a, const Ent& b) {
         if (a.fp != b.fp) return a.fp < b.fp;
         if (a.node != b.node) return a.node < b.node;
         return a.posStrand < b.posStrand;
@@ -549,7 +550,7 @@ WalkSet EvidenceIndex::walks(const EndAnchor& A, const EndAnchor& B) const {
     for (const auto& path : bounded.paths) if (pathHairpin(path)) ws.hairpin = true;
     std::vector<int32_t> lens;
     for (const std::string& fl : bounded.fills) lens.push_back(static_cast<int32_t>(fl.size()));
-    std::sort(lens.begin(), lens.end());
+    ::steady::sort(lens.begin(), lens.end());
     for (int32_t L : lens) {
         const int32_t gap = L - A.slide - B.slide;
         if (!ws.classes.empty() && gap - ws.classes.back().len <= opt_.classTol) {
@@ -931,7 +932,7 @@ std::vector<std::pair<uint32_t, uint32_t>> PairIndex::partners(uint32_t port) co
         if (static_cast<uint32_t>(kv.first >> 32) != port) continue;
         out.emplace_back(static_cast<uint32_t>(kv.first & 0xFFFFFFFFULL), static_cast<uint32_t>(kv.second.size()));
     }
-    std::sort(out.begin(), out.end());
+    ::steady::sort(out.begin(), out.end());
     return out;
 }
 

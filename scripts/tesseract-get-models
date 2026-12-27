@@ -52,14 +52,16 @@ while [ "$#" -gt 0 ]; do
 done
 
 command -v curl >/dev/null 2>&1 || die "curl is not installed. On Ubuntu: sudo apt install curl"
-command -v sha256sum >/dev/null 2>&1 || die "sha256sum is not installed."
+if command -v sha256sum >/dev/null 2>&1; then sha() { sha256sum "$1"; }
+elif command -v shasum >/dev/null 2>&1; then sha() { shasum -a 256 "$1"; }   # macOS
+else die "neither sha256sum nor shasum is installed."; fi
 [ -r "$MANIFEST_LOCAL" ] || die "cannot read the checksum list next to this script: $MANIFEST_LOCAL"
 
 mkdir -p "$DEST" || die "cannot create $DEST"
 
 verify() {  # verify FILE EXPECTED_SHA -> 0 if it matches
     local got
-    got=$(sha256sum "$1" | cut -d' ' -f1)
+    got=$(sha "$1" | cut -d' ' -f1)
     [ "$got" = "$2" ]
 }
 

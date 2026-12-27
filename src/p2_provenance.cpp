@@ -8,6 +8,10 @@
 #include <cstdlib>
 #include <fstream>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#endif
 
 #include "envflags.h"
 #include "p2_json.h"
@@ -74,6 +78,11 @@ FileDigest digestFile(const std::string& role, const std::string& path, bool hea
 
 std::vector<std::string> processArgv() {
     std::vector<std::string> out;
+#ifdef __APPLE__
+    char** argv = *_NSGetArgv();
+    for (int i = 0; i < *_NSGetArgc(); ++i) out.push_back(argv[i]);
+    return out;
+#else
     std::ifstream f("/proc/self/cmdline", std::ios::binary);
     if (!f) return out;
     std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -85,7 +94,23 @@ std::vector<std::string> processArgv() {
         at = e + 1;
     }
     return out;
+#endif
 }
+
+namespace {
+// Where the running program lies; the digest below reads it.
+std::string programPath() {
+#ifdef __APPLE__
+    uint32_t n = 0;
+    _NSGetExecutablePath(nullptr, &n);
+    std::string path(n, '\0');
+    if (n == 0 || _NSGetExecutablePath(&path[0], &n) != 0) return "";
+    return path.c_str();
+#else
+    return "/proc/self/exe";
+#endif
+}
+}  // namespace
 
 ProvenanceJob::~ProvenanceJob() {
     if (t_.joinable()) t_.join();
@@ -104,7 +129,7 @@ void ProvenanceJob::work() {
         ++filesHashed_;
         bytesHashed_ += inputs_.back().size;
     }
-    binary_ = digestFile("binary", "/proc/self/exe", false);
+    binary_ = digestFile("binary", programPath(), false);
     binary_.path = binary_.realpath;
     ++filesHashed_;
     bytesHashed_ += binary_.size;

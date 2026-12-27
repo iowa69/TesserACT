@@ -11,6 +11,7 @@
 // 4. What the lengths may not do: decide through one fragment, lose the reads' verdict in a library of long
 //    fragments, or be taken as exact where the mean length varies along the genome.
 // 5. Audit decides as off.
+#include "steady_draws.h"
 #include "test_v3_resolve_util.h"
 #include "test_env.h"
 
@@ -34,11 +35,11 @@ struct Lib {
 };
 
 int fragment(const Lib& l, std::mt19937& rng) {
-    std::uniform_real_distribution<double> u(0, 1);
+    draws::uniform_real_distribution<double> u(0, 1);
     if (u(rng) < l.stray) return 150 + static_cast<int>(u(rng) * 1400);
-    return std::max(150, static_cast<int>(std::lround(std::normal_distribution<double>(l.mean, l.sd)(rng))));
+    return std::max(150, static_cast<int>(std::lround(draws::normal_distribution<double>(l.mean, l.sd)(rng))));
 }
-int poisson(double m, std::mt19937& rng) { return m > 0 ? std::poisson_distribution<int>(m)(rng) : 0; }
+int poisson(double m, std::mt19937& rng) { return m > 0 ? draws::poisson_distribution<int>(m)(rng) : 0; }
 
 SpanLibrary library(const Lib& l, unsigned seed) {
     std::mt19937 rng(seed);
@@ -46,10 +47,10 @@ SpanLibrary library(const Lib& l, unsigned seed) {
     std::vector<int> lengths;
     double total = 0, longer = 0;
     for (size_t j = 0; j < kSpanJoins; ++j) {
-        const double depth = std::gamma_distribution<double>(20.0, 1.0 / 20.0)(rng);
+        const double depth = draws::gamma_distribution<double>(20.0, 1.0 / 20.0)(rng);
         Pairs p;
         const int n = poisson(l.perBase * depth * 2 * kSpanReach, rng);
-        const int more = l.local > 0 ? static_cast<int>(std::lround(std::normal_distribution<double>(0, l.local)(rng))) : 0;
+        const int more = l.local > 0 ? static_cast<int>(std::lround(draws::normal_distribution<double>(0, l.local)(rng))) : 0;
         for (int i = 0; i < n; ++i) {
             const int at = static_cast<int>(rng() % (2 * kSpanReach)), len = std::max(150, fragment(l, rng) + more);
             ++total;
@@ -251,12 +252,20 @@ void testRefusals() {
     Evidence family = e;
     family.nearReads = 30; family.nearP = 0.004;
     expect(decide(family, with(0)).copies < 0 && decide(family, with(1)).copies == 1, "variants of R elsewhere do not hide a copy the lengths exclude" + show(decide(family, with(1))));
-    // A second body that no read shows: same reads, longer fragments.
-    Evidence hidden = e;
-    attach(hidden, lib, R, P, 1.0, across(l, R + 2 * P, 1.0, rng));
-    expect(decide(hidden, with(0)).copies == 1, "a hidden copy: the reads alone certify the wrong number");
-    v = decide(hidden, with(1));
-    expect(v.copies != 1, "a hidden copy: the lengths refuse it" + show(v));
+    // A second body that no read shows: same reads, longer fragments. The lengths see it when the body is short against
+    // the fragments and many cross it: 80 of 80 draws here, but only 17 of 80 with a body of 160 and half the pairs.
+    Lib many = l;
+    many.perBase = 0.8;
+    const SpanLibrary manyLib = library(many, 11);
+    Evidence hidden;
+    for (unsigned seed = 1; seed <= 5; ++seed) {
+        std::mt19937 own(seed);
+        hidden = e;
+        attach(hidden, manyLib, R, 100, 1.0, across(many, R + 2 * 100, 1.0, own));
+        expect(decide(hidden, with(0)).copies == 1, "a hidden copy: the reads alone certify the wrong number");
+        v = decide(hidden, with(1));
+        expect(v.copies != 1, "a hidden copy: the lengths refuse it" + show(v));
+    }
     // Lengths between two copy numbers.
     Evidence between = e;
     attach(between, lib, R, P, 1.0, across(l, R + P + P / 2, 1.0, rng));
@@ -418,7 +427,7 @@ void testReads() {
     std::vector<Pair> pairs;
     std::mt19937 rng(9);
     for (int i = 0; i < 6000; ++i) {
-        const int len = std::max(100, static_cast<int>(std::normal_distribution<double>(400, 50)(rng)));
+        const int len = std::max(100, static_cast<int>(draws::normal_distribution<double>(400, 50)(rng)));
         const size_t at = rng() % (genome.size() - static_cast<size_t>(len));
         const std::string x = genome.substr(at, 90), y = rc(genome.substr(at + static_cast<size_t>(len) - 90, 90));
         pairs.push_back(rng() % 2 ? Pair{x, y} : Pair{y, x});

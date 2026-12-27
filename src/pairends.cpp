@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "kmer.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -247,7 +248,7 @@ PairEvidence ContigEndLinks::query(uint32_t exitPort, uint32_t entryPort,
     std::vector<int32_t> gaps;
     gaps.reserve(spans.size());
     for (int32_t s : spans) gaps.push_back(static_cast<int32_t>(insert_.mean) - s);
-    std::sort(gaps.begin(), gaps.end());
+    ::steady::sort(gaps.begin(), gaps.end());
     ev.medianGap = gaps[gaps.size() / 2];
 
     const int32_t tol = static_cast<int32_t>(std::max(200.0, 3.0 * insert_.stddev));
@@ -280,7 +281,7 @@ PairEvidence ContigEndLinks::circular(uint32_t contig) const {
     gaps.reserve(ev.total);
     for (int32_t s : it->second.spans) gaps.push_back(static_cast<int32_t>(insert_.mean) - s);
     if (gaps.empty()) return ev;
-    std::sort(gaps.begin(), gaps.end());
+    ::steady::sort(gaps.begin(), gaps.end());
     ev.medianGap = gaps[gaps.size() / 2];
     const int32_t tol = static_cast<int32_t>(std::max(200.0, 3.0 * insert_.stddev));
     for (int32_t g : gaps) {

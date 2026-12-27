@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "steady_draws.h"
 #include "graph.h"
 #include "om2_clonal.h"
 #include "organism.h"
@@ -52,7 +53,7 @@ std::string dna(size_t n) {
 char other(char c) { return c == 'A' ? 'C' : c == 'C' ? 'G' : c == 'G' ? 'T' : 'A'; }
 std::string mutate(const std::string& s, double rate) {
     std::string t = s;
-    std::uniform_real_distribution<double> u(0, 1);
+    draws::uniform_real_distribution<double> u(0, 1);
     for (char& c : t) if (u(rng) < rate) c = other(c);
     return t;
 }

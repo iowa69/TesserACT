@@ -18,6 +18,7 @@
 #include <vector>
 #include <unistd.h>
 
+#include "steady_draws.h"
 #include "circle_lr.h"
 #include "p2_emit.h"
 #include "test_env.h"
@@ -31,7 +32,7 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++failures;
 }
 std::mt19937_64 rng(20261222);
-double uni() { return std::uniform_real_distribution<double>(0, 1)(rng); }
+double uni() { return draws::uniform_real_distribution<double>(0, 1)(rng); }
 std::string dna(size_t n) {
     std::string s(n, 'A');
     for (char& c : s) c = "ACGT"[rng() % 4];
@@ -122,7 +123,7 @@ void testReadModel() {
 // ---- 2. calibration ----------------------------------------------------------------------------------
 Background backgroundOf(size_t sites, double depth, double rate) {
     std::vector<std::vector<double>> l;
-    std::poisson_distribution<int> thr(depth), ex(depth * rate);
+    draws::poisson_distribution<int> thr(depth), ex(depth * rate);
     for (size_t i = 0; i < sites; ++i) l.push_back(exitLikelihood(thr(rng), ex(rng)));
     return fitBackground(l);
 }

@@ -14,6 +14,7 @@
 #include <unordered_map>
 
 #include "end_bridge.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace endsolver {
@@ -618,7 +619,7 @@ class Engine {
         best.n = int(L.size());
         if (L.size() < 3) return best;
         const int M = int(f.size());
-        std::sort(L.begin(), L.end(), [](const Pair& x, const Pair& y) {
+        ::steady::sort(L.begin(), L.end(), [](const Pair& x, const Pair& y) {
             return std::tie(x.len, x.least, x.most) < std::tie(y.len, y.least, y.most);
         });  // summed in one order, whatever that of the molecules
         auto like = [&](const Pair& x, int d) {
@@ -692,7 +693,7 @@ class Engine {
             ++asked;
             x.push_back(std::max(0.0, (l.odds - kLengthOdds) / double(l.n)));
         }
-        std::sort(x.begin(), x.end());
+        ::steady::sort(x.begin(), x.end());
         if (!x.empty()) misfit = std::max(misfit, x[double(x.size()) * 0.99]);
     }
 
@@ -903,7 +904,7 @@ class Engine {
             grp[it->second].p += cls[i].mass;
         }
         for (Partner& g : grp) {
-            std::sort(g.cls.begin(), g.cls.end(), [&](int x, int y) { return cls[x].mass > cls[y].mass; });
+            ::steady::sort(g.cls.begin(), g.cls.end(), [&](int x, int y) { return cls[x].mass > cls[y].mass; });
         }
         double tot = 0;
         for (const Partner& g : grp) tot += g.p;
@@ -1174,7 +1175,7 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
             seen[c].push_back(r.pBoth);
         }
     }
-    for (int c = 0; c < 4; ++c) { std::sort(seen[c].begin(), seen[c].end()); for (double x : seen[c]) k[c] += x; }
+    for (int c = 0; c < 4; ++c) { ::steady::sort(seen[c].begin(), seen[c].end()); for (double x : seen[c]) k[c] += x; }
     for (int c = 0; c < 4; ++c) {
         E.prior2[c] = std::min(0.5, std::max(kBothFloor, (k[c] + kPriorBoth * kBothWeight) / (m[c] + kBothWeight)));
     }
@@ -1222,7 +1223,7 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
             }
         }
     }
-    std::sort(wander.begin(), wander.end());
+    ::steady::sort(wander.begin(), wander.end());
     // The depth at one place against the depth at its neighbour: how much better "one copy more here, where the neighbour stands once"
     // explains it than "as many as there". From the share of the pairs of neighbours that differ by as much as this.
     auto deeper = [&](double d, double than) {

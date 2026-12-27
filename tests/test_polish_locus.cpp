@@ -1,4 +1,5 @@
 // TESSERACT_POLISH_LOCUS: src/polish_locus.{h,cpp} and SequenceStore::asSequenced.
+#include "steady_draws.h"
 #include "polish_locus.h"
 #include "polish.h"
 #include "test_env.h"
@@ -65,8 +66,8 @@ locus::DepthPrior depthAround(double depth, size_t contigWindows = 60, size_t li
                               double libraryDepth = 40) {
     std::mt19937 g(7);
     std::vector<double> c, l;
-    for (size_t i = 0; i < contigWindows; ++i) c.push_back(depth * std::exp(std::normal_distribution<double>(0, 0.3)(g)));
-    for (size_t i = 0; i < libraryWindows; ++i) l.push_back(libraryDepth * std::exp(std::normal_distribution<double>(0, 0.3)(g)));
+    for (size_t i = 0; i < contigWindows; ++i) c.push_back(depth * std::exp(draws::normal_distribution<double>(0, 0.3)(g)));
+    for (size_t i = 0; i < libraryWindows; ++i) l.push_back(libraryDepth * std::exp(draws::normal_distribution<double>(0, 0.3)(g)));
     return locus::makeDepthPrior(c, l);
 }
 
@@ -147,14 +148,14 @@ void testDecision() {
 // Columns drawn from the model: among changes, the written base was wrong at least 100 times in 101.
 void testCalibration() {
     std::mt19937_64 g(11);
-    std::uniform_real_distribution<double> u(0, 1);
+    draws::uniform_real_distribution<double> u(0, 1);
     size_t changed = 0, wrongChange = 0, errors = 0;
     for (double depth : {0.3, 1.0, 10.0, 100.0}) {
         const locus::Rates r{0.002, 0.05, 0.03, 0.02};   // high rates, so that rare events are seen
         const locus::DepthPrior prior = depthAround(depth, 60, 2000, depth);
         std::vector<double> w;
         for (const auto& p : prior.points) w.push_back(p.second);
-        std::discrete_distribution<size_t> pick(w.begin(), w.end());
+        draws::discrete_distribution<size_t> pick(w.begin(), w.end());
         for (int i = 0; i < 40000; ++i) {
             const bool wrong = u(g) < r.wrong;
             const double d = prior.points[pick(g)].first;
@@ -165,7 +166,7 @@ void testCalibration() {
                 for (int k = 0; k < std::min(c, 3000); ++k) ++to[g() & 1];
                 return true;
             };
-            const int own = d > 0 ? std::poisson_distribution<int>(d)(g) : 0;
+            const int own = d > 0 ? draws::poisson_distribution<int>(d)(g) : 0;
             for (int k = 0; k < own; ++k) ++n[0][g() & 1];
             foreign(n[0]);
             if (!foreign(n[1]))

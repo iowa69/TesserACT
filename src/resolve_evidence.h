@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <utility>
 #include <vector>
+#include "steady_sort.h"
 
 namespace ts {
 namespace detail {
@@ -42,7 +43,7 @@ inline std::vector<bool> sharedRepeatSources(const std::vector<uint64_t>& destin
         }
         distinct.push_back(destinations[i]);
     }
-    std::sort(distinct.begin(), distinct.end());
+    ::steady::sort(distinct.begin(), distinct.end());
     distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
     std::vector<bool> shared(evidence.size(), false);
     if (distinct.size() < 2) return shared;
@@ -293,7 +294,7 @@ inline bool sourceSupports(const BranchEvidence& row, size_t i, double supportRa
 }
 inline std::vector<uint64_t> distinctDestinationsOf(const std::vector<uint64_t>& destinations) {
     std::vector<uint64_t> distinct(destinations);
-    std::sort(distinct.begin(), distinct.end());
+    ::steady::sort(distinct.begin(), distinct.end());
     distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
     return distinct;
 }

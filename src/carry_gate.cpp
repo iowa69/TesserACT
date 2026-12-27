@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "kmer.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -40,7 +41,7 @@ CarryGateStats gateCarryOnlyJunctions(const std::vector<std::string>& carry, Kme
             if (++valid >= k) carried.push_back(fwd < rc ? fwd : rc);
         }
     }
-    std::sort(carried.begin(), carried.end());
+    ::steady::sort(carried.begin(), carried.end());
 
     auto occurrences = [&](const Kmer& x) -> uint64_t {
         const auto r = std::equal_range(carried.begin(), carried.end(), x);

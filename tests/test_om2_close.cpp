@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "steady_draws.h"
 #include "counter.h"
 #include "graph.h"
 #include "kmer.h"
@@ -84,7 +85,7 @@ struct Temp {
 
 // Error-free pairs, 2x150, fragments 350 +- 30, ~40x.
 SequenceStore simulate(const std::vector<Mol>& mols, const Temp& tmp) {
-    std::normal_distribution<double> ins(350, 30);
+    draws::normal_distribution<double> ins(350, 30);
     std::ofstream a(tmp.dir / "r1.fa"), b(tmp.dir / "r2.fa");
     size_t id = 0;
     for (const Mol& m : mols) {

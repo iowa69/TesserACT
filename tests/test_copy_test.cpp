@@ -4,6 +4,7 @@
 #include <random>
 #include <string>
 
+#include "steady_draws.h"
 #include "copy_test.h"
 #include "test_env.h"
 
@@ -15,8 +16,8 @@ void expect(bool ok, const std::string& what) {
     if (!ok) { ++failures; std::printf("FAIL: %s\n", what.c_str()); }
 }
 std::mt19937 rng(3);
-uint32_t poisson(double m) { return m > 0 ? static_cast<uint32_t>(std::poisson_distribution<int>(m)(rng)) : 0; }
-double rate(double shape) { return shape > 0 ? std::gamma_distribution<double>(shape, 1 / shape)(rng) : 1; }
+uint32_t poisson(double m) { return m > 0 ? static_cast<uint32_t>(draws::poisson_distribution<int>(m)(rng)) : 0; }
+double rate(double shape) { return shape > 0 ? draws::gamma_distribution<double>(shape, 1 / shape)(rng) : 1; }
 // Fragments that start on `bases`; the local rate is redrawn every kilobase (shape 0: constant).
 std::vector<uint32_t> track(double bases, double depth, double shape) {
     std::vector<uint32_t> t;

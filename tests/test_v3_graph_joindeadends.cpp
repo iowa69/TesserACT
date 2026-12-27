@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "steady_draws.h"
 #include "counter.h"
 #include "graph.h"
 #include "kmer.h"
@@ -115,7 +116,7 @@ UnitigGraph randomGraph(std::mt19937_64& rng, int k) {
     const double errRate = 0.005 + 0.015 * static_cast<double>(rng() % 100) / 100.0;
     std::unordered_map<std::string, uint32_t> counts;
     const size_t nReads = genome.size() * (8 + rng() % 30) / 150;
-    std::uniform_real_distribution<double> U(0, 1);
+    draws::uniform_real_distribution<double> U(0, 1);
     const size_t dropPhase = rng() % 5;
     for (size_t r = 0; r < nReads; ++r) {
         const size_t p = rng() % (genome.size() - 150);

@@ -89,8 +89,8 @@ for e in "TESSERACT_MIN_FALLBACK_DEST=1e9" "TESSERACT_MIN_FALLBACK_DEST=abc" \
          "TESSERACT_SPADES_RR_SUPPORT_RATIO=1.5" "TESSERACT_EC_ALL_LINKS=yes" "TESSERACT_LEDGER=2" \
          "TESSERACT_EVALUATE=true" "TESSERACT_LINKAGE_VETO=2" "TESSERACT_ARM_CORE=yes" \
          "TESSERACT_SELFCAL=2" "TESSERACT_STRAND_BUBBLES=yes" "TESSERACT_STRAND_FLOOR=1.5" "TESSERACT_STRAND_CAP=abc" \
-         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes" "TESSERACT_ONE_PLACE=3" "TESSERACT_ONE_PLACE=on" "TESSERACT_END_SOLVER=3" "TESSERACT_END_SOLVER=on" "TESSERACT_SHORT_PIECES=2" "TESSERACT_THIN_ORGANISM=2" "TESSERACT_LABEL_READS_ONLY=2" "TESSERACT_REPLICON_TRUE_DEPTH=on" \
-         "TESSERACT_ROUTE_SOLVER=3" "TESSERACT_ROUTE_SOLVER=on" "TESSERACT_ROUTE_LADDER=3"; do
+         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes" "TESSERACT_ONE_PLACE=3" "TESSERACT_ONE_PLACE=on" "TESSERACT_RING_PROOF=3" "TESSERACT_RING_PROOF=on" "TESSERACT_END_SOLVER=3" "TESSERACT_END_SOLVER=on" "TESSERACT_SECOND_LAYER=3" "TESSERACT_SECOND_LAYER=on" "TESSERACT_SHORT_PIECES=2" "TESSERACT_THIN_ORGANISM=2" "TESSERACT_LABEL_READS_ONLY=2" "TESSERACT_REPLICON_TRUE_DEPTH=on" \
+         "TESSERACT_ROUTE_SOLVER=3" "TESSERACT_ROUTE_SOLVER=on" "TESSERACT_ROUTE_LADDER=3" "TESSERACT_MOSAIC=4" "TESSERACT_MOSAIC=on"; do
   d="$TMP/e$(printf '%s' "$e" | tr -c 'A-Za-z0-9' '_')"; mkdir -p "$d"
   env "$e" "$BIN" -1 "$R1" -2 "$R2" -o "$d" -t 4 > "$d.log" 2>&1; rc=$?
   if [ "$rc" -ne 2 ]; then bad "reject env $e" "exit $rc, expected 2"
@@ -112,6 +112,51 @@ if [ -s "$TMP/ends1/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/endsnone" "
    && grep -q "^\[end-solver\] mode=1 contigs=" "$TMP/endsnone.log" && grep -q "^\[end-solver\] written joins=" "$TMP/ends1.log"; then
   ok "TESSERACT_END_SOLVER: 1 acts, and is what a run without the switch does"
 else bad "TESSERACT_END_SOLVER" "1 failed, did not say what it wrote, or differs from the default"; fi
+# The second layer, alone among the late steps: 0 says nothing, 2 writes to the log alone, 1 leaves files that agree with each other.
+for v in 0 2 1; do
+  mkdir -p "$TMP/second$v"
+  TESSERACT_MOSAIC=0 TESSERACT_RING_PROOF=0 TESSERACT_SECOND_LAYER=$v "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/second$v" -t 4 > "$TMP/second$v.log" 2>&1
+done
+if [ -s "$TMP/second0/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/second0" "$TMP/second2" \
+   && ! grep -q "^\[second-layer\]" "$TMP/second0.log" && grep -q "^\[second-layer\] mode=2 " "$TMP/second2.log" && ! grep -q '"second_layer"' "$TMP/second0/report.json" "$TMP/second2/report.json"; then
+  ok "TESSERACT_SECOND_LAYER: 0 is silent, 2 only logs"
+else bad "TESSERACT_SECOND_LAYER" "2 changed a file, or the log is not as it should be"; fi
+if [ -s "$TMP/second1/contigs.fasta" ] && grep -q "^\[second-layer\] mode=1 " "$TMP/second1.log" && grep -q '"second_layer"' "$TMP/second1/report.json" \
+   && python3 "$(dirname "$0")/check_outputs.py" -q --before "$TMP/second0" "$TMP/second1"; then
+  ok "TESSERACT_SECOND_LAYER: 1 acts, and its files agree"
+else bad "TESSERACT_SECOND_LAYER" "1 failed, or its files do not agree"; fi
+# Two texts that meet inside a contig, again alone: 0 says nothing; 2 writes to the log alone; 1 and 3 run; unset is the same run as 1.
+for v in none 0 2 1 3; do
+  mkdir -p "$TMP/mos$v"
+  if [ "$v" = none ]; then TESSERACT_SECOND_LAYER=0 TESSERACT_RING_PROOF=0 "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/mos$v" -t 4 > "$TMP/mos$v.log" 2>&1
+  else TESSERACT_SECOND_LAYER=0 TESSERACT_RING_PROOF=0 TESSERACT_MOSAIC=$v "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/mos$v" -t 4 > "$TMP/mos$v.log" 2>&1; fi
+done
+if [ -s "$TMP/mosnone/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/mosnone" "$TMP/mos1" && diff -rq -x 'report.*' "$TMP/mos0" "$TMP/mos2" \
+   && grep -q "^\[mosaic\] mode=1 " "$TMP/mosnone.log" && ! grep -q "^\[mosaic\]" "$TMP/mos0.log" && grep -q "^\[mosaic\] mode=2 " "$TMP/mos2.log"; then
+  ok "TESSERACT_MOSAIC: on by default, 0 is silent, 2 only logs"
+else bad "TESSERACT_MOSAIC" "0 or 2 changed a file, or the log is not as it should be"; fi
+if [ -s "$TMP/mos1/contigs.fasta" ] && [ -s "$TMP/mos3/contigs.fasta" ] && grep -q "^\[mosaic\] mode=1 " "$TMP/mos1.log" && grep -q "^\[mosaic\] mode=3 " "$TMP/mos3.log"; then
+  ok "TESSERACT_MOSAIC: 1 and 3 run"
+else bad "TESSERACT_MOSAIC" "1 or 3 failed or did not say what it did"; fi
+# The late steps together: all on log change nothing; all acting leave files that agree. The program for finished runs reads every file it
+# needs (written anew they are the same bytes) and does what the whole assembly does. Only the audit of new contig ends is not in a finished run.
+for v in 2 1; do
+  mkdir -p "$TMP/late$v"
+  TESSERACT_MOSAIC=$v TESSERACT_SECOND_LAYER=$v TESSERACT_RING_PROOF=$v "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/late$v" -t 4 > "$TMP/late$v.log" 2>&1
+done
+if [ -s "$TMP/late2/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/second0" "$TMP/late2"; then ok "late steps: all three on log change nothing"
+else bad "late steps" "on log they changed a file"; fi
+if [ -s "$TMP/late1/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/endsnone" "$TMP/late1" && python3 "$(dirname "$0")/check_outputs.py" -q --before "$TMP/second0" "$TMP/late1"; then ok "late steps: all three act, the files agree, and a run without switches does the same"
+else bad "late steps" "all three on: failed, or the files do not agree"; fi
+LATE="$(dirname "$BIN")/late-steps"
+if [ -x "$LATE" ]; then
+  if TESSERACT_MOSAIC=0 TESSERACT_SECOND_LAYER=0 TESSERACT_RING_PROOF=0 "$LATE" "$TMP/second0" "$R1" "$R2" "$TMP/late_same" 4 --rewrite > "$TMP/late_same.log" 2>&1 \
+     && bash "$(dirname "$0")/same_records.sh" --bytes "$TMP/second0" "$TMP/late_same"; then ok "late-steps: reads a finished run without loss"
+  else bad "late-steps" "the files written anew are not those of the run"; fi
+  if "$LATE" "$TMP/second0" "$R1" "$R2" "$TMP/late_alone" 4 > "$TMP/late_alone.log" 2>&1 && bash "$(dirname "$0")/same_records.sh" "$TMP/late1" "$TMP/late_alone"; then
+    ok "late-steps: a finished run gets the same files as the whole assembly"
+  else bad "late-steps" "not the files of the whole assembly"; fi
+else bad "late-steps" "not built (make late-steps)"; fi
 # ...and a valid configuration (the K2 arm) is accepted and recorded with parsed values.
 # 1.4.0: FIXES, PREFIX_MIN_BODY and DROPOUT_BRIDGE are on by default, so the K2 arm now also
 # names their 1.3.0 values (RELEASE_PLAN 1.4.0 step 4d).
@@ -263,8 +308,19 @@ vd=$(differs "$TMP/base" "$TMP/v18off")
   && ok "v1.8 flags set to off (${#v18off[@]}): outputs identical to unset" || bad "v1.8 flags off" "outputs differ:$vd"
 nf="$(newfiles "$TMP/base")$(newfiles "$TMP/v18off")"
 [ -z "$nf" ] && ! grep -q '"evaluation"' "$TMP/base/report.json" "$TMP/v18off/report.json" \
-  && ! grep -qE 'id="(evaluation|graph)"' "$TMP/base/report.html" "$TMP/v18off/report.html" \
+  && ! grep -q 'id="evaluation"' "$TMP/base/report.html" "$TMP/v18off/report.html" \
   && ok "v1.8 off: no ledger, evaluation or figure output" || bad "v1.8 off" "new output present:$nf"
+
+# 1.9.2: report.html carries the assembly graph for the browser to draw (on by default, report-only).
+mkdir -p "$TMP/noview"
+env TESSERACT_GRAPH_VIEW=0 "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/noview" -t 4 > "$TMP/noview.log" 2>&1
+gd=$(differs "$TMP/base" "$TMP/noview")
+[ -s "$TMP/noview/contigs.fasta" ] && [ -z "$gd" ] && ! grep -qE 'id="graph"|PlastrDraw|graph-data' "$TMP/noview/report.html" \
+  && ok "TESSERACT_GRAPH_VIEW=0: no graph in the report, outputs identical" || bad "TESSERACT_GRAPH_VIEW=0" "outputs differ:$gd, or a graph in the report"
+[ "$(grep -c 'id="graph-data"' "$TMP/base/report.html")" -eq 1 ] && grep -q 'PlastrDraw' "$TMP/base/report.html" \
+  && [ "$(grep -o '<script' "$TMP/base/report.html" | wc -l)" -eq "$(grep -o '</script>' "$TMP/base/report.html" | wc -l)" ] \
+  && ! grep -oE '(src|href)="https?:[^"]*"' "$TMP/base/report.html" | grep -q . \
+  && ok "the report carries the graph and its drawing script, and asks for nothing from outside" || bad "graph in report.html" "missing, or an address outside the file"
 
 printf '%s\n' '#!/bin/sh' \
   'printf '"'"'<svg xmlns="http://www.w3.org/2000/svg"><title>%s segments</title></svg>\n'"'"' "$(grep -c "^S" "$1")" > "$2"' \
@@ -383,8 +439,8 @@ if [ -f "$RUNNER" ]; then
     && grep -qE '^ +(OK|WARN) +evaluation ' "$TMP/ron/SUMMARY.txt" \
     && ok "tesseract --ledger --evaluate on: decisions.tsv, graph.svg and their summary lines" \
     || bad "tesseract --ledger --evaluate on" "missing output or summary line"
-  # auto (the default of both): with plastr, node and a mapper on the PATH the runner asks for
-  # the figure and the evaluation by itself. Stand-ins, so the check does not depend on what is
+  # auto (the default of both): with a mapper on the PATH the runner asks for the evaluation by
+  # itself, and the browser draws the graph; plastr and node are used only by --graph-figure on. Stand-ins, so the check does not depend on what is
   # installed: this plastr accepts exactly `draw --help` and `draw GRAPH.gfa -o OUT.svg`.
   mkdir -p "$TMP/fakebin"
   printf '%s\n' '#!/bin/sh' '[ "$1" = draw ] || exit 2' '[ "$2" = --help ] && exit 0' \
@@ -392,17 +448,25 @@ if [ -f "$RUNNER" ]; then
     'for a in "$@"; do case "$a" in --highlight=*) [ -s "${a#--highlight=}" ] || exit 5;; esac; done' \
     'printf '"'"'<svg xmlns="http://www.w3.org/2000/svg"><title>plastr %s segments</title></svg>\n'"'"' "$(grep -c "^S" "$2")" > "$4"' \
     > "$TMP/fakebin/plastr"
-  printf '%s\n' '#!/bin/sh' 'echo v20.0.0' > "$TMP/fakebin/node"   # figure_possible asks for node --version (>= 18)
+  printf '%s\n' '#!/bin/sh' 'echo v20.0.0' > "$TMP/fakebin/node"   # nothing here may need it
   printf '%s\n' '#!/bin/sh' 'exit 0' > "$TMP/fakebin/minimap2"
   chmod +x "$TMP/fakebin/plastr" "$TMP/fakebin/node" "$TMP/fakebin/minimap2"
   PATH="$TMP/fakebin:$PATH" TESSERACT_ASM="$ABSBIN" bash "$RUNNER" -1 "$R1" -2 "$R2" -o "$TMP/rauto" -t 4 \
       --gc-robust off > "$TMP/rauto.log" 2>&1; rc=$?
   ad=$(differs "$TMP/roff" "$TMP/rauto")
-  [ "$rc" -eq 0 ] && [ -z "$ad" ] && [ ! -e "$TMP/rauto/decisions.tsv" ] \
-    && grep -q "<title>plastr $(grep -c '^S' "$TMP/rauto/assembly_graph.gfa") segments</title>" "$TMP/rauto/graph.svg" \
-    && grep -qE '^ +OK +graph figure ' "$TMP/rauto/SUMMARY.txt" \
-    && ok "tesseract, auto with plastr and node on the PATH: figure drawn by 'plastr draw GFA -o SVG', outputs identical" \
-    || bad "tesseract --graph-figure auto" "exit $rc, outputs differ:$ad, or no figure"
+  [ "$rc" -eq 0 ] && [ -z "$ad" ] && [ ! -e "$TMP/rauto/decisions.tsv" ] && [ ! -e "$TMP/rauto/graph.svg" ] \
+    && grep -q 'id="graph-data"' "$TMP/rauto/report.html" && grep -qE '^ +OK +graph picture ' "$TMP/rauto/SUMMARY.txt" \
+    && ! grep -q 'id="graph-data"' "$TMP/roff/report.html" && ! grep -q 'graph picture' "$TMP/roff/SUMMARY.txt" \
+    && ok "tesseract, auto: the graph is in report.html, no graph.svg, outputs identical; off: no graph in the report" \
+    || bad "tesseract --graph-figure auto" "exit $rc, outputs differ:$ad, or the graph is missing from (or left in) a report"
+  PATH="$TMP/fakebin:$PATH" TESSERACT_ASM="$ABSBIN" bash "$RUNNER" -1 "$R1" -2 "$R2" -o "$TMP/rfig" -t 4 \
+      --gc-robust off --evaluate off --graph-figure on > "$TMP/rfig.log" 2>&1; rc=$?
+  ad=$(differs "$TMP/roff" "$TMP/rfig")
+  [ "$rc" -eq 0 ] && [ -z "$ad" ] && grep -q 'id="graph-data"' "$TMP/rfig/report.html" \
+    && grep -q "<title>plastr $(grep -c '^S' "$TMP/rfig/assembly_graph.gfa") segments</title>" "$TMP/rfig/graph.svg" \
+    && grep -qE '^ +OK +graph figure ' "$TMP/rfig/SUMMARY.txt" \
+    && ok "tesseract --graph-figure on, plastr and node on the PATH: also graph.svg, by 'plastr draw GFA -o SVG', outputs identical" \
+    || bad "tesseract --graph-figure on" "exit $rc, outputs differ:$ad, or no figure"
   grep -q "^\[config\] TESSERACT_EVAL_MAPPER=$TMP/fakebin/minimap2\$" "$TMP/rauto/assembly.log" \
     && grep -q '"evaluation": {' "$TMP/rauto/report.json" \
     && grep -qE '^ +(OK|WARN) +evaluation ' "$TMP/rauto/SUMMARY.txt" \

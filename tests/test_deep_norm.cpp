@@ -14,6 +14,7 @@
 //    exactly as they were.
 // 6. Two separate plasmids at 100x with chimeric pairs between them: never one group; a small
 //    circle that thinning starved of junction pairs is still nominated.
+#include "steady_draws.h"
 #include "deep_norm.h"
 #include "counter.h"
 #include "kmer.h"
@@ -404,7 +405,7 @@ Grouping twoPlasmids(double level, double rate, unsigned seed, double target = 2
     std::vector<std::string> g{randomSeq(60000), randomSeq(4000), randomSeq(6000)};
     std::vector<double> depth{30, 30 * level, 30 * level}, w;
     for (size_t i = 0; i < g.size(); ++i) w.push_back(depth[i] * static_cast<double>(g[i].size()));
-    std::discrete_distribution<size_t> pick(w.begin(), w.end());
+    draws::discrete_distribution<size_t> pick(w.begin(), w.end());
     const size_t n = static_cast<size_t>((w[0] + w[1] + w[2]) / (2.0 * len));
     auto fragment = [&](size_t i) {
         const size_t p = rng() % (i ? g[i].size() : g[i].size() - frag);

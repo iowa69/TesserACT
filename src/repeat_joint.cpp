@@ -20,6 +20,9 @@
 #include <unordered_map>
 #include <utility>
 
+#include "steady_random.h"
+#include "steady_sort.h"
+
 namespace ts {
 namespace rjoint {
 
@@ -111,7 +114,7 @@ public:
         }
         if (vals.empty()) return;
 
-        std::sort(vals.begin(), vals.end());
+        ::steady::sort(vals.begin(), vals.end());
         minLen_ = static_cast<double>(vals.front());
         maxLen_ = static_cast<double>(vals.back());
         if (maxLen_ <= minLen_) {
@@ -323,8 +326,8 @@ inline double prior(const Th& t) {
     for (int i = 0; i < P; ++i) { double z = (t[i] - m[i]) / s[i]; l -= .5 * z * z; if (std::abs(z) > 6) return -1e100; }
     double d = t[2] - t[0]; if (d > -.3) l -= 30 * (d + .3) * (d + .3); return l; }
 inline std::vector<Th> learn(const std::vector<Rep>& D, int mx, int steps, std::vector<Th> start, std::mt19937& g) {
-    std::normal_distribution<double> z; std::uniform_real_distribution<double> u;
-    std::vector<int> ord(D.size()), use; std::iota(ord.begin(), ord.end(), 0); std::shuffle(ord.begin(), ord.end(), g); double cost = 0;
+    steady::Normal z;
+    std::vector<int> ord(D.size()), use; std::iota(ord.begin(), ord.end(), 0); steady::shuffle(ord, g); double cost = 0;
     for (int i : ord) { double c = D[i].K * std::pow(2., D[i].K) + 4 * D[i].K * D[i].K; if (cost + c > 4e5 && use.size() >= 30) continue; cost += c; use.push_back(i); }
     Tab T; auto f = [&](const Th& t) { double l = prior(t); if (l < -1e99) return l; table(t, mx, T); for (int i : use) l += pairings(D[i], T, nullptr, 0); return std::isfinite(l) ? l : -1e100; };
     Th best = start[0]; double fb = -1e200; for (auto& t : start) { double v = f(t); if (v > fb) { fb = v; best = t; } }
@@ -334,7 +337,7 @@ inline std::vector<Th> learn(const std::vector<Rep>& D, int mx, int steps, std::
         for (int it = 0; it < n; ++it) {
             if (it % 25 == 0) for (int i = 0; i < P; ++i) for (int j = 0; j <= i; ++j) { double s = C[i][j] + (i == j ? 1e-5 : 0); for (int k = 0; k < j; ++k) s -= A[i][k] * A[j][k]; A[i][j] = i == j ? std::sqrt(std::max(s, 1e-9)) : s / A[j][j]; }
             Th p = t; double e[P]; for (double& x : e) x = z(g); for (int i = 0; i < P; ++i) for (int j = 0; j <= i; ++j) p[i] += sc * A[i][j] * e[j];
-            double fp = f(p), a = std::min(1., std::exp(std::min(0., fp - ft))); if (u(g) < a) { t = p; ft = fp; }
+            double fp = f(p), a = std::min(1., std::exp(std::min(0., fp - ft))); if (steady::uniform(g) < a) { t = p; ft = fp; }
             if (it < burn) { double r = 1 / std::pow(it + 2., .6); sc *= std::exp(r * (a - .27)); double d[P]; for (int i = 0; i < P; ++i) { d[i] = t[i] - mean[i]; mean[i] += r * d[i]; } for (int i = 0; i < P; ++i) for (int j = 0; j < P; ++j) C[i][j] += r * (d[i] * d[j] - C[i][j]); }
             else if ((it - burn) % 10 == 0) keep.push_back(t); } }
     return keep; }
@@ -343,7 +346,7 @@ inline std::vector<std::vector<Connection>> resolveOurs(const std::vector<Repeat
     using namespace rl; std::vector<std::vector<Connection>> out(repeats.size()); std::vector<int> known; for (int x : knownLengths) if (x > 0 && x < 1000000) known.push_back(x);
     LengthModel M; if (known.size() >= 20) M.fit(known); bool has = M.valid(); double span = std::max(1., M.hi() - M.lo());
     std::vector<Rep> D; std::vector<size_t> id; int mx = 0; double lo = has ? M.lo() : 0, hi = has ? M.hi() : 1; std::array<double, G> maxReach; maxReach.fill(-1e300);
-    std::sort(known.begin(), known.end()); std::vector<double> sm_; { size_t n = known.size(), m = std::min<size_t>(n, 2000); for (size_t i = 0; i < m; ++i) sm_.push_back(known[(size_t)((i + .5) * n / m)]); }
+    ::steady::sort(known.begin(), known.end()); std::vector<double> sm_; { size_t n = known.size(), m = std::min<size_t>(n, 2000); for (size_t i = 0; i < m; ++i) sm_.push_back(known[(size_t)((i + .5) * n / m)]); }
     for (size_t r = 0; r < repeats.size(); ++r) { const Repeat& q = repeats[r]; int K = q.K; if (K > 0) out[r].assign(K, {-1, 0}); if (K < 1 || K > 12) continue;
         Rep R; R.K = K; R.lr.fill(0); R.c.assign(K * K, Cell{}); std::vector<std::vector<int>> len(K * K);
         std::vector<long long> total(K * K, 0), seen(K * K, 0);   // more than 2000 for one pair of ends: 2000 spread over all of them (the input is sorted by length)
@@ -640,7 +643,7 @@ private:
         edges_.clear(); pdf_.clear(); logPdf_.clear(); surv0_.clear(); mom1_.clear();
         if (vw.empty()) return;
 
-        std::sort(vw.begin(), vw.end(),
+        ::steady::sort(vw.begin(), vw.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
         double totalW = 0.0;
         for (const auto& p : vw) totalW += p.second;
@@ -696,7 +699,7 @@ private:
             double v = weightedQuantile(vw, totalW, q);
             if (v > lo && v < hi) knots.push_back(v);
         }
-        std::sort(knots.begin(), knots.end());
+        ::steady::sort(knots.begin(), knots.end());
 
         // Deduplicate closely spaced knots
         const double minGap = std::max(1.0, 0.05 * bw);
@@ -1219,7 +1222,7 @@ inline void fitUnitNegBinMLE(const std::vector<int>& counts, const std::vector<d
         for (size_t i = 0; i < counts.size(); ++i) {
             if (counts[i] >= 0 && weights[i] > 0.0) pairs.emplace_back(counts[i], weights[i]);
         }
-        std::sort(pairs.begin(), pairs.end());
+        ::steady::sort(pairs.begin(), pairs.end());
         for (const auto& p : pairs) {
             if (!comp.empty() && comp.back().c == p.first) comp.back().w += p.second;
             else comp.push_back({p.first, 1.0, p.second});
@@ -2011,9 +2014,9 @@ std::vector<Site> findSites(const UnitigGraph& g, const std::vector<char>& ancho
             }
         }
         for (const Port p : all) (side[p] == 0 ? s.left : s.right).push_back(p);
-        std::sort(s.left.begin(), s.left.end());
-        std::sort(s.right.begin(), s.right.end());
-        std::sort(interior.begin(), interior.end());
+        ::steady::sort(s.left.begin(), s.left.end());
+        ::steady::sort(s.right.begin(), s.right.end());
+        ::steady::sort(interior.begin(), interior.end());
         s.interior = std::move(interior);
         const size_t most = std::max(s.left.size(), s.right.size()), least = std::min(s.left.size(), s.right.size());
         if (most < 2 || least < 1) return;                     // nothing to decide
@@ -2171,7 +2174,7 @@ void placeRead(const Input& in, size_t read, std::vector<Hit>& hits) {
         hits[kept++] = h;
     }
     hits.resize(kept);
-    std::sort(hits.begin(), hits.end(), [](const Hit& x, const Hit& y) {
+    ::steady::sort(hits.begin(), hits.end(), [](const Hit& x, const Hit& y) {
         return std::make_tuple(x.q0, x.q1, x.unitig, x.forward) < std::make_tuple(y.q0, y.q1, y.unitig, y.forward);
     });
 }
@@ -2327,7 +2330,7 @@ Tables collect(const Input& in, const std::vector<Site>& sites) {
     }
     // Copies of one molecule are one observation, as for the scaffold odds.
     const auto one = [](const Evidence& e) { return std::tie(e.site, e.i, e.j, e.molecule); };
-    std::sort(all.evidence.begin(), all.evidence.end(), [&](const Evidence& x, const Evidence& y) {
+    ::steady::sort(all.evidence.begin(), all.evidence.end(), [&](const Evidence& x, const Evidence& y) {
         return one(x) != one(y) ? one(x) < one(y) : x < y;
     });
     all.copies = all.evidence.size();
@@ -2335,10 +2338,10 @@ Tables collect(const Input& in, const std::vector<Site>& sites) {
                        all.evidence.end());
     all.copies -= all.evidence.size();
     // Sorted: nothing below depends on the number of threads.
-    std::sort(all.evidence.begin(), all.evidence.end());
-    std::sort(all.overhangs.begin(), all.overhangs.end());
-    std::sort(all.mates.begin(), all.mates.end());
-    std::sort(all.known.begin(), all.known.end());
+    ::steady::sort(all.evidence.begin(), all.evidence.end());
+    ::steady::sort(all.overhangs.begin(), all.overhangs.end());
+    ::steady::sort(all.mates.begin(), all.mates.end());
+    ::steady::sort(all.known.begin(), all.known.end());
     return all;
 }
 
@@ -2391,7 +2394,7 @@ Routes routesBetween(const Input& in, Port e, Port f, int maxLen) {
         const Port p = leavesBy(fr.nodes.back());
         for (const Link& l : g.nodes[portUnitig(p)].ends[portEnd(p)]) push(fr, l);
     }
-    std::sort(out.list.begin(), out.list.end());
+    ::steady::sort(out.list.begin(), out.list.end());
     out.list.erase(std::unique(out.list.begin(), out.list.end()), out.list.end());
     std::set<uint64_t> on;
     for (const Route& r : out.list) on.insert(r.begin(), r.end());

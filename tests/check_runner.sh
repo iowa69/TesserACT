@@ -96,5 +96,8 @@ chk "not_drawn from the engine is a WARN, not 'drawn into report.html'" $?
 ( cd "$T/p6" && FIGSTATUS=drawn RUN -1 r1.fq -2 r2.fq -o o2 --graph-figure on --gc-robust off --evaluate off >run.out 2>&1 )
 grep -q 'graph figure.*no report.html' "$T/p6/o2/SUMMARY.txt"; chk "drawn without a report.html says so" $? "$(grep 'graph figure' "$T/p6/o2/SUMMARY.txt")"
 
+# macOS has bash 3.2: there "${A[@]}" of an empty list stops the script ("unbound variable").
+bare=$(grep -nE '(^|[^+])"\$\{[A-Za-z_]+\[@\]\}"' "$ROOT/tesseract" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
+chk "every list that may be empty is written for bash 3.2" "$([ -z "$bare" ]; echo $?)" "$bare"
 [ "$fails" -eq 0 ] && echo "check_runner: ALL PASSED" || echo "check_runner: $fails FAILED"
 exit $((fails > 0))
