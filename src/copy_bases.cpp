@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "envflags.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace copybases {
@@ -88,7 +89,7 @@ public:
                 if (i + 1 >= static_cast<size_t>(kSeed)) words_.push_back({w, static_cast<uint32_t>(first[p] + i + 1 - kSeed)});
             }
         }
-        std::sort(words_.begin(), words_.end(), [](const Word& a, const Word& b) {
+        ::steady::sort(words_.begin(), words_.end(), [](const Word& a, const Word& b) {
             const uint32_t x = bucket(a.word), y = bucket(b.word);
             return x != y ? x < y : a.word != b.word ? a.word < b.word : a.at < b.at;
         });
@@ -152,7 +153,7 @@ public:
                 std::lock_guard<std::mutex> l(m);
                 inserts.push_back(d);
             }) || inserts.size() < 1000) return false;
-        std::sort(inserts.begin(), inserts.end());
+        ::steady::sort(inserts.begin(), inserts.end());
         low = inserts[inserts.size() / 500];
         high = inserts[inserts.size() - 1 - inserts.size() / 500];
         return true;
@@ -172,7 +173,7 @@ public:
                 if (b >= 0 && raw.qual[q] - 33 >= kGood) out.push_back({at.start + i, static_cast<uint8_t>(at.reverse ? 3 - b : b), at.reverse});
             }
         }
-        std::sort(out.begin(), out.end(), [](const Letter& a, const Letter& b) { return a.position != b.position ? a.position < b.position : a.reverse < b.reverse; });
+        ::steady::sort(out.begin(), out.end(), [](const Letter& a, const Letter& b) { return a.position != b.position ? a.position < b.position : a.reverse < b.reverse; });
         size_t w = 0;
         for (size_t i = 0; i < out.size();) {
             const bool twice = i + 1 < out.size() && out[i + 1].position == out[i].position;
@@ -212,7 +213,7 @@ private:
                 for (auto it = std::lower_bound(words_.begin() + bucket_[h], end, w, [](const Word& x, uint64_t y) { return x.word < y; }); it != end && it->word == w; ++it)
                     starts.push_back({static_cast<int64_t>(it->at) - from, static_cast<int>(std::upper_bound(first.begin(), first.end(), it->at) - first.begin()) - 1});
             }
-            std::sort(starts.begin(), starts.end());
+            ::steady::sort(starts.begin(), starts.end());
             starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
             for (const auto& s : starts) {
                 const std::string& t = text[static_cast<size_t>(s.second)];
@@ -379,7 +380,7 @@ Stats run(std::vector<std::string>& records, const std::vector<certainty::Librar
     if (relative.size() < 100) return done("too little unique sequence");
 
     Law law;
-    std::sort(relative.begin(), relative.end());
+    ::steady::sort(relative.begin(), relative.end());
     {
         const size_t a = relative.size() / 50, b = relative.size() - a;
         double mean = 0, variance = 0;

@@ -1,5 +1,6 @@
 // See end_state.h.
 #include "end_state.h"
+#include "steady_sort.h"
 
 #include <array>
 #include <atomic>
@@ -244,7 +245,7 @@ Mapper::Mapper(const State& s) : contigs_(static_cast<int>(s.contigs.size())) {
         key[t] = std::min(h[0], h[1]);
     }
     vector<uint64_t> sorted = key;
-    std::sort(sorted.begin(), sorted.end());
+    ::steady::sort(sorted.begin(), sorted.end());
     sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
     for (const uint64_t k : key) rank_.push_back(static_cast<uint32_t>(std::lower_bound(sorted.begin(), sorted.end(), k) - sorted.begin()));
 }
@@ -273,7 +274,7 @@ void Mapper::map(const uint8_t* raw, int n, vector<Hit>& out) const {
             if (diagonals.size() - mark > static_cast<size_t>(kMany)) diagonals.resize(mark);
             if (w >= n - kWord) break;
         }
-        std::sort(diagonals.begin(), diagonals.end());
+        ::steady::sort(diagonals.begin(), diagonals.end());
         diagonals.erase(std::unique(diagonals.begin(), diagonals.end()), diagonals.end());
         for (const int64_t x : diagonals) {
             const int t = static_cast<int>(x >> 40);
@@ -309,7 +310,7 @@ void Mapper::map(const uint8_t* raw, int n, vector<Hit>& out) const {
         const bool turn = turned_[h.target] != 0;
         return std::array<int64_t, 4>{{rank_[h.target], turn ? length(h.target) - h.pos - n : h.pos, (h.rev != 0) != turn, h.target}};
     };
-    std::sort(all.begin(), all.end(), [&](const Hit& a, const Hit& b) {
+    ::steady::sort(all.begin(), all.end(), [&](const Hit& a, const Hit& b) {
         const bool ca = a.target < contigs_, cb = b.target < contigs_;
         if (ca != cb) return ca;
         if (score(a) != score(b)) return score(a) > score(b);
@@ -539,10 +540,54 @@ private:
     vector<vector<int64_t>> sum_[2];
 };
 
+// The contigs that teach the library, and the places in them.
+class Teachers {
+public:
+    Teachers(const State& s, bool anyLength) : any_(anyLength), in_(s.contigs.size(), 0) {
+        if (!any_) return;
+        vector<int> size;
+        double all = 0, sum = 0;
+        for (const Contig& c : s.contigs) { size.push_back(static_cast<int>(c.seq.size())); all += size.back(); }
+        vector<int> order(size);
+        ::steady::sort(order.rbegin(), order.rend());
+        for (const int n : order) { least_ = n; if ((sum += n) >= all / 2) break; }
+        for (size_t c = 0; c < size.size(); ++c) in_[c] = size[c] >= least_;
+    }
+    bool teaches(int c, int length, int lo, int hi) const {
+        return any_ ? in_[c] != 0 : length >= kLongContig && lo > kInside && hi < length - kInside;
+    }
+    // far enough from both ends to say that a mate should have been seen; with short contigs that is asked when the reach is known
+    bool deep(int c, int length, int lo, int hi) const {
+        return any_ ? in_[c] != 0 : length >= kLongContig && lo >= 2 * kInside && hi <= length - 2 * kInside;
+    }
+    // Every length by the share of places it had: a contig of n bases has n - l + 1 for a molecule of l. The sum stays the number of pairs seen.
+    void correct(const State& s, vector<double>& insert) const {
+        double before = 0, after = 0, most = 0;
+        vector<double> places(insert.size(), 0);
+        for (size_t c = 0; c < in_.size(); ++c) {
+            if (!in_[c]) continue;
+            const int n = static_cast<int>(s.contigs[c].seq.size());
+            most += n;
+            for (int l = 1; l < static_cast<int>(insert.size()) && l <= n; ++l) places[l] += n - l + 1;
+        }
+        for (size_t l = 0; l < insert.size(); ++l) {
+            before += insert[l];
+            if (insert[l] > 0) insert[l] *= most / std::max(1.0, places[l]);
+            after += insert[l];
+        }
+        if (after > 0) for (double& x : insert) x *= before / after;
+    }
+
+private:
+    bool any_;
+    vector<char> in_;
+    int least_ = 0;
+};
+
 }  // namespace
 
 State makeState(const vector<string>& contigs, const vector<char>& closed, const Graph& graph,
-                const std::function<PairSource()>& open, int threads) {
+                const std::function<PairSource()>& open, int threads, const Learning& way) {
     threads = std::max(1, std::min(threads, 256));
     State s;
     s.overlap = graph.overlap;
@@ -581,6 +626,10 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
     vector<uint8_t> skip;
     vector<std::pair<uint64_t, uint32_t>> key;       // the first bases of both mates, in either order: the name of the molecule
     uint64_t stray = 0, strayOf = 0;
+    const Teachers teachers(s, way.shortContigs);
+    vector<uint64_t> strayAt, strayAtOf;             // with short contigs: by the way to the end the mate looks at
+    vector<std::pair<uint64_t, uint32_t>> own;       // with numbers of our own: by all that a pair says
+    if (way.shortContigs) { strayAt.assign(kFar + 1, 0); strayAtOf.assign(kFar + 1, 0); }
     // on a side road and as good there as on any contig
     auto onSide = [&](const Look& l) {
         for (int m = 0; m < 2; ++m)
@@ -607,11 +656,21 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
                 if (score(l.h[m][j]) >= score(l.h[m][0]) - kAsGood) depth.add(l.h[m][j], M.length(l.h[m][j].target), l.same[m]);
         }
         const size_t number = b.first + i;
+        uint64_t all = number;
+        if (way.ownNumbers) {
+            all = 1469598103934665603ULL;
+            for (int m = 0; m < 2; ++m) {
+                const uint8_t* r = b.raw(i, m);
+                for (int j = 0; j < l.length[m]; ++j) all = (all ^ r[j]) * 1099511628211ULL;
+                all = mix(all + 1);
+            }
+            own.push_back({all, static_cast<uint32_t>(number)});
+        }
         if (l.plain) {
             const int length = M.length(l.h[0][0].target);
-            if (length >= kLongContig && l.lo > kInside && l.hi < length - kInside) {
+            if (teachers.teaches(l.h[0][0].target, length, l.lo, l.hi)) {
                 ++L.insert[l.insert];
-                if ((number & 7) == 0)
+                if ((all & 7) == 0)
                     for (int m = 0; m < 2; ++m) {
                         const Hit& x = l.h[m][0];
                         const uint8_t *r = b.raw(i, m), *g = M.bases(x.target);
@@ -636,7 +695,8 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
             if (l.same[m] != 1 || score(l.h[m][0]) < l.length[m] - 12) continue;
             const Hit& x = l.h[m][0];
             const int length = M.length(x.target), o = 1 - m;
-            if (length < kLongContig || x.pos + x.from < 2 * kInside || x.pos + x.to > length - 2 * kInside) continue;
+            const int room = std::min(kFar, std::max(0, x.rev ? x.pos + l.length[m] : length - x.pos));
+            if (!teachers.deep(x.target, length, x.pos + x.from, x.pos + x.to)) continue;
             if (!l.contigs[o] || score(l.h[o][0]) < 40) continue;
             ++strayOf;
             bool near = false;
@@ -645,6 +705,7 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
                 near = near || (y.target == x.target && std::abs(2 * (y.pos - x.pos) + l.length[o] - l.length[m]) < 2 * kFar);
             }
             stray += !near;
+            if (way.shortContigs) { ++strayAtOf[room]; strayAt[room] += !near; }
         }
         if (!l.n[0] && !l.n[1]) { ++L.homeless; skip.push_back(1); return; }
         const bool silent = l.plain && !nearEnd(l, kFar) && !onSide(l);
@@ -652,6 +713,7 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
         skip.push_back(silent);
     });
     depth.write(s);
+    if (way.shortContigs) teachers.correct(s, L.insert);
     L.strayMate = strayOf ? static_cast<double>(stray) / static_cast<double>(strayOf) : 0;
     double all = 0, sum = 0;
     for (const double x : L.insert) all += x;
@@ -660,7 +722,20 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
         if (!L.insertMedian && sum >= all / 2) L.insertMedian = static_cast<int32_t>(i);
         if (sum >= 0.995 * all) { L.reach = static_cast<int32_t>(i); break; }
     }
-    std::sort(key.begin(), key.end());
+    if (way.shortContigs) {                       // only a mate whose partner has room before the end of the contig can tell
+        stray = strayOf = 0;
+        for (int i = L.reach; i <= kFar; ++i) { stray += strayAt[i]; strayOf += strayAtOf[i]; }
+        L.strayMate = strayOf ? static_cast<double>(stray) / static_cast<double>(strayOf) : 0;
+    }
+    vector<uint32_t> name;                           // of a pair: its place in the files, or among all pairs by what they say
+    if (way.ownNumbers) {
+        ::steady::sort(own.begin(), own.end());
+        name.resize(own.size());
+        for (size_t i = 0; i < own.size(); ++i) name[own[i].second] = static_cast<uint32_t>(i);
+        vector<std::pair<uint64_t, uint32_t>>().swap(own);
+        for (auto& k : key) k.second = name[k.second];
+    }
+    ::steady::sort(key.begin(), key.end());
     vector<uint8_t> copy(key.size(), 0);
     for (size_t i = 1; i < key.size(); ++i) if (key[i].first == key[i - 1].first) { copy[key[i].second] = 1; ++L.copies; }
     vector<std::pair<uint64_t, uint32_t>>().swap(key);
@@ -671,7 +746,7 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
         const bool near = nearEnd(l, L.reach);
         if (l.plain && !near && !onSide(l)) { ++L.plain; return; }
         Fragment f;
-        f.id = static_cast<uint32_t>(b.first + i);
+        f.id = name.empty() ? static_cast<uint32_t>(b.first + i) : name[b.first + i];
         f.hit0 = static_cast<uint32_t>(s.hits.size());
         f.copy = copy[f.id];
         for (int m = 0; m < 2; ++m) f.n[m] = static_cast<uint8_t>(l.n[m]);
@@ -679,6 +754,7 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
         s.fragments.push_back(f);
         s.reads.add(f.id, b.raw(i, 0), l.length[0], b.raw(i, 1), l.length[1], near && !f.copy);
     });
+    if (way.ownNumbers) ::steady::sort(s.fragments.begin(), s.fragments.end(), [](const Fragment& x, const Fragment& y) { return x.id < y.id; });
     s.indexEnds();
     return s;
 }

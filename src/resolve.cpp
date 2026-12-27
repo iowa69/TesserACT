@@ -17,6 +17,7 @@
 #include "v18_flags.h"
 
 #include "organism.h"   // forEachMarkerKmer, for the plasmid vouch below
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <atomic>
@@ -395,7 +396,7 @@ void PairedResolver::fitGcAwareRepeatThresholds() {
     wBegin[n] = wins.size();
 
     auto wmedian = [](std::vector<std::pair<double, double>>& v) {
-        std::sort(v.begin(), v.end());
+        ::steady::sort(v.begin(), v.end());
         double tot = 0;
         for (const auto& x : v) tot += x.second;
         double acc = 0;
@@ -854,7 +855,7 @@ void PairedResolver::buildSupport() {
             for (const auto& kv : v) sameFrags_[kv.first].push_back(kv.second);
             std::vector<std::pair<uint32_t, rival::SameFragment>>().swap(v);
         }
-        for (auto& v : sameFrags_) std::sort(v.begin(), v.end());
+        for (auto& v : sameFrags_) ::steady::sort(v.begin(), v.end());
     }
 
     for (auto& sup : localSupport) {
@@ -876,7 +877,7 @@ void PairedResolver::buildSupport() {
         ++insertHistogram_[bin];
     }
     if (all.size() >= 1000) {
-        std::sort(all.begin(), all.end());
+        ::steady::sort(all.begin(), all.end());
         // Trim the tails before fitting: chimeric pairs and mismapped reads sit
         // far out and would inflate the standard deviation badly.
         const size_t lo = all.size() / 100;
@@ -1981,7 +1982,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     if (jg.threadReach) {
         const size_t stride = std::max<size_t>(1, reads_.size() / 200000);
         for (size_t i = 0; i < reads_.size(); i += stride) readLenSample.push_back(reads_.length(i));
-        std::sort(readLenSample.begin(), readLenSample.end());
+        ::steady::sort(readLenSample.begin(), readLenSample.end());
     }
 
     // R3 (TESSERACT_ROUTE_LINKED, default off): among `subset` (indices into `cands`, routes that
@@ -2503,14 +2504,14 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     std::vector<uint64_t> out;
                     for (const Link& l : g_.exits(unitigOf(o), orientOf(o)))
                         if (!g_.nodes[l.to].deleted) out.push_back(orientedId(l.to, UnitigGraph::enterOrient(l)));
-                    std::sort(out.begin(), out.end());
+                    ::steady::sort(out.begin(), out.end());
                     return out;
                 };
                 auto predSet = [&](uint64_t o) {   // the unitigs that enter oriented node o
                     std::vector<uint64_t> out;
                     for (const Link& l : g_.exits(unitigOf(o), 1 - orientOf(o)))
                         if (!g_.nodes[l.to].deleted) out.push_back(flip(orientedId(l.to, UnitigGraph::enterOrient(l))));
-                    std::sort(out.begin(), out.end());
+                    ::steady::sort(out.begin(), out.end());
                     return out;
                 };
                 std::vector<int> entering(tailFirst.size(), 2);
@@ -2523,7 +2524,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                         const std::vector<uint64_t> p = predSet(x);
                         enter.insert(enter.end(), p.begin(), p.end());
                     }
-                    std::sort(enter.begin(), enter.end());
+                    ::steady::sort(enter.begin(), enter.end());
                     enter.erase(std::unique(enter.begin(), enter.end()), enter.end());
                     entering[m] = static_cast<int>(enter.size());
                     if (enter.size() > 1) {
@@ -3297,7 +3298,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     for (size_t i = 0; i < cands.size(); ++i) {
                         if (scores[i] * tieRatio_ >= best) lengths.push_back(interLenOf(cands[i]));
                     }
-                    std::sort(lengths.begin(), lengths.end());
+                    ::steady::sort(lengths.begin(), lengths.end());
                     lengths.erase(std::unique(lengths.begin(), lengths.end()), lengths.end());
                     if (lengths.size() > 1) {
                         std::vector<int> spans;
@@ -3324,7 +3325,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                         // -t dependent order and the floating-point totals below differ in the
                         // last bits with the thread count. A canonical order makes them exact.
                         ++roDecisions;
-                        if (fixRouteOrder) { std::sort(spans.begin(), spans.end()); ++roSorted; }
+                        if (fixRouteOrder) { ::steady::sort(spans.begin(), spans.end()); ++roSorted; }
                         const auto allocated = detail::routeDistanceAllocation(routeDensity_, spans, lengths, &contrast, linkBar);
                         if (joinTrace_) {
                             // Exact bits (%a): the [routedistance] line's %.6f hides -t differences.
@@ -4978,7 +4979,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 const double score = static_cast<double>(kv.second.size());
                 if (score > best[idx].score ||
                     (score == best[idx].score && kv.first < best[idx].partner)) {
-                    std::sort(kv.second.begin(), kv.second.end());
+                    ::steady::sort(kv.second.begin(), kv.second.end());
                     best[idx].score = score;
                     best[idx].partner = kv.first;
                     best[idx].gap = kv.second[kv.second.size() / 2];
@@ -5546,7 +5547,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 ++paMates;
             }
         }
-        std::sort(ends.begin(), ends.end(), std::greater<long>());
+        ::steady::sort(ends.begin(), ends.end(), std::greater<long>());
         size_t keep = 0;
         if (static_cast<int>(ends.size()) >= paM && paM > 0) {
             if (paPosMode) {

@@ -6,6 +6,7 @@
 #include <cstdio>
 
 #include "p2_json.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace p2 {
@@ -55,7 +56,7 @@ void SelfQa::prepare(const std::vector<std::string>& records, const std::vector<
         forEachCanon31(s.data(), s.size(), [&](size_t, uint64_t c) {
             if (sqaSampled(c, kSqaSample)) spike_.push_back(c);
         });
-    std::sort(spike_.begin(), spike_.end());
+    ::steady::sort(spike_.begin(), spike_.end());
     spike_.erase(std::unique(spike_.begin(), spike_.end()), spike_.end());
 }
 
@@ -65,7 +66,7 @@ void SelfQa::addShort(const std::string& s) {
 
 void SelfQa::alsoWritten(const std::vector<std::string>& pieces) {
     for (const std::string& s : pieces) addShort(s);
-    std::sort(short_.begin(), short_.end());
+    ::steady::sort(short_.begin(), short_.end());
     short_.erase(std::unique(short_.begin(), short_.end()), short_.end());
 }
 
@@ -123,10 +124,10 @@ SelfQaResult SelfQa::finish(uint64_t reads, uint64_t readBases) const {
     r.qvRead0 = sqaQv(r.asmRead0, r.asmPos);
     r.qvSolid = sqaQv(r.asmBelowValley, r.asmPos);
     r.spikeRef = spike_.size();
-    std::sort(spikeCounts.begin(), spikeCounts.end());
+    ::steady::sort(spikeCounts.begin(), spikeCounts.end());
     r.spikeMedianCn = spikeCounts.empty() ? 0 : static_cast<double>(spikeCounts[spikeCounts.size() / 2]) / peak;
     r.alarm = r.missingBpEst(kSqaBins - 1) >= kSqaAlarmBp;
-    std::sort(r.missingHi.begin(), r.missingHi.end(), [](const auto& a, const auto& b) {
+    ::steady::sort(r.missingHi.begin(), r.missingHi.end(), [](const auto& a, const auto& b) {
         if (a.second != b.second) return a.second > b.second;
         return a.first < b.first;
     });

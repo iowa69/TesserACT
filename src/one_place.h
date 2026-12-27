@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -86,6 +87,7 @@ struct Join {
     double odds = 0, lengthOdds = 0;        // for the neighbour; for the sequence in between
     std::string open;                       // why it is not made; empty = made
     bool link = false;                      // not made, but the neighbour is proven and molecules cross
+    bool first = false;                     // a link that goes before the gaps that the scaffolds have already
     int bridges = 0, distance = 0;          // pairs with a mate fixed on each side; how far apart the ends are by their lengths
     Proof proof;
     double copyX = 1, copyY = 1;            // depth of the two contigs, in units of the usual
@@ -141,6 +143,7 @@ struct Written {
     std::vector<double> depths;
 };
 Written written(const Records& r);
+std::string withGroup(const std::string& tag, size_t group);   // "_plas_3..." with another number, any other tag as it is
 
 struct Applied {
     size_t joins = 0, records = 0;          // joins written; contigs that hold them
@@ -154,10 +157,20 @@ struct Applied {
     std::vector<Spot> spots;                // where the bases of each join stand in its contig
     struct Letter { size_t piece, at; };
     std::vector<Letter> changed;            // letters written anew after joining
+    std::vector<size_t> linked;             // the links that were written, by their number among the joins
+    size_t renewed = 0, displaced = 0;      // Join::first: gaps between the same two contigs that got its length; gaps that gave way to one
+    struct Moved { size_t piece = SIZE_MAX; int sign = 1; long shift = 0, from = 0, to = 0; };
+    std::vector<Moved> moved;               // of every old piece: its base b, from <= b < to, is base sign * b + shift of the new piece
 };
 // Writes the made joins into the records, and the links as N between two contigs of one scaffold. `joins` count the written pieces (drop == 0) in order. Nothing is touched
 // without a made join.
+// A link takes ends that no join and no gap has. One with `first` yields to joins only: the gap that stood at its end gives way, and its
+// length is reckoned from the end of the contig, over bases that the trim took from there and the scaffold still shows. It is left out
+// where a piece that is not written stands behind the end: that piece would be lost.
 Applied apply(const std::vector<Join>& joins, Records& r);
+// The rows of the edit table that `before` holds ("feature, operation, start, end, bases" of a contig), where their letters stand now. `moved`:
+// for every old piece the new ones that hold parts of it. A row none of whose letters are left goes.
+void follow(Applied& before, const std::vector<std::vector<Applied::Moved>>& moved);
 
 // The bases near the joins, judged once more on the joined text by base_certainty: `fresh` replaces what was known
 // within `near` of every join. Returns the joins whose own bases fail: one that no read covers, or two and more in doubt
@@ -165,6 +178,10 @@ Applied apply(const std::vector<Join>& joins, Records& r);
 // The solver for ends has weighed its text with the number of its molecules, and says itself which letters are open: against its joins
 // count the letters alone that the reads contradict (Action::Mask) or that no read covers.
 struct Review { int rounds = 0; size_t refused = 0, sites = 0, masked = 0; std::string idle; };
+// In the zones `fresh` replaces what was known of the bases. One that the reads across a join did not settle (best == 'N') stays open.
+struct Zone { size_t from, to; };
+using Zones = std::map<size_t, std::vector<Zone>>;            // by scaffold
+void renew(const Zones& zones, const std::vector<certainty::Site>& fresh, std::vector<certainty::Site>& uncertain, Review& v);
 std::vector<size_t> review(const Applied& done, Records& r, const std::vector<certainty::Site>& fresh, int near, double usual, Review& v);
 
 // The parts of the stage. ask: the pairs of `libraries` as sequenced, and what they say about the contigs. carry: writes the joins,

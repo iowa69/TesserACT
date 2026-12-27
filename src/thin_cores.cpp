@@ -12,6 +12,7 @@
 #include "envflags.h"
 #include "kmer.h"
 #include "weak_kmer.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace thinp {
@@ -111,7 +112,7 @@ std::vector<Arm> findArms(const std::vector<std::string>& records) {
             }
         }
     }
-    std::sort(ends.begin(), ends.end(), [](const End& a, const End& b) { return a.word != b.word ? a.word < b.word : a.record != b.record ? a.record < b.record : a.piece != b.piece ? a.piece < b.piece : a.right < b.right; });
+    ::steady::sort(ends.begin(), ends.end(), [](const End& a, const End& b) { return a.word != b.word ? a.word < b.word : a.record != b.record ? a.record < b.record : a.piece != b.piece ? a.piece < b.piece : a.right < b.right; });
     std::vector<uint64_t> filter(size_t{1} << 14, 0);
     for (const End& e : ends) { const uint64_t h = mix(e.word) >> 20; filter[(h >> 6) & 0x3FFF] |= uint64_t{1} << (h & 63); }
 
@@ -149,7 +150,7 @@ std::vector<Arm> findArms(const std::vector<std::string>& records) {
             });
         }
     }
-    std::sort(out.begin(), out.end(), [](const Arm& a, const Arm& b) {
+    ::steady::sort(out.begin(), out.end(), [](const Arm& a, const Arm& b) {
         return a.record != b.record ? a.record < b.record : a.edge != b.edge ? a.edge < b.edge : a.leaves != b.leaves ? a.leaves > b.leaves
              : a.from != b.from ? a.from < b.from : a.pieceFrom != b.pieceFrom ? a.pieceFrom < b.pieceFrom : a.fromEnd != b.fromEnd ? a.fromEnd < b.fromEnd : a.shared < b.shared; });
     return out;
@@ -179,7 +180,7 @@ std::vector<Core> coresOf(const std::vector<Arm>& arms, const std::vector<std::s
                     if (!arms[q].leaves && arms[q].edge == c.from) { in.insert({arms[q].from, arms[q].pieceFrom, arms[q].fromEnd}); c.in.push_back(arms[q].from); c.sharedIn = std::max(c.sharedIn, arms[q].shared); }
                     if (arms[q].leaves && arms[q].edge == c.to) { away.insert({arms[q].from, arms[q].pieceFrom, !arms[q].fromEnd}); c.out.push_back(arms[q].from); c.sharedOut = std::max(c.sharedOut, arms[q].shared); }
                 }
-                for (auto* v : {&c.in, &c.out}) { std::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
+                for (auto* v : {&c.in, &c.out}) { ::steady::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
                 c.loop = in.size() == 1 && in == away;
                 if (whole) out.push_back(std::move(c));
             }
@@ -269,7 +270,7 @@ std::vector<Core> judgeCores(const std::vector<std::string>& records, const Sequ
     // rest of it fits.
     std::vector<std::vector<std::pair<int32_t, bool>>> parts(records.size());   // edge, the shared stretch ends there
     for (const Core& c : cores) { parts[c.record].push_back({static_cast<int32_t>(c.from), false}); parts[c.record].push_back({static_cast<int32_t>(c.to), true}); }
-    for (auto& p : parts) { std::sort(p.begin(), p.end()); p.erase(std::unique(p.begin(), p.end()), p.end()); }
+    for (auto& p : parts) { ::steady::sort(p.begin(), p.end()); p.erase(std::unique(p.begin(), p.end()), p.end()); }
 
     // 1. Every word of the assembly with its places.
     struct Place { uint64_t word; uint32_t record; uint32_t pos; };   // pos * 2 + strand; word: the smaller of both strands
@@ -289,7 +290,7 @@ std::vector<Core> judgeCores(const std::vector<std::string>& records, const Sequ
             places.push_back({f < b ? f : b, static_cast<uint32_t>(r), static_cast<uint32_t>((p + 1 - kSeed) * 2 + (f < b ? 0 : 1))});
         }
     }
-    std::sort(places.begin(), places.end(), [](const Place& a, const Place& b) { return a.word != b.word ? a.word < b.word : a.record != b.record ? a.record < b.record : a.pos < b.pos; });
+    ::steady::sort(places.begin(), places.end(), [](const Place& a, const Place& b) { return a.word != b.word ? a.word < b.word : a.record != b.record ? a.record < b.record : a.pos < b.pos; });
     constexpr int kBits = 18;
     std::vector<uint32_t> first((size_t{1} << kBits) + 1, 0);
     for (const Place& p : places) ++first[(p.word >> (2 * kSeed - kBits)) + 1];
@@ -343,7 +344,7 @@ std::vector<Core> judgeCores(const std::vector<std::string>& records, const Sequ
                     ways.push_back({it->record, back ? at + (p + 1) : at - (p + 1 - kSeed), back});   // record position of read base 0 (back: one behind it)
                 }
             }
-            std::sort(ways.begin(), ways.end());
+            ::steady::sort(ways.begin(), ways.end());
             ways.erase(std::unique(ways.begin(), ways.end()), ways.end());
             int top = 0, second = 0;
             for (const Way& w : ways) {
@@ -440,9 +441,9 @@ std::vector<Core> judgeCores(const std::vector<std::string>& records, const Sequ
     places.clear(); places.shrink_to_fit();
     // Copies of one molecule count once, here and in everything that is derived from these lists: what stands
     // over a stretch and what is expected there have to be counted in the same way.
-    std::sort(molecules.begin(), molecules.end());
+    ::steady::sort(molecules.begin(), molecules.end());
     molecules.erase(std::unique(molecules.begin(), molecules.end(), [](const Molecule& a, const Molecule& b) { return a.same(b); }), molecules.end());
-    for (auto* v : {&splits, &besides}) { std::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
+    for (auto* v : {&splits, &besides}) { ::steady::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
     size_t fragments = 0;
     for (const Molecule& m : molecules) fragments += m.second >= 0;
 
@@ -466,7 +467,7 @@ std::vector<Core> judgeCores(const std::vector<std::string>& records, const Sequ
     };
     std::vector<std::vector<uint32_t>> edges(records.size());
     for (const Arm& a : arms) edges[a.record].push_back(a.edge);
-    for (auto& e : edges) std::sort(e.begin(), e.end());
+    for (auto& e : edges) ::steady::sort(e.begin(), e.end());
     auto clear = [&](uint32_t record, int64_t from, int64_t to) {   // and no other place meets the sequence on the way
         const auto it = std::lower_bound(edges[record].begin(), edges[record].end(), from, [](uint32_t e, int64_t x) { return static_cast<int64_t>(e) < x; });
         return it == edges[record].end() || static_cast<int64_t>(*it) > to;
@@ -494,7 +495,7 @@ std::vector<Core> judgeCores(const std::vector<std::string>& records, const Sequ
         if (m.second >= 0) starts.push_back({m.record, m.second});
     }
     for (size_t i = 1; i < firstOf.size(); ++i) firstOf[i] += firstOf[i - 1];
-    std::sort(starts.begin(), starts.end());
+    ::steady::sort(starts.begin(), starts.end());
     auto startsIn = [&](uint32_t record, int64_t from, int64_t to) {   // reads that start there
         if (from >= to) return 0.0;
         const auto at = [&](int64_t x) { return std::lower_bound(starts.begin(), starts.end(), std::pair<uint32_t, int32_t>(record, static_cast<int32_t>(x))); };
@@ -596,7 +597,7 @@ size_t cutCores(std::vector<std::string>& records, const std::vector<Core>& core
     for (size_t i = 0; i < origin.size(); ++i) origin[i] = i;
     size_t cuts = 0;
     for (auto& [r, v] : at) {
-        std::sort(v.begin(), v.end());
+        ::steady::sort(v.begin(), v.end());
         v.erase(std::unique(v.begin(), v.end()), v.end());
         cuts += v.size();
         std::vector<std::string> kept;

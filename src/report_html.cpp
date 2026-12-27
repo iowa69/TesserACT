@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "report.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace {
@@ -1305,20 +1306,24 @@ std::string sectionAssembly(const AssemblyReport& rep, const Verdict& v) {
 
     const double total = static_cast<double>(rep.totalLength);
     s += "<div class=\"cards\">";
-    s += card("Contigs", fmtInt(static_cast<double>(rep.contigs.size())),
+    // rep.contigs holds the records of scaffolds.fasta; the contigs of contigs.fasta are counted apart.
+    s += card("Contigs", fmtInt(static_cast<double>(rep.contigPieces)),
+              "N50 " + fmtBp(static_cast<double>(rep.contigN50)),
+              "Sequences written to contigs.fasta, without the short graph pieces named _short");
+    s += card("Scaffolds", fmtInt(static_cast<double>(rep.contigs.size())),
               "L50 " + fmtInt(static_cast<double>(rep.l50)),
-              "Sequences written to contigs.fasta");
+              "Sequences written to scaffolds.fasta: contigs in the order the read pairs show, with N between them");
     s += card("Total length", fmtBp(total), fmtInt(total) + " bp",
-              "Sum of every contig, gap bases included");
+              "Sum of every scaffold, gap bases included");
     s += card("Largest", fmtBp(static_cast<double>(rep.largest)),
               fmtPct(static_cast<double>(rep.largest), total) + " of total",
-              "Longest single contig");
-    s += card("N50", fmtBp(static_cast<double>(rep.n50)),
+              "Longest single scaffold");
+    s += card("Scaffold N50", fmtBp(static_cast<double>(rep.n50)),
               fmtInt(static_cast<double>(rep.n50)) + " bp",
-              "Half the assembly lies in contigs at least this long");
-    s += card("N90", fmtBp(static_cast<double>(rep.n90)),
+              "Half the assembly lies in scaffolds at least this long");
+    s += card("Scaffold N90", fmtBp(static_cast<double>(rep.n90)),
               fmtInt(static_cast<double>(rep.n90)) + " bp",
-              "90% of the assembly lies in contigs at least this long");
+              "90% of the assembly lies in scaffolds at least this long");
     s += card("GC", fmtPctValue(rep.gcPercent, 2), "of called bases",
               "G+C share, gap bases excluded");
     s += card("Mean coverage", fmtNum(rep.meanCoverage, 1) + "x", "length-weighted",
@@ -1357,7 +1362,7 @@ std::string sectionQuality(const AssemblyReport& rep, const Verdict& v) {
         "score above rests on.");
 
     // Phase 2 emit-B: what the run measured about its own content (each block only with its flag).
-    if (rep.p2.selfQa || rep.p2.ends || rep.p2.detect || rep.p2.provenance) {
+    if (rep.p2.selfQa || rep.p2.ends || rep.p2.detect || rep.p2.provenance || !rep.mosaicHtml.empty() || !rep.secondLayerHtml.empty()) {
         s += "<h4>Content and provenance checks</h4><ul class=\"note\">";
         if (rep.p2.selfQa) {
             s += std::string("<li><b>K-mer self-QA</b> ") + (rep.p2.alarm ? "<b>ALARM</b>: " : "") +
@@ -1374,6 +1379,8 @@ std::string sectionQuality(const AssemblyReport& rep, const Verdict& v) {
                  " terminal bases the reads do not support" +
                  (rep.p2.lowercasedBases ? std::string(", written in lower case in contigs.fasta") : std::string()) + ".</li>";
         }
+        if (!rep.mosaicHtml.empty()) s += "<li><b>One place for every contig</b>: " + rep.mosaicHtml + "</li>";
+        if (!rep.secondLayerHtml.empty()) s += "<li><b>Thin places</b>: " + rep.secondLayerHtml + "</li>";
         if (rep.p2.detect) {
             s += "<li><b>Organism detection</b> (report only, no model applied): best match " + htmlEscape(rep.p2.detectBest) +
                  " at " + fmtNum(rep.p2.detectBestScore, 3) + "; call " + htmlEscape(rep.p2.detectCall) + ".</li>";
@@ -1387,7 +1394,7 @@ std::string sectionQuality(const AssemblyReport& rep, const Verdict& v) {
 
     std::vector<const Criterion*> order;
     for (const Criterion& c : v.criteria) order.push_back(&c);
-    std::sort(order.begin(), order.end(), [](const Criterion* a, const Criterion* b) {
+    ::steady::sort(order.begin(), order.end(), [](const Criterion* a, const Criterion* b) {
         return (a->maxPoints - a->points) > (b->maxPoints - b->points);
     });
     size_t lossy = 0;
@@ -2000,6 +2007,9 @@ std::string sectionResolve(const AssemblyReport& rep) {
              "connecting them &mdash; the sequence in between was never assembled, so a run of Ns "
              "sized from the fragment model stands in for it. The order and orientation are "
              "supported by the reads; the bases themselves are not.</p>";
+    } else if (rep.secondLayerLinks > 0) {
+        s += "<p class=\"note\">This stage made no scaffold joins. The N in scaffolds.fasta come from "
+             "a later look at the open contig ends (section Quality checks, thin places).</p>";
     } else {
         s += "<p class=\"note\">No scaffold joins were made, so every contig is contiguous "
              "sequence with no N placeholders.</p>";
@@ -2088,7 +2098,7 @@ std::string sectionComposition(const AssemblyReport& rep) {
     std::vector<size_t> lens;
     lens.reserve(rep.contigs.size());
     for (const ContigRecord& c : rep.contigs) lens.push_back(c.length);
-    std::sort(lens.begin(), lens.end(), std::greater<size_t>());
+    ::steady::sort(lens.begin(), lens.end(), std::greater<size_t>());
     const double total = static_cast<double>(rep.totalLength);
 
     // --- length distribution, log-spaced bins

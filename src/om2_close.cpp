@@ -21,6 +21,7 @@
 #include "resolve.h"
 #include "seqio.h"
 #include "util.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace om2 {
@@ -228,7 +229,7 @@ struct Route {
 };
 
 std::string nodeSetKey(std::vector<uint32_t> nodes) {
-    std::sort(nodes.begin(), nodes.end());
+    ::steady::sort(nodes.begin(), nodes.end());
     nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
     std::string s;
     for (uint32_t n : nodes) { s += std::to_string(n); s += ','; }
@@ -323,7 +324,7 @@ Route searchRoute(const GraphView& gv, const RouteQuery& q, const std::vector<ui
         const auto it = E.find(kv.first);
         if (it != E.end() && kv.second + it->second <= q.maxFill) S.push_back(kv.first);
     }
-    std::sort(S.begin(), S.end());
+    ::steady::sort(S.begin(), S.end());
     std::unordered_map<uint32_t, uint32_t> id;   // oriented node -> local index (0 source, 1 target)
     id[q.oa] = 0;
     for (size_t i = 0; i < S.size(); ++i) id[S[i]] = static_cast<uint32_t>(i + 2);
@@ -472,7 +473,7 @@ Route searchRoute(const GraphView& gv, const RouteQuery& q, const std::vector<ui
         r.walks *= static_cast<double>(lens.size());
         std::vector<int64_t> next;
         for (int64_t s : sums) for (int64_t l : lens) next.push_back(s + l);
-        std::sort(next.begin(), next.end());
+        ::steady::sort(next.begin(), next.end());
         next.erase(std::unique(next.begin(), next.end()), next.end());
         if (next.size() > 256) next = {next.front(), next.back()};
         sums.swap(next);
@@ -646,7 +647,7 @@ void readGroups(const SequenceStore& rs, size_t r, const TagIndex& tags, std::ve
         const std::vector<uint32_t>* g = tags.find(fwd <= rev ? fwd : rev);
         if (g) out.insert(out.end(), g->begin(), g->end());
     }
-    std::sort(out.begin(), out.end());
+    ::steady::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
     if (out.size() > 16) out.resize(16);
 }
@@ -770,7 +771,7 @@ std::vector<int> largestRemainder(const std::vector<double>& w, int total) {
         given += out[i];
         rem.emplace_back(-(exact - out[i]), i);
     }
-    std::sort(rem.begin(), rem.end());
+    ::steady::sort(rem.begin(), rem.end());
     for (size_t i = 0; given < total && i < rem.size(); ++i, ++given) ++out[rem[i].second];
     return out;
 }
@@ -859,7 +860,7 @@ CloseStats runCloseStage(const CloseInputs& in, const CloseOptions& opt, std::ve
         for (size_t r = 0; r < seqs.size(); ++r) {
             if (seqs[r].size() >= static_cast<size_t>(opt.circMinLen)) bySize.emplace_back(seqs[r].size(), r);
         }
-        std::sort(bySize.begin(), bySize.end(), [](const std::pair<size_t, size_t>& a,
+        ::steady::sort(bySize.begin(), bySize.end(), [](const std::pair<size_t, size_t>& a,
                                                    const std::pair<size_t, size_t>& b) {
             return a.first != b.first ? a.first > b.first : a.second < b.second;
         });
@@ -1010,7 +1011,7 @@ CloseStats runCloseStage(const CloseInputs& in, const CloseOptions& opt, std::ve
                 it = siteId.emplace(s.key, static_cast<uint32_t>(siteBranchKeys.size())).first;
                 std::vector<std::pair<std::string, size_t>> order;
                 for (size_t b = 0; b < s.branchKey.size(); ++b) order.emplace_back(s.branchKey[b], b);
-                std::sort(order.begin(), order.end());
+                ::steady::sort(order.begin(), order.end());
                 std::vector<std::string> keys;
                 std::vector<std::vector<uint32_t>> nodes;
                 for (const auto& ob : order) { keys.push_back(ob.first); nodes.push_back(s.branches[ob.second]); }
@@ -1684,7 +1685,7 @@ CloseStats runCloseStage(const CloseInputs& in, const CloseOptions& opt, std::ve
     // ---- 10. write: contig-grade fills into the sequence, genome-only fills to the ledger ----
     std::vector<size_t> contigOrder;
     for (size_t i = 0; i < J.size(); ++i) if (J[i].accepted && J[i].contig) contigOrder.push_back(i);
-    std::sort(contigOrder.begin(), contigOrder.end(), [&](size_t a, size_t b) {
+    ::steady::sort(contigOrder.begin(), contigOrder.end(), [&](size_t a, size_t b) {
         if (J[a].rec != J[b].rec) return J[a].rec < J[b].rec;
         return J[a].nStart > J[b].nStart;   // right to left keeps earlier offsets valid
     });

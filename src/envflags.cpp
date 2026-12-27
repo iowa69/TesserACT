@@ -1,4 +1,5 @@
 #include "envflags.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <cctype>
@@ -58,6 +59,7 @@ const Spec kTable[] = {
     K("TESSERACT_TRUSTED_CARRY", Kind::Switch),
     K("TESSERACT_QC_INSERT", Kind::Switch),
     I("TESSERACT_THIN_CORES", 0, 2),                         // a contig that runs through a stretch two places share, each with a lost arm, is cut when molecules tie the arms the other way: 0 off, 1 act, 2 log only
+    I("TESSERACT_MOSAIC", 0, 3),                             // a finished contig that runs from one place into another is opened, or gets the letters of its own molecules; what the second layer joins or links is asked the same and left out when it runs into another place: 0 off, 1 act (one of the alpha rules), 2 log only, 3 act and open guesses too (mosaic.h)
     I("TESSERACT_WEAK_KMER", 0, 2),                          // k-mers below the cutoff witnessed between two vacant ends: 0 off, 1 admit, 2 log only
     // gap closing (assembler.cpp, gap_evidence.cpp)
     I("TESSERACT_GAPCLOSE", 0, kIntMax),                     // size_t
@@ -356,10 +358,14 @@ const Spec kTable[] = {
     // ---- end RS ----
     // ---- one molecule, one place (one_place.{h,cpp}, assembler.cpp) ----
     I("TESSERACT_ONE_PLACE", 0, 2),                          // the last joining step, on the finished contigs: reads, overlaps and graph roads weighed together, every end has one neighbour; 0 = off (default), 1 = act, 2 = log only
+    I("TESSERACT_RING_PROOF", 0, 2),                         // a circle whose length is open, since a loop in it turns within the reach of a pair, is written linear (p2_emit.h, oneLength); 0 = off, 1 = act (one of the alpha rules), 2 = log only
     // ---- end one place ----
     // ---- the solver for contig ends (end_solver.{h,cpp}, end_bridge.{h,cpp}, end_state.{h,cpp}, end_stage.{h,cpp}, assembler.cpp) ----
     I("TESSERACT_END_SOLVER", 0, 2),                         // asked just before one_place: what follows every contig end, by the ways of the graph and by the molecules alone; 0 = off, 1 = act (one of the alpha rules), 2 = log only
     // ---- end contig ends ----
+    // ---- the second layer (second_layer*.{h,cpp}, assembler.cpp) ----
+    I("TESSERACT_SECOND_LAYER", 0, 2),                       // behind the last joining step: every contig end that is still open, asked by three solvers that have to agree; 0 = off, 1 = act (one of the alpha rules), 2 = log only
+    // ---- end second layer ----
     I("TESSERACT_SHORT_PIECES", 0, 1),                       // graph pieces too short for a contig that hold a base no contig shows, written behind the contigs (short_pieces.h)
     I("TESSERACT_LABEL_READS_ONLY", 0, 1),                   // the depth in names, dp:f: and report counts reads alone, without the constant of the carried contigs (label_depth.h)
     I("TESSERACT_REPLICON_TRUE_DEPTH", 0, 1),                // the plasmid call sees the depth of all reads, those DEEP_NORM left out included (label_depth.h)
@@ -668,12 +674,12 @@ int validateEnvironment(std::FILE* log) {
         lines.push_back({name, "[config] " + name + "=" + p.canonical});
     }
     if (!errors.empty()) {
-        std::sort(errors.begin(), errors.end());
+        ::steady::sort(errors.begin(), errors.end());
         for (const auto& l : errors) std::fprintf(log, "%s\n", l.second.c_str());
         std::fflush(log);
         return 2;
     }
-    std::sort(lines.begin(), lines.end());
+    ::steady::sort(lines.begin(), lines.end());
     for (const auto& l : lines) std::fprintf(log, "%s\n", l.second.c_str());
     std::fflush(log);
     return 0;
@@ -697,7 +703,7 @@ std::vector<SetVariable> setVariables() {
         }
         out.push_back(v);
     }
-    std::sort(out.begin(), out.end(), [](const SetVariable& a, const SetVariable& b) { return a.name < b.name; });
+    ::steady::sort(out.begin(), out.end(), [](const SetVariable& a, const SetVariable& b) { return a.name < b.name; });
     return out;
 }
 

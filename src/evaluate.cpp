@@ -40,6 +40,7 @@
 #include "util.h"
 #include "v18_flags.h"
 #include "version.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace evaluate {
@@ -102,7 +103,7 @@ inline int codeOf(char c) { return kCodes.t[static_cast<unsigned char>(c)]; }
 
 std::size_t n50Of(std::vector<std::size_t> lens) {
     if (lens.empty()) return 0;
-    std::sort(lens.begin(), lens.end(), std::greater<std::size_t>());
+    ::steady::sort(lens.begin(), lens.end(), std::greater<std::size_t>());
     unsigned long long total = 0, acc = 0;
     for (std::size_t l : lens) total += l;
     for (std::size_t l : lens) {
@@ -114,7 +115,7 @@ std::size_t n50Of(std::vector<std::size_t> lens) {
 
 double weightedMedian(std::vector<std::pair<double, double>>& v) {
     if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
+    ::steady::sort(v.begin(), v.end());
     double tot = 0, acc = 0;
     for (const auto& x : v) tot += x.second;
     for (const auto& x : v) {
@@ -442,7 +443,7 @@ std::vector<Junction> inventory(const Input& in, std::vector<char>* withPath, st
         const std::size_t n = out.size() - first;
         std::vector<std::size_t> order(n);
         for (std::size_t x = 0; x < n; ++x) order[x] = first + x;
-        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        ::steady::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
             if (out[a].start != out[b].start) return out[a].start < out[b].start;
             if (out[a].end != out[b].end) return out[a].end < out[b].end;
             return a < b;
@@ -849,8 +850,8 @@ public:
             acc_[J.contig].byR.emplace_back(static_cast<uint32_t>(J.end), static_cast<uint32_t>(j));
         }
         for (ContigAcc& a : acc_) {
-            std::sort(a.byL.begin(), a.byL.end());
-            std::sort(a.byR.begin(), a.byR.end());
+            ::steady::sort(a.byL.begin(), a.byL.end());
+            ::steady::sort(a.byR.begin(), a.byR.end());
         }
     }
 
@@ -1001,8 +1002,8 @@ public:
                 run += a.depth[i];
                 a.depth[i] = run;
             }
-            std::sort(a.aln.begin(), a.aln.end());
-            std::sort(a.frag.begin(), a.frag.end());
+            ::steady::sort(a.aln.begin(), a.aln.end());
+            ::steady::sort(a.frag.begin(), a.frag.end());
         }
         // Expected spans per unit of depth: table[W] = sum over lengths l >= W of n(l) (l - W + 1).
         auto table = [](const std::vector<uint64_t>& hist) {
@@ -1580,7 +1581,7 @@ private:
                 sites.push_back(ls);
             }
         }
-        std::sort(sites.begin(), sites.end(), [](const LinkSite& a, const LinkSite& b) {
+        ::steady::sort(sites.begin(), sites.end(), [](const LinkSite& a, const LinkSite& b) {
             return a.pos != b.pos ? a.pos < b.pos : a.kind < b.kind;
         });
         std::vector<LinkSite> kept;
@@ -1603,7 +1604,7 @@ private:
 
     void flushGroup() {
         if (group_.size() >= 2) {
-            std::sort(group_.begin(), group_.end());
+            ::steady::sort(group_.begin(), group_.end());
             const std::size_t neigh = static_cast<std::size_t>(std::max(1, t_.linkNeighbours));
             for (std::size_t a = 0; a < group_.size(); ++a) {
                 if (group_[a].second == 'X') continue;
@@ -2053,7 +2054,7 @@ Result evaluateAssembly(const Input& in, const Options& opt, Detail* detailOut) 
             std::vector<Cluster> all = clipClusters(C.clipL, true, T, len);
             const std::vector<Cluster> rights = clipClusters(C.clipR, false, T, len);
             all.insert(all.end(), rights.begin(), rights.end());
-            std::sort(all.begin(), all.end(), [](const Cluster& x, const Cluster& y) {
+            ::steady::sort(all.begin(), all.end(), [](const Cluster& x, const Cluster& y) {
                 return x.pos != y.pos ? x.pos < y.pos : x.left > y.left;
             });
             std::vector<Junction> rows;
@@ -2637,7 +2638,7 @@ Result evaluateAssembly(const Input& in, const Options& opt, Detail* detailOut) 
     }
     // Distinct loci: REFUTED rows of one contig whose windows overlap or lie within linkGroupGap are one event.
     {
-        std::sort(refutedSpans.begin(), refutedSpans.end());
+        ::steady::sort(refutedSpans.begin(), refutedSpans.end());
         std::size_t curContig = static_cast<std::size_t>(-1), curEnd = 0;
         for (const auto& sp : refutedSpans) {
             if (sp.first == curContig && sp.second.first <= curEnd + static_cast<std::size_t>(std::max(0, T.linkGroupGap))) {
@@ -2662,7 +2663,7 @@ Result evaluateAssembly(const Input& in, const Options& opt, Detail* detailOut) 
         };
         std::vector<std::size_t> idx;
         for (std::size_t j = 0; j < D.junctions.size(); ++j) if (rankOf(D.junctions[j]) > 0) idx.push_back(j);
-        std::sort(idx.begin(), idx.end(), [&](std::size_t x, std::size_t y) {
+        ::steady::sort(idx.begin(), idx.end(), [&](std::size_t x, std::size_t y) {
             const Junction &a = D.junctions[x], &b = D.junctions[y];
             if (a.contig != b.contig) return a.contig < b.contig;
             if (a.start != b.start) return a.start < b.start;
@@ -2692,7 +2693,7 @@ Result evaluateAssembly(const Input& in, const Options& opt, Detail* detailOut) 
                 const int rk = rankOf(J);
                 if (rk > best || (rk == best && winner && J.pa + J.ap > winner->pa + winner->ap)) { best = rk; winner = &J; }
             }
-            std::sort(kinds.begin(), kinds.end());
+            ::steady::sort(kinds.begin(), kinds.end());
             for (std::size_t x = 0; x < kinds.size(); ++x) E.kinds += (x ? "+" : "") + kinds[x];
             E.verdict = verdictOfRank[best];
             E.cut = winner ? winner->cut : (E.start + E.end) / 2;
@@ -2721,7 +2722,7 @@ Result evaluateAssembly(const Input& in, const Options& opt, Detail* detailOut) 
             std::vector<std::size_t> pieces;
             for (std::size_t ci = 0; ci < nRec; ++ci) {
                 std::vector<std::size_t>& c = cuts[ci];
-                std::sort(c.begin(), c.end());
+                ::steady::sort(c.begin(), c.end());
                 c.erase(std::unique(c.begin(), c.end()), c.end());
                 std::size_t from = 0;
                 for (std::size_t cut : c) {

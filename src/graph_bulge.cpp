@@ -47,6 +47,7 @@
 
 #include "ledger.h"
 #include "selfcal.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -185,14 +186,14 @@ size_t UnitigGraph::removePathBulges(double ratio, size_t maxLen, double minIden
     auto succ = [&](uint32_t v) {
         std::vector<uint32_t> out;
         for (const Link& l : liveLinks(vnode(v), 1 - ventry(v))) out.push_back(vid(l.to, l.toEnd));
-        std::sort(out.begin(), out.end());
+        ::steady::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
         return out;
     };
     auto pred = [&](uint32_t v) {
         std::vector<uint32_t> out;
         for (const Link& l : liveLinks(vnode(v), ventry(v))) out.push_back(vid(l.to, 1 - l.toEnd));
-        std::sort(out.begin(), out.end());
+        ::steady::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
         return out;
     };

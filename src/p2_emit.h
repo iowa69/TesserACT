@@ -50,6 +50,7 @@ struct EmitConfig {
     CircMode circ = CircMode::Off;  // TESSERACT_P2_CIRC
     bool spikein = false;           // TESSERACT_P2_SPIKEIN
     int circleLr = 0;               // TESSERACT_CIRCLE_LR: 0 off, 1 act, 2 audit (circle_lr.h)
+    int ringProof = 0;              // TESSERACT_RING_PROOF: 0 off, 1 act, 2 log only
     bool recordStage() const { return circ != CircMode::Off || spikein; }
     bool any() const { return libGuard || recordStage(); }
 };
@@ -88,11 +89,18 @@ struct ClosureResult {
     std::string altDp;           // the other connectors, "<seg><sign>:<dp>" comma-separated
     long interior = 0;           // connector length - 2(k-1); negative = the ends overlap
     size_t viaOtherLinks = 0;
+    // TESSERACT_RING_PROOF: can the graph go round a piece of the circle once more?
+    long turn = -1;              // the bases that adds, the shortest such way (shorter than the circle); -1: there is none
+    std::string turnAt;          // "<piece>><the piece that follows it on that way>"
+    std::string neighbours;      // of the closing pieces, the circle's own ends left out: "<from>><to>:<length>:<depth>", behind
+                                 // the closing piece also the bases until it comes again that way, or "never"
     std::string note;
 };
 // `s` is the record as it would be written, `walk` its gap-free walk ((unitig << 1) | orient,
 // spelling `s` exactly), `g` the final graph. Mirrors graph_close.py decision for decision.
 ClosureResult closeWalk(const std::string& s, const std::vector<uint64_t>& walk, const UnitigGraph& g);
+// Fills `turn`, `turnAt` and `neighbours` of a closed circle.
+void lookForTurns(ClosureResult& r, const std::vector<uint64_t>& walk, const UnitigGraph& g);
 
 // Every way the final graph closes `walk` (TESSERACT_CIRCLE_LR). The segments reachable from the walk's last
 // segment before its first one must form a closed region: nothing enters or leaves it, it has no cycle and it
@@ -236,6 +244,17 @@ RecordStageResult applyRecordStage(RecordStageIn& in);
 std::string dropCircular(const std::string& tag);
 // `_plas_<n>...` without the group number; any other tag as it is.
 std::string dropGroup(const std::string& tag);
+
+// TESSERACT_RING_PROOF: is the length of the circle proven? The pairs across the join have shown that the end is followed by the
+// start (circle_lr.h). They cannot show how often the molecule goes round a loop on the way when one turn fits into the reach of a
+// pair (the library's own window): equal units in a row are such a loop, and the text holds the fewest turns. So a circle's
+// length is open when a piece of it can come again in the graph within that reach. Another neighbour of a piece says nothing
+// against the circle: where two plasmids share a stretch, the way back is the whole other plasmid, and pairs that took it
+// would have been seen to leave. Every piece is asked, not only the closing one, so the cut and the strand have no say.
+bool oneLength(const ClosureResult& closure, long reach);
+// On the finished records: a contig that carries `_circular` without that proof loses the word, in its name and in its row of
+// replicons.tsv; no base changes. `act` = false only writes the log. Returns how many lost it.
+size_t takeBackCircles(std::vector<EmitPiece>& pieces, std::vector<std::string>& scaffoldTags, RecordStageResult& r, bool act);
 
 // Side files (after the caller named the pieces).
 bool writeRepliconsTsv(const std::string& path, const RecordStageResult& r,

@@ -19,6 +19,7 @@
 #include "seqio.h"
 #include "tip_overlap.h"
 #include "util.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace gappost {
@@ -731,7 +732,7 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
     // A join is true for one copy of each unitig. A collapsed repeat that is joined on both ends can be entered from
     // one copy and left into the other, so such a unitig must be shown to be one copy, against its neighbours on
     // both sides. The surer join goes first.
-    std::sort(sure.begin(), sure.end(), [](const Join& x, const Join& y) { return x.p != y.p ? x.p > y.p : std::make_pair(x.a, x.b) < std::make_pair(y.a, y.b); });
+    ::steady::sort(sure.begin(), sure.end(), [](const Join& x, const Join& y) { return x.p != y.p ? x.p > y.p : std::make_pair(x.a, x.b) < std::make_pair(y.a, y.b); });
     std::map<uint64_t, uint64_t> partner;
     auto oneCopy = [&](uint32_t u, uint32_t v) {
         const double size = static_cast<double>(graph.nodes[u].seq.size());

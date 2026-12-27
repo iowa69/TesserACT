@@ -16,6 +16,7 @@
 #include "om2_ledger.h"
 #include "organism.h"
 #include "util.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace om2 {
@@ -37,7 +38,7 @@ bool isBase(char c) { return markerBaseCode(c) >= 0; }
 
 int64_t median(std::vector<int64_t> v) {
     if (v.empty()) return INT64_MIN;
-    std::sort(v.begin(), v.end());
+    ::steady::sort(v.begin(), v.end());
     return v[(v.size() - 1) / 2];
 }
 
@@ -199,7 +200,7 @@ bool strictPeriodic(const std::vector<int32_t>& sortedLens) {
 const char* strictVerdict(const StrictInput& s, const ClonalOptions& o) {
     if (s.overlap || s.n <= 1) return nullptr;
     std::vector<int32_t> W = s.walkLens;
-    std::sort(W.begin(), W.end());
+    ::steady::sort(W.begin(), W.end());
     auto tolW = [](int64_t x) { return std::max<int64_t>(500, std::llabs(x) / 10); };
     bool match = false;
     for (int32_t w : W) if (std::llabs(static_cast<int64_t>(w) - s.n) <= tolW(w)) match = true;
@@ -455,7 +456,7 @@ void ClonalEngine::selectNearest(const UnitigGraph& g) {
         if (r.dist < 0) r.dist = 0;
         all.push_back(std::move(r));
     }
-    std::sort(all.begin(), all.end(), [](const Relative& a, const Relative& b) {
+    ::steady::sort(all.begin(), all.end(), [](const Relative& a, const Relative& b) {
         if (a.dist != b.dist) return a.dist < b.dist;
         if (a.shared != b.shared) return a.shared > b.shared;
         return a.name < b.name;
@@ -528,7 +529,7 @@ std::vector<MarkerHit> ClonalEngine::hits(const std::string& s, bool exitSide) c
     }, model_.markerDenom());
     // A marker twice in one context names a local repeat.
     out.erase(std::remove_if(out.begin(), out.end(), [&](const MarkerHit& h) { return local[h.id] != 1; }), out.end());
-    std::sort(out.begin(), out.end(), [](const MarkerHit& a, const MarkerHit& b) {
+    ::steady::sort(out.begin(), out.end(), [](const MarkerHit& a, const MarkerHit& b) {
         return a.dist != b.dist ? a.dist < b.dist : a.id < b.id;
     });
     return out;
@@ -664,7 +665,7 @@ bool ClonalEngine::loadPlasmids(const std::string& path, const std::string& mode
         pl_.clear();
         return false;
     }
-    std::sort(pl_.begin(), pl_.end(), [](const PlTrack& a, const PlTrack& b) {
+    ::steady::sort(pl_.begin(), pl_.end(), [](const PlTrack& a, const PlTrack& b) {
         return a.rank != b.rank ? a.rank < b.rank : a.t.name < b.t.name;
     });
     return true;
@@ -740,7 +741,7 @@ void ClonalEngine::panelSupport(const std::vector<JunctionQuery>& qs, std::vecto
             for (const Ref& r : it->second) found.push_back(Found{r.q * 2u + r.side, t.oriented[i] >> 1, i});
         }
         if (found.empty()) continue;
-        std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) {
+        ::steady::sort(found.begin(), found.end(), [](const Found& a, const Found& b) {
             return a.key != b.key ? a.key < b.key : a.id < b.id;
         });
         const int64_t L = trackLength(t, model_.markerDenom());
@@ -890,7 +891,7 @@ ClonalStats runClonalStage(const ClonalInputs& in, ClonalEngine& eng, std::vecto
                         ++st.sizeAgree;
                     } else if (allDiff && nrun) {
                         std::vector<int64_t> gs = ts.gaps;
-                        std::sort(gs.begin(), gs.end());
+                        ::steady::sort(gs.begin(), gs.end());
                         const int64_t S = gs[(gs.size() - 1) / 2];
                         const int64_t tol = std::max<int64_t>(500, std::llabs(S) / 10);
                         bool walk = false;
@@ -940,7 +941,7 @@ ClonalStats runClonalStage(const ClonalInputs& in, ClonalEngine& eng, std::vecto
                     if (nrun && !assertedIsWalk) {
                         if (ts.placed >= 2 && ts.contra == 0 && !ts.gaps.empty()) {
                             std::vector<int64_t> gs = ts.gaps;
-                            std::sort(gs.begin(), gs.end());
+                            ::steady::sort(gs.begin(), gs.end());
                             const int64_t S = gs[(gs.size() - 1) / 2];
                             int64_t bestD = INT64_MAX;
                             for (const WalkClass& w : J.walks) {
@@ -1124,7 +1125,7 @@ ClonalStats runClonalStage(const ClonalInputs& in, ClonalEngine& eng, std::vecto
                 const char lm = r < layoutMembers.size() ? layoutMembers[r] : 0;
                 // round 2: resized N-runs first (a run is either cut or resized, never both)
                 if (!resizes[r].empty()) {
-                    std::sort(resizes[r].begin(), resizes[r].end());
+                    ::steady::sort(resizes[r].begin(), resizes[r].end());
                     std::string t;
                     size_t from = 0;
                     for (const auto& z : resizes[r]) {
@@ -1144,7 +1145,7 @@ ClonalStats runClonalStage(const ClonalInputs& in, ClonalEngine& eng, std::vecto
                     cuts[r].swap(nc);
                     seqs[r].swap(t);
                 }
-                std::sort(cuts[r].begin(), cuts[r].end());
+                ::steady::sort(cuts[r].begin(), cuts[r].end());
                 size_t from = 0;
                 for (const auto& c : cuts[r]) {
                     if (c.first > from) { out.push_back(seqs[r].substr(from, c.first - from)); outCov.push_back(cv); outLm.push_back(lm); }

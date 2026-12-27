@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "util.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace knots {
@@ -127,7 +128,7 @@ public:
         }
     }
     void done() {
-        std::sort(v_.begin(), v_.end(), [](const Seed& a, const Seed& b) { return a.first != b.first ? a.first < b.first : a.second < b.second; });
+        ::steady::sort(v_.begin(), v_.end(), [](const Seed& a, const Seed& b) { return a.first != b.first ? a.first < b.first : a.second < b.second; });
         v_.erase(std::unique(v_.begin(), v_.end()), v_.end());
         v_.shrink_to_fit();
         head_.assign((size_t(1) << kBits) + 1, 0);
@@ -208,7 +209,7 @@ public:
             if (++run >= kWord) v_.push_back({k, static_cast<uint32_t>(i + 1 - kWord)});
         }
         while ((size_t(1) << bits_) < v_.size() && bits_ < 24) ++bits_;
-        std::sort(v_.begin(), v_.end(), [&](const Seed& a, const Seed& b) {
+        ::steady::sort(v_.begin(), v_.end(), [&](const Seed& a, const Seed& b) {
             const size_t x = bucket(a.first), y = bucket(b.first);
             return x != y ? x < y : a < b;
         });
@@ -278,7 +279,7 @@ std::vector<Place> findKnots(const UnitigGraph& g, double* baseOut) {
     double all = 0, sum = 0, base = 0;
     for (const Unitig& u : g.nodes)
         if (!u.deleted && u.seq.size() >= kBaseLength) { d.push_back({u.coverage, static_cast<double>(u.seq.size())}); all += static_cast<double>(u.seq.size()); }
-    std::sort(d.begin(), d.end());
+    ::steady::sort(d.begin(), d.end());
     for (const auto& x : d) { sum += x.second; if (sum >= all / 2) { base = x.first; break; } }
     if (baseOut) *baseOut = base;
     if (!(base > 0)) return {};
@@ -311,7 +312,7 @@ std::vector<Place> findKnots(const UnitigGraph& g, double* baseOut) {
     }
     std::vector<const Group*> order;
     for (const auto& e : groups) if (e.second.exits.size() >= 2) order.push_back(&e.second);
-    std::sort(order.begin(), order.end(), [](const Group* a, const Group* b) {
+    ::steady::sort(order.begin(), order.end(), [](const Group* a, const Group* b) {
         return a->inner.size() != b->inner.size() ? a->inner.size() < b->inner.size() : a->exits < b->exits;
     });
 
@@ -389,7 +390,7 @@ Result run(const Input& in, Solver& solver) {
                 hit.clear();
                 touch.find(p.a, hit);
                 touch.find(p.b, hit);
-                std::sort(hit.begin(), hit.end());
+                ::steady::sort(hit.begin(), hit.end());
                 hit.erase(std::unique(hit.begin(), hit.end()), hit.end());
                 for (const int k : hit) {
                     Place& q = r.places[static_cast<size_t>(k)];
@@ -529,7 +530,7 @@ Installed install(const std::vector<Walk>& walks, const std::vector<char>& seed,
         ++out.laid;
         out.what.push_back("laid");
     }
-    std::sort(out.fixed.begin(), out.fixed.end());
+    ::steady::sort(out.fixed.begin(), out.fixed.end());
     out.fixed.erase(std::unique(out.fixed.begin(), out.fixed.end()), out.fixed.end());
     return out;
 }

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "base_certainty.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace copybases {
@@ -123,7 +124,7 @@ inline std::vector<Finding> walk(const std::vector<Column>& columns, const std::
             }
             if (h.span >= 0) heard.push_back(h);
         }
-        std::sort(heard.begin(), heard.end(), [](const Heard& a, const Heard& b) {
+        ::steady::sort(heard.begin(), heard.end(), [](const Heard& a, const Heard& b) {
             return a.span != b.span ? a.span > b.span : a.base != b.base ? a.base < b.base : a.reverse < b.reverse;
         });
         Finding best;

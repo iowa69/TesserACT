@@ -1,4 +1,5 @@
 #include "report_graph_view.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <cmath>
@@ -167,12 +168,12 @@ std::vector<Walk> placeBySequence(const Graph& g, const std::vector<std::string>
             const std::size_t p = n == 1 ? 0 : j * (room - 1) / (n - 1);
             words(s.substr(p, kWord), false, [&](std::uint64_t w) { mine.push_back(w); });
         }
-        std::sort(mine.begin(), mine.end());
+        ::steady::sort(mine.begin(), mine.end());
         mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
         taken[i] = static_cast<std::uint32_t>(mine.size());
         for (std::uint64_t w : mine) index.emplace_back(w, static_cast<std::uint32_t>(i));
     }
-    std::sort(index.begin(), index.end());
+    ::steady::sort(index.begin(), index.end());
     std::vector<Walk> out;
     std::vector<std::uint32_t> found(g.segs.size(), 0);
     std::vector<char> seen(index.size(), 0);
@@ -198,10 +199,49 @@ std::vector<Walk> placeBySequence(const Graph& g, const std::vector<std::string>
             if (2 * found[s] > taken[s] && g.segs[s].length <= 2 * seqs[c].size() + 1000) w.segs.push_back(s);
             found[s] = 0;
         }
-        std::sort(w.segs.begin(), w.segs.end());
+        ::steady::sort(w.segs.begin(), w.segs.end());
         out.push_back(std::move(w));
     }
     return out;
+}
+
+// What is left: a contig that is the smaller part of a segment, for it was opened there or ends there. It gets the segment that holds most of the
+// words taken from it, if that is more than half of them.
+void placeInside(const Graph& g, const std::vector<std::string>& seqs, const std::vector<std::size_t>& which, std::vector<Walk>& walks) {
+    constexpr std::size_t kPerContig = 48;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> index;   // word -> walk
+    std::vector<std::uint32_t> taken(walks.size(), 0);
+    for (std::size_t i = 0; i < walks.size(); ++i) {
+        const std::string& s = seqs[which[i]];
+        if (!walks[i].segs.empty() || s.size() < static_cast<std::size_t>(kWord)) continue;
+        const std::size_t room = s.size() - kWord + 1, n = std::min(room, kPerContig);
+        std::vector<std::uint64_t> mine;
+        for (std::size_t j = 0; j < n; ++j) words(s.substr(n == 1 ? 0 : j * (room - 1) / (n - 1), kWord), false, [&](std::uint64_t w) { mine.push_back(w); });
+        ::steady::sort(mine.begin(), mine.end());
+        mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
+        taken[i] = static_cast<std::uint32_t>(mine.size());
+        for (const std::uint64_t w : mine) index.emplace_back(w, static_cast<std::uint32_t>(i));
+    }
+    if (index.empty()) return;
+    ::steady::sort(index.begin(), index.end());
+    std::vector<std::uint32_t> best(walks.size(), 0), found(walks.size(), 0);
+    std::vector<std::size_t> in(walks.size(), 0), last(index.size(), g.segs.size());   // last: the segment that showed this word before
+    for (std::size_t s = 0; s < g.segs.size(); ++s) {
+        std::vector<std::uint32_t> hit;
+        words(g.segs[s].seq, false, [&](std::uint64_t w) {
+            for (auto it = std::lower_bound(index.begin(), index.end(), std::make_pair(w, std::uint32_t(0))); it != index.end() && it->first == w; ++it) {
+                std::size_t& seen = last[static_cast<std::size_t>(it - index.begin())];
+                if (seen == s) continue;
+                seen = s;
+                if (!found[it->second]++) hit.push_back(it->second);
+            }
+        });
+        for (const std::uint32_t i : hit) {
+            if (found[i] > best[i]) { best[i] = found[i]; in[i] = s; }
+            found[i] = 0;
+        }
+    }
+    for (std::size_t i = 0; i < walks.size(); ++i) if (2 * best[i] > taken[i]) walks[i].segs.push_back(in[i]);
 }
 
 std::string text(const std::string& s) {   // a JSON string
@@ -288,6 +328,7 @@ std::string dataJson(const Input& in, std::string& why) {
             if (!have.count(n) && !holds(n, "short")) open.push_back(i);
         }
         std::vector<Walk> more = placeBySequence(g, *in.names, *in.seqs, open);
+        placeInside(g, *in.seqs, open, more);
         for (Walk& w : more) if (!w.segs.empty()) g.walks.push_back(std::move(w));
     }
 
@@ -299,7 +340,7 @@ std::string dataJson(const Input& in, std::string& why) {
             return g.segs[a].length != g.segs[b].length ? g.segs[a].length > g.segs[b].length : a < b;
         });
         keep.resize(kMaxSegments);
-        std::sort(keep.begin(), keep.end());
+        ::steady::sort(keep.begin(), keep.end());
     }
     std::vector<long> to(g.segs.size(), -1);
     for (std::size_t i = 0; i < keep.size(); ++i) to[keep[i]] = static_cast<long>(i);

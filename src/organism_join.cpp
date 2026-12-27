@@ -9,6 +9,7 @@
 
 #include "graph.h"
 #include "om2_ledger.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -507,7 +508,7 @@ size_t joinPass(const OrganismModel& model, Replicon cls, std::vector<std::strin
             std::vector<Vote>& v = kv.second;
             if (v.empty()) continue;
             ++st.candidates;
-            std::sort(v.begin(), v.end(), [](const Vote& x, const Vote& y) { return x.gap < y.gap; });
+            ::steady::sort(v.begin(), v.end(), [](const Vote& x, const Vote& y) { return x.gap < y.gap; });
             // Largest run of votes agreeing on a gap. Marker pairs that
             // disagree about the distance are disagreeing about the join.
             size_t bestBegin = 0, bestLen = 0;
@@ -579,7 +580,7 @@ size_t joinPass(const OrganismModel& model, Replicon cls, std::vector<std::strin
     }();
 
     if (greedyMatch) {
-        std::sort(eligible.begin(), eligible.end(), [](const Cand2& x, const Cand2& y) {
+        ::steady::sort(eligible.begin(), eligible.end(), [](const Cand2& x, const Cand2& y) {
             if (x.pairs != y.pairs) return x.pairs > y.pairs;
             if (x.support != y.support) return x.support > y.support;
             // Deterministic tie-break: without it the order depends on the hash map's

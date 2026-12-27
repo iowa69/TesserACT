@@ -3,12 +3,16 @@
 #include "p2_emit.h"
 
 #include <iterator>
+#include <limits>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <map>
+#include <queue>
 #include <set>
 #include <thread>
 #include <unordered_set>
@@ -16,6 +20,7 @@
 
 #include "envflags.h"
 #include "kmer.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace p2 {
@@ -29,6 +34,7 @@ EmitConfig readConfig() {
     }
     c.spikein = env::on("TESSERACT_P2_SPIKEIN", false);
     c.circleLr = static_cast<int>(env::integer("TESSERACT_CIRCLE_LR", 0));
+    c.ringProof = static_cast<int>(env::integer("TESSERACT_RING_PROOF", 0));
     return c;
 }
 
@@ -52,6 +58,34 @@ const char* closureName(Closure c) {
         case Closure::Gapped: return "gapped";
     }
     return "?";
+}
+
+size_t takeBackCircles(std::vector<EmitPiece>& pieces, std::vector<std::string>& scaffoldTags, RecordStageResult& r, bool act) {
+    std::vector<size_t> of(scaffoldTags.size(), 0);
+    for (const EmitPiece& p : pieces) if (!p.drop) ++of[p.scaffold];
+    const long reach = r.st.verify.windowHi;
+    size_t claims = 0, back = 0;
+    for (RecordRow& row : r.rows) {
+        EmitPiece& p = pieces[row.piece];
+        if (p.drop || of[p.scaffold] != 1 || p.tag.find("_circular") == std::string::npos) continue;
+        ++claims;
+        const ClosureResult& c = row.closure;
+        const bool proven = oneLength(c, reach);
+        const std::string why = !c.pathN || !c.closed ? "not_asked" : c.isolated == 0 ? "other_roads_out_of_the_ends" : c.turn < 0 ? "no_turn" : c.turn > reach ? "turn_beyond_reach" : "turn_within_reach";
+        std::fprintf(stderr, "[ring-proof] piece=%zu length=%zu %s why=%s turn=%ld at=%s reach=%ld closure=%s closing_piece=%s closing_length=%zu closing_depth=%.1f "
+                             "neighbours=%s spans=%zu near=%zu exits=%zu lr=(%s)\n",
+                     row.piece, p.seq.size(), proven ? "kept" : "not_proven", why.c_str(), c.turn, c.turnAt.empty() ? "-" : c.turnAt.c_str(), reach,
+                     closureName(c.mode), c.viaSeg.empty() ? "-" : c.viaSeg.c_str(), c.viaLen, c.viaDp, c.neighbours.empty() ? "-" : c.neighbours.c_str(),
+                     row.junction.spanReads, row.junction.nearJoin, row.junction.exitsNearJoin, row.lr.c_str());
+        if (proven || !act) continue;
+        ++back;
+        p.tag = scaffoldTags[p.scaffold] = dropCircular(p.tag);
+        row.verdict = "linear_length_open";
+        row.topology = "linear";
+        if (r.st.writtenCircular > 0) { --r.st.writtenCircular; ++r.st.writtenLinear; }
+    }
+    std::fprintf(stderr, "[ring-proof] mode=%d claims=%zu taken_back=%zu\n", act ? 1 : 2, claims, back);
+    return back;
 }
 
 std::string dropCircular(const std::string& tag) {
@@ -107,6 +141,25 @@ double dp4(const UnitigGraph& g, uint64_t o) {
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.4f", g.nodes[o >> 1].coverage);
     return std::strtod(buf, nullptr);
+}
+
+// For every piece from which `to` can be reached in `most` bases: the fewest bases that the way adds,
+// that piece and `to` included.
+std::map<uint64_t, long> waysTo(const UnitigGraph& g, uint64_t to, long most) {
+    std::map<uint64_t, long> best;
+    std::priority_queue<std::pair<long, uint64_t>, std::vector<std::pair<long, uint64_t>>, std::greater<>> todo;
+    auto adds = [&](uint64_t o) { return static_cast<long>(g.nodes[o >> 1].seq.size()) - (g.k() - 1); };
+    todo.push({adds(to), to});
+    std::vector<uint64_t> before;
+    while (!todo.empty()) {
+        const auto [bases, o] = todo.top();
+        todo.pop();
+        if (!best.emplace(o, bases).second) continue;
+        predecessors(g, o, before);
+        for (uint64_t x : before)
+            if (!best.count(x) && bases + adds(x) <= most) todo.push({bases + adds(x), x});
+    }
+    return best;
 }
 
 }  // namespace
@@ -194,7 +247,7 @@ ClosureResult closeWalk(const std::string& s, const std::vector<uint64_t>& walk,
         r.viaLen = ys.size();
         r.viaDp = dp4(g, y);
         std::vector<uint64_t> others(vs.begin(), vs.end());
-        std::sort(others.begin(), others.end(), [](uint64_t a, uint64_t b) {
+        ::steady::sort(others.begin(), others.end(), [](uint64_t a, uint64_t b) {
             return std::make_pair(segName(a), segSign(a)) < std::make_pair(segName(b), segSign(b));
         });
         for (uint64_t o : others) {
@@ -229,6 +282,51 @@ ClosureResult closeWalk(const std::string& s, const std::vector<uint64_t>& walk,
     }
     return r;
 }
+
+void lookForTurns(ClosureResult& r, const std::vector<uint64_t>& walk, const UnitigGraph& g) {
+    if (walk.empty() || !r.closed || g.k() < 2) return;
+    for (uint64_t o : walk) if (!liveNode(g, o)) return;
+    const uint64_t first = walk.front(), last = walk.back();
+    std::vector<uint64_t> next, before;
+    std::set<uint64_t> closing;                              // the connectors, or the piece the walk starts and ends with
+    successors(g, last, next);
+    for (uint64_t y : next) {
+        successors(g, y, before);
+        if (y != first && std::find(before.begin(), before.end(), first) != before.end()) closing.insert(y);
+    }
+    if (walk.size() > 1 && first == last) closing.insert(first);
+    const auto name = [&](uint64_t o) { return segName(o) + segSign(o); };
+    // The way round the circle is a way back too, so only a shorter one is a turn.
+    const long circle = static_cast<long>(r.seq.size());
+    const auto look = [&](uint64_t y, long most) {
+        std::map<uint64_t, long> back;                       // the shortest way from y back to y, by the piece that follows y
+        const std::map<uint64_t, long> to = waysTo(g, y, most);
+        successors(g, y, next);
+        for (uint64_t o : next) {
+            const auto it = to.find(o);
+            if (it == to.end()) continue;
+            back[o] = it->second;
+            if (it->second >= circle || (r.turn >= 0 && r.turn <= it->second)) continue;
+            r.turn = it->second;
+            r.turnAt = name(y) + ">" + name(o);
+        }
+        return back;
+    };
+    for (uint64_t y : closing) {
+        const std::map<uint64_t, long> back = look(y, std::numeric_limits<long>::max());
+        const auto say = [&](uint64_t a, uint64_t b, uint64_t o, const std::string& way) {
+            char buf[96];
+            std::snprintf(buf, sizeof buf, ":%zu:%.1f", g.nodes[o >> 1].seq.size(), dp4(g, o));
+            r.neighbours += (r.neighbours.empty() ? "" : ",") + name(a) + ">" + name(b) + buf + way;
+        };
+        predecessors(g, y, before);
+        for (uint64_t o : std::set<uint64_t>(before.begin(), before.end())) if (o != last) say(o, y, o, "");
+        for (uint64_t o : std::set<uint64_t>(next.begin(), next.end())) if (o != first) say(y, o, o, back.count(o) ? ":" + std::to_string(back.at(o)) : ":never");
+    }
+    for (uint64_t y : std::set<uint64_t>(walk.begin(), walk.end())) look(y, circle - 1);
+}
+
+bool oneLength(const ClosureResult& c, long reach) { return c.isolated != 0 && (c.turn < 0 || c.turn > reach); }
 
 ClosureRoutes closureRoutes(const std::string& s, const std::vector<uint64_t>& walk, const UnitigGraph& g) {
     constexpr size_t kMaxNodes = 64, kMaxRoutes = 64;   // a larger region is not a bubble at the join
@@ -290,7 +388,7 @@ ClosureRoutes closureRoutes(const std::string& s, const std::vector<uint64_t>& w
     auto walkOn = [&](auto&& self, uint64_t o) -> void {
         std::vector<uint64_t> nx;
         successors(g, o, nx);
-        std::sort(nx.begin(), nx.end());
+        ::steady::sort(nx.begin(), nx.end());
         nx.erase(std::unique(nx.begin(), nx.end()), nx.end());
         for (uint64_t x : nx) {
             if (bad) return;
@@ -415,7 +513,7 @@ Index31 buildIndex(const std::vector<const std::string*>& recs) {
                                     static_cast<uint64_t>(strand));
         });
     }
-    std::sort(all.begin(), all.end());
+    ::steady::sort(all.begin(), all.end());
     Index31 ix;
     ix.keys.reserve(all.size());
     ix.vals.reserve(all.size());
@@ -606,7 +704,7 @@ struct Pileup {
         std::vector<size_t> at(begin.begin(), begin.end() - 1);
         for (size_t r = 0; r < p.size(); ++r) if (p[r].ok()) order[at[p[r].rec]++] = r;
         for (size_t i = 0; i < records; ++i)
-            std::sort(order.begin() + static_cast<long>(begin[i]), order.begin() + static_cast<long>(begin[i + 1]),
+            ::steady::sort(order.begin() + static_cast<long>(begin[i]), order.begin() + static_cast<long>(begin[i + 1]),
                       [&](size_t a, size_t b) { return p[a].pos != p[b].pos ? p[a].pos < p[b].pos : a < b; });
     }
     // fn(read) for the reads of `rec` that start in [lo, hi)
@@ -711,8 +809,8 @@ SiteEvidence siteEvidence(const Library& lib, size_t rec, const std::string& seq
         }
     }
     e.pairsThrough = static_cast<double>(spanning.size());
-    std::sort(spanning.begin(), spanning.end());
-    std::sort(said.begin(), said.end(), [](const Said& a, const Said& b) { return a.fragment != b.fragment ? a.fragment < b.fragment : a.lr < b.lr; });
+    ::steady::sort(spanning.begin(), spanning.end());
+    ::steady::sort(said.begin(), said.end(), [](const Said& a, const Said& b) { return a.fragment != b.fragment ? a.fragment < b.fragment : a.lr < b.lr; });
     std::vector<size_t> threaded;
     for (size_t i = 0; i < said.size();) {
         size_t j = i;
@@ -864,7 +962,7 @@ void circleLrTest(CircleLrRun& run, const VerifyBatch& batch, const std::vector<
     run.pairs = circlelr::fitBackground(pairL);
     run.pairsLost = circlelr::fitBackground(lostL);
     run.cv2 = den > 0 ? std::max(0.0, num / den) : 0;
-    std::sort(depth.begin(), depth.end());
+    ::steady::sort(depth.begin(), depth.end());
     run.shallow = depth.empty() ? 0 : std::max(1.0, depth[depth.size() / 20]);
     if (!run.reads.ready()) return;
 
@@ -908,7 +1006,7 @@ void circleLrTest(CircleLrRun& run, const VerifyBatch& batch, const std::vector<
             std::vector<std::pair<size_t, size_t>> byFragment;
             for (size_t i = 0; i < near.size(); ++i)
                 byFragment.emplace_back(reads.hasMate(near[i]) ? (near[i] & ~static_cast<size_t>(1)) : near[i], i);
-            std::sort(byFragment.begin(), byFragment.end());
+            ::steady::sort(byFragment.begin(), byFragment.end());
             std::vector<std::vector<double>> logp;
             for (size_t i = 0; i < byFragment.size(); ++i) {
                 if (i && byFragment[i].first == byFragment[i - 1].first) {
@@ -1009,7 +1107,7 @@ std::vector<JunctionStats> verifyJunctions(const VerifyBatch& batch, const Seque
     }
     int lo = 50, hi = 1000, typical = 300;
     if (!tl.empty()) {
-        std::sort(tl.begin(), tl.end());
+        ::steady::sort(tl.begin(), tl.end());
         const int med = tl[tl.size() / 2];
         std::vector<int> kept;
         for (int t : tl) if (t <= 10 * med) kept.push_back(t);
@@ -1234,6 +1332,7 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
             } else {
                 const std::vector<uint64_t> walk = walkOfPiece(p, P, *in.scaffolds, *in.scaffoldPaths, g);
                 row.closure = closeWalk(p.seq, walk, g);
+                if (in.cfg.ringProof) lookForTurns(row.closure, walk, g);
                 if (useLr) rt = closureRoutes(p.seq, walk, g);
             }
             // A closure the release already calls isolated stays a candidate route when the region has none.

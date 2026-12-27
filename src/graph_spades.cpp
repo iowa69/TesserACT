@@ -58,6 +58,7 @@
 #include "ledger.h"
 #include "selfcal.h"
 #include "v18_flags.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -319,7 +320,7 @@ size_t UnitigGraph::removeTipsSpades(size_t maxLen, double covRatio, size_t absL
             if (!nodes[u].deleted && nodes[u].seq.size() <= lenCap) order.push_back(u);
         }
         if (absBranch) {
-            std::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) {
+            ::steady::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) {
                 return nodes[a].seq.size() < nodes[b].seq.size();
             });
         }
@@ -515,7 +516,7 @@ size_t UnitigGraph::removeBulgesSpades(double ratio, double minIdentity, QueuedP
                 walk(s.to, s.toEnd, n1);
             }
         }
-        std::sort(alts.begin(), alts.end(), [](const Alt& a, const Alt& b) {
+        ::steady::sort(alts.begin(), alts.end(), [](const Alt& a, const Alt& b) {
             if (a.cov != b.cov) return a.cov > b.cov;
             return a.steps.front().node < b.steps.front().node;
         });

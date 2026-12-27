@@ -184,6 +184,92 @@ void testClosure() {
     }
 }
 
+// TESSERACT_RING_PROOF: a circle keeps `_circular` unless the graph can go round a piece of it once more within the reach of a
+// molecule. Every case on both strands.
+void testTurns() {
+    const int reach = 700;
+    auto judge = [&](ts::UnitigGraph& g, std::vector<uint64_t> walk, bool turned) {
+        if (turned) {
+            std::reverse(walk.begin(), walk.end());
+            for (uint64_t& o : walk) o ^= 1ULL;
+        }
+        const std::string s = ts::spellWalk(walk, g);
+        ts::p2::ClosureResult r = ts::p2::closeWalk(s, walk, g);
+        ts::p2::lookForTurns(r, walk, g);
+        return r;
+    };
+    for (const bool turned : {false, true}) {
+        const std::string strand = turned ? ", other strand" : "";
+        auto is = [&](const ts::p2::ClosureResult& r, long turn, bool one, const std::string& what) {
+            check(r.closed && r.turn == turn && ts::p2::oneLength(r, reach) == one, "turns: " + what + strand + " (turn " + std::to_string(r.turn) + ")");
+        };
+        // Two circles that share one stretch H longer than k; the graph has H once, with two ways in and two ways out.
+        const std::string H = dna(200), h0 = H.substr(0, K1), h1 = H.substr(H.size() - K1);
+        const std::string A = h1 + dna(3000) + h0, B = h1 + dna(2000) + h0;
+        ts::UnitigGraph g = graphOf({{A, 50}, {H, 90}, {B, 40}});
+        link(g, 0, 1, 1, 0); link(g, 1, 1, 0, 0);
+        is(judge(g, {fwd(0)}, turned), -1, true, "a circle whose closing piece has no other neighbour");
+        link(g, 2, 1, 1, 0); link(g, 1, 1, 2, 0);
+        const ts::p2::ClosureResult pair = judge(g, {fwd(0)}, turned);
+        is(pair, 2000 + 200, true, "two circles share the closing piece");
+        check(pair.viaOtherLinks == 2 && pair.isolated == 1 && pair.neighbours.find(":2200") != std::string::npos,
+              "turns: that piece has two other links, and the log says how long the way back is" + strand);
+        is(judge(g, {fwd(2)}, turned), -1, true, "the shorter of the two: the way back is longer than the circle");
+        // the same stretch in the other circle's other strand is the same graph with B turned
+        ts::UnitigGraph gr = graphOf({{A, 50}, {H, 90}, {rc(B), 40}});
+        link(gr, 0, 1, 1, 0); link(gr, 1, 1, 0, 0); link(gr, 2, 0, 1, 0); link(gr, 1, 1, 2, 1);
+        is(judge(gr, {fwd(0)}, turned), 2000 + 200, true, "two circles share the closing piece, one written from its other strand");
+        // The walk starts and ends with the shared stretch.
+        is(judge(g, {fwd(1), fwd(0), fwd(1)}, turned), 2000 + 200, true, "the same, the walk starts and ends with the shared piece");
+        // The stretch also stands in the chromosome: its ways out never come back.
+        const std::string left = dna(5000) + h0, right = h1 + dna(5000);
+        ts::UnitigGraph gc = graphOf({{A, 50}, {H, 90}, {left, 30}, {right, 30}});
+        link(gc, 0, 1, 1, 0); link(gc, 1, 1, 0, 0); link(gc, 2, 1, 1, 0); link(gc, 1, 1, 3, 0);
+        const ts::p2::ClosureResult inChr = judge(gc, {fwd(0)}, turned);
+        is(inChr, -1, true, "the closing piece also stands in the chromosome");
+        check(inChr.neighbours.find(":never") != std::string::npos, "turns: the log says that the chromosome never comes back" + strand);
+        // Equal units in a row: the closing piece follows itself.
+        const std::string unit = dna(40), Y = unit + unit.substr(0, K1);
+        const std::string a = Y.substr(Y.size() - K1) + dna(3000) + Y.substr(0, K1);
+        ts::UnitigGraph gy = graphOf({{a, 50}, {Y, 300}});
+        link(gy, 0, 1, 1, 0); link(gy, 1, 1, 0, 0); link(gy, 1, 1, 1, 0);
+        const ts::p2::ClosureResult units = judge(gy, {fwd(0)}, turned);
+        is(units, 40, false, "equal units in a row, the closing piece follows itself");
+        // The same with a part of a unit at the end: the loop has two pieces.
+        const std::string x = dna(60), X = h1 + x + h0;
+        ts::UnitigGraph gx = graphOf({{A, 50}, {H, 200}, {X, 150}});
+        link(gx, 0, 1, 1, 0); link(gx, 1, 1, 0, 0); link(gx, 1, 1, 2, 0); link(gx, 2, 1, 1, 0);
+        is(judge(gx, {fwd(0)}, turned), 260, false, "the closing piece comes again through a second piece");
+        is(judge(gx, {fwd(1), fwd(0), fwd(1)}, turned), 260, false, "the same, the walk starts and ends with the closing piece");
+        is(judge(gx, {fwd(1), fwd(2), fwd(1), fwd(0), fwd(1)}, turned), 260, false, "the same, written with two turns");
+        // The same loop where the walk is cut elsewhere: A in two pieces, the cut between them.
+        const std::string M = dna(K1), A1 = M + dna(1500) + h0, A2 = h1 + dna(1500) + M;
+        ts::UnitigGraph gm = graphOf({{A1, 50}, {H, 200}, {X, 150}, {A2, 50}});
+        link(gm, 0, 1, 1, 0); link(gm, 1, 1, 3, 0); link(gm, 3, 1, 0, 0); link(gm, 1, 1, 2, 0); link(gm, 2, 1, 1, 0);
+        is(judge(gm, {fwd(0), fwd(1), fwd(3)}, turned), 260, false, "a loop in the middle of the walk: the cut has no say");
+        is(judge(gm, {fwd(3), fwd(0)}, turned), 260, false, "the same circle, cut at the loop");
+
+        const std::string circle = units.seq;
+        std::vector<std::string> scaf = {dna(5000), circle, pair.seq}, tags = {"_chr", "_plas_1_circular", "_plas_2_circular"};
+        for (const bool act : {false, true}) {
+            std::vector<ts::EmitPiece> pieces = ts::splitAtGaps(scaf, tags, {30, 50, 50});
+            ts::p2::RecordStageResult rec;
+            rec.rows.resize(3);
+            for (size_t i : {1, 2}) { rec.rows[i].piece = i; rec.rows[i].closure = i == 1 ? units : pair; rec.rows[i].topology = "circular"; }
+            rec.st.writtenCircular = 2;
+            rec.st.verify.windowHi = reach;
+            std::vector<std::string> t = tags;
+            const size_t back = ts::p2::takeBackCircles(pieces, t, rec, act);
+            check(pieces[0].tag == "_chr" && pieces[1].seq == circle && pieces[2].seq == pair.seq && pieces[2].tag == "_plas_2_circular" && t[2] == pieces[2].tag,
+                  "turns: no base changes, and the proven circle keeps its name" + strand);
+            if (act) check(back == 1 && pieces[1].tag == "_plas_1" && t[1] == "_plas_1" && rec.rows[1].topology == "linear" &&
+                               rec.rows[1].verdict == "linear_length_open" && rec.st.writtenCircular == 1 && rec.st.writtenLinear == 1,
+                           "turns: the circle of open length is written linear, with the reason" + strand);
+            else check(back == 0 && pieces[1].tag == "_plas_1_circular" && rec.rows[1].topology == "circular", "turns: log only changes nothing" + strand);
+        }
+    }
+}
+
 void testOverlaps() {
     const std::string core = dna(1000);
     const std::string s = core + core.substr(0, 126);
@@ -400,6 +486,7 @@ int main() {
     testenv::clearTesseractEnv();
     testLibGuard();
     testClosure();
+    testTurns();
     testOverlaps();
     testSpikein();
     testVerify();

@@ -1,4 +1,5 @@
 #include "organism.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <cctype>
@@ -83,7 +84,7 @@ void OrganismModel::finalise(uint32_t minSupportChr, uint32_t minSupportPls) {
             Pending& p = kv.second;
             if (p.count < minSupport) continue;
             const int n = static_cast<int>(std::min<uint32_t>(p.count, kDistSamples));
-            std::sort(p.dist, p.dist + n);
+            ::steady::sort(p.dist, p.dist + n);
             MarkerEdge e;
             e.support = p.count;
             e.medianDist = p.dist[n / 2];

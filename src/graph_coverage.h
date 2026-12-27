@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "graph.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace detail {
@@ -25,7 +26,7 @@ inline double graphWeightedMedianCoverage(const UnitigGraph& graph, size_t minLe
         total += mass;
     }
     if (total == 0) return 0.0;
-    std::sort(depthMass.begin(), depthMass.end());
+    ::steady::sort(depthMass.begin(), depthMass.end());
     const uint64_t middle = total / 2 + total % 2;
     uint64_t cumulative = 0;
     for (const auto& entry : depthMass) {

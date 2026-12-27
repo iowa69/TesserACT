@@ -5,6 +5,7 @@
 
 #include "kmer.h"
 #include "seqio.h"
+#include "steady_sort.h"
 
 namespace ts {
 
@@ -73,7 +74,7 @@ void LabelDepth::setCarried(const std::vector<std::string>& contigs, int k, uint
     weight_ = weight;
     if (weight == 0 || k <= 0) return;
     for (const std::string& c : contigs) eachWord(c, k, [&](const Kmer& w) { carried_.push_back(kmerHash(w)); });
-    std::sort(carried_.begin(), carried_.end());
+    ::steady::sort(carried_.begin(), carried_.end());
 }
 
 double LabelDepth::factor(const std::string& seq) const {

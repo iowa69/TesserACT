@@ -14,6 +14,7 @@
 #include "envflags.h"
 #include "organism.h"
 #include "util.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace om2 {
@@ -271,7 +272,7 @@ bool sketchFromModel(const std::string& tsmPath, DetectSketchModel& out, std::st
         if (ok && gc >= coreT && gp == 0 && gChr > 0) out.core.push_back(km);
     }
     if (!ok) { error = "truncated or unreadable model file: " + tsmPath; return false; }
-    std::sort(out.core.begin(), out.core.end());
+    ::steady::sort(out.core.begin(), out.core.end());
     out.core.erase(std::unique(out.core.begin(), out.core.end()), out.core.end());
     out.name = name;
     out.genomesChr = gChr;

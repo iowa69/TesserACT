@@ -6,6 +6,7 @@
 #include "v18_flags.h"
 
 #include "util.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <cmath>
@@ -122,7 +123,7 @@ UnitigGraph UnitigGraph::build(const KmerTable& solid, int k, int threads) {
     // counter does not fix. Every later decision -- node ids, which orientation
     // of a unitig is stored, the sweep order of the greedy simplifications --
     // follows from this order, so it is sorted rather than left to chance.
-    std::sort(keys.begin(), keys.end());
+    ::steady::sort(keys.begin(), keys.end());
 
     KmerTable visited;
     size_t placedKmers = 0;
@@ -551,7 +552,7 @@ size_t UnitigGraph::removeTips(size_t maxLen, double covRatio, size_t absLen,
     // this is the cheap approximation. Only applied with the absolute branch on, so the
     // shipped path keeps its index order and stays reproducible.
     if (absBranch) {
-        std::sort(order.begin(), order.end(),
+        ::steady::sort(order.begin(), order.end(),
                   [this](uint32_t a, uint32_t b) { return nodes[a].seq.size() < nodes[b].seq.size(); });
     }
 
@@ -931,11 +932,11 @@ double UnitigGraph::weightedMedianCoverage(const std::vector<uint32_t>& ids, siz
         if (!nodes[u].deleted) live.push_back(u);
     }
     if (live.empty()) return 0.0;
-    std::sort(live.begin(), live.end(), [&](uint32_t a, uint32_t b) {
+    ::steady::sort(live.begin(), live.end(), [&](uint32_t a, uint32_t b) {
         return nodes[a].seq.size() > nodes[b].seq.size();
     });
     if (live.size() > topN) live.resize(topN);
-    std::sort(live.begin(), live.end(), [&](uint32_t a, uint32_t b) {
+    ::steady::sort(live.begin(), live.end(), [&](uint32_t a, uint32_t b) {
         return nodes[a].coverage < nodes[b].coverage;
     });
     size_t total = 0;
@@ -1002,7 +1003,7 @@ size_t UnitigGraph::removeLocallyWeak(double fraction, double absoluteFloor, siz
         }
         // An isolated unitig has no local scale to be judged against.
         if (nbr.size() < 2) continue;
-        std::sort(nbr.begin(), nbr.end());
+        ::steady::sort(nbr.begin(), nbr.end());
         const double localMedian = nbr[nbr.size() / 2];
         if (localMedian <= 0) continue;
         // Relative weakness alone is not enough. A plasmid segment sitting at
@@ -1040,7 +1041,7 @@ size_t UnitigGraph::removeLocallyWeak(double fraction, double absoluteFloor, siz
                     }
                 }
                 if (!nbr.empty()) {
-                    std::sort(nbr.begin(), nbr.end());
+                    ::steady::sort(nbr.begin(), nbr.end());
                     localMedian = nbr[nbr.size() / 2];
                 }
             }
@@ -2004,7 +2005,7 @@ size_t UnitigGraph::n50() const {
         total += u.seq.size();
     }
     if (lens.empty()) return 0;
-    std::sort(lens.begin(), lens.end(), std::greater<size_t>());
+    ::steady::sort(lens.begin(), lens.end(), std::greater<size_t>());
     size_t acc = 0;
     for (size_t l : lens) {
         acc += l;

@@ -1,5 +1,6 @@
 // FILE repeat_wiring.cpp PART 1/6 LINES 1-244
 #include "repeat_wiring.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <array>
@@ -720,7 +721,7 @@ CanonicalProblem canonicalizeProblem(const Region& in, const Settings& settings,
     {
         std::vector<size_t> ord(cell_sigs.size());
         std::iota(ord.begin(), ord.end(), 0);
-        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return cell_sigs[a] < cell_sigs[b]; });
+        ::steady::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return cell_sigs[a] < cell_sigs[b]; });
         int cid = 0;
         for (size_t t = 0; t < ord.size(); ++t) {
             if (t > 0 && cell_sigs[ord[t - 1]] < cell_sigs[ord[t]]) ++cid;
@@ -762,7 +763,7 @@ CanonicalProblem canonicalizeProblem(const Region& in, const Settings& settings,
         const size_t n = keys.size();
         std::vector<size_t> ord(n);
         std::iota(ord.begin(), ord.end(), 0);
-        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
+        ::steady::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
         colors.assign(n, 0);
         int c = 0;
         for (size_t t = 0; t < n; ++t) {
@@ -787,7 +788,7 @@ CanonicalProblem canonicalizeProblem(const Region& in, const Settings& settings,
                         c_col[static_cast<size_t>(j)],
                         cell_id[static_cast<size_t>(i) * static_cast<size_t>(K) + static_cast<size_t>(j)]};
                 }
-                std::sort(nbrs.begin(), nbrs.end());
+                ::steady::sort(nbrs.begin(), nbrs.end());
             }
             const int new_r = assignColors(r_keys, r_col);
 
@@ -801,7 +802,7 @@ CanonicalProblem canonicalizeProblem(const Region& in, const Settings& settings,
                         r_col[static_cast<size_t>(i)],
                         cell_id[static_cast<size_t>(i) * static_cast<size_t>(K) + static_cast<size_t>(j)]};
                 }
-                std::sort(nbrs.begin(), nbrs.end());
+                ::steady::sort(nbrs.begin(), nbrs.end());
             }
             const int new_c = assignColors(c_keys, c_col);
             if (new_r == r_classes && new_c == c_classes) break;
@@ -964,7 +965,7 @@ CanonicalProblem canonicalizeProblem(const Region& in, const Settings& settings,
                      cp.inv_col_perm[static_cast<size_t>(bp.exit)]},
             b});
     }
-    std::sort(remapped_bodies.begin(), remapped_bodies.end(), [](const auto& a, const auto& b) {
+    ::steady::sort(remapped_bodies.begin(), remapped_bodies.end(), [](const auto& a, const auto& b) {
         return a.first.entry != b.first.entry ? a.first.entry < b.first.entry : a.first.exit < b.first.exit;
     });
     out.bodies.reserve(remapped_bodies.size());
@@ -982,7 +983,7 @@ CanonicalProblem canonicalizeProblem(const Region& in, const Settings& settings,
             cp.forced_cells.push_back({cp.inv_row_perm[static_cast<size_t>(cell.first)],
                                        cp.inv_col_perm[static_cast<size_t>(cell.second)]});
         }
-        std::sort(cp.forced_cells.begin(), cp.forced_cells.end());
+        ::steady::sort(cp.forced_cells.begin(), cp.forced_cells.end());
         cp.forced_cells.erase(std::unique(cp.forced_cells.begin(), cp.forced_cells.end()),
                               cp.forced_cells.end());
     }
@@ -1537,7 +1538,7 @@ StatePrep prepareState(const Region& region, const ExposureSchema& sch, int tota
     for (const BodyPair& bp : region.bodies) {
         if (c[static_cast<size_t>(bp.exit)] > 0) sp.active_bodies.push_back(bp);
     }
-    std::sort(sp.active_bodies.begin(), sp.active_bodies.end(),
+    ::steady::sort(sp.active_bodies.begin(), sp.active_bodies.end(),
               [](const BodyPair& a, const BodyPair& b) { return a.entry < b.entry; });
     for (int u = 0; u < static_cast<int>(sp.active_bodies.size()); ++u) {
         const BodyPair& bp = sp.active_bodies[static_cast<size_t>(u)];
@@ -2798,12 +2799,12 @@ Calibrated calibrateDepthSigma(const std::vector<double>& control_depths, const 
     std::vector<double> logs;
     for (double d : control_depths) if (isFinitePos(d)) logs.push_back(std::log(d));
     if (logs.size() < 2) return out;
-    std::sort(logs.begin(), logs.end());
+    ::steady::sort(logs.begin(), logs.end());
     const size_t n = logs.size(), h = n / 2;
     const double med = (n % 2 != 0) ? logs[h] : 0.5 * (logs[h - 1] + logs[h]);
     std::vector<double> devs(n);
     for (size_t i = 0; i < n; ++i) devs[i] = std::fabs(logs[i] - med);
-    std::sort(devs.begin(), devs.end());
+    ::steady::sort(devs.begin(), devs.end());
     const double mad = (n % 2 != 0) ? devs[h] : 0.5 * (devs[h - 1] + devs[h]);
     out.estimate = mad > 0.0 ? 1.482602218505602 * mad : (logs[(3 * n) / 4] - logs[n / 4]) / 1.3489795003921634;
     out.n = static_cast<double>(n);

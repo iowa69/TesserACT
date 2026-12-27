@@ -1,4 +1,5 @@
 #include "gapfill_thread.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +12,7 @@ namespace {
 // than a hundred). `v` is sorted in place.
 double percentile99(std::vector<double>& v) {
     if (v.empty()) return 0;
-    std::sort(v.begin(), v.end());
+    ::steady::sort(v.begin(), v.end());
     const size_t rank = static_cast<size_t>(std::ceil(0.99 * static_cast<double>(v.size())));
     return v[std::min(v.size() - 1, rank > 0 ? rank - 1 : 0)];
 }
@@ -29,50 +30,78 @@ struct Walker {
     const std::string& right;
     Search res;
 
+    // The path being tried lies in a vector, not on the stack of the thread (see Walker in gapfill.cpp).
     // `wcur` holds the last `wValid` (< W: fewer than a word so far) or W bases written,
     // flank included.
-    void walk(Kmer cur, Kmer wcur, int wValid, std::string& out, uint16_t weakest) {
+    struct Cand { int base; uint16_t count; };
+    struct Level {
+        Kmer cur, wcur;
+        Cand cands[4];
+        int wValid = 0;
+        int nc = 0;
+        int i = 0;
+        uint16_t weakest = 0;
+        bool below = false;   // cands[i] is the last base of `out`, and what follows it has been tried
+    };
+    std::vector<Level> levels{};
+
+    void enter(const Kmer& cur, const Kmer& wcur, int wValid, uint16_t weakest) {
         if (res.solutions.size() >= maxSolutions) return;
         if (res.expansions > maxExpansions) { res.truncated = true; return; }
         ++res.expansions;
 
-        struct Cand { int base; uint16_t count; };
-        Cand cands[4];
-        int nc = 0;
+        Level l;
+        l.cur = cur;
+        l.wcur = wcur;
+        l.wValid = wValid;
+        l.weakest = weakest;
         for (int b = 0; b < 4; ++b) {
             const uint16_t c = countOf(kmers, pushBack(cur, b, k), k);
-            if (c >= minCount) cands[nc++] = {b, c};
+            if (c >= minCount) l.cands[l.nc++] = {b, c};
         }
-        for (int i = 1; i < nc; ++i) {
-            const Cand key = cands[i];
+        for (int i = 1; i < l.nc; ++i) {
+            const Cand key = l.cands[i];
             int j = i - 1;
-            while (j >= 0 && cands[j].count < key.count) { cands[j + 1] = cands[j]; --j; }
-            cands[j + 1] = key;
+            while (j >= 0 && l.cands[j].count < key.count) { l.cands[j + 1] = l.cands[j]; --j; }
+            l.cands[j + 1] = key;
         }
+        levels.push_back(l);
+    }
 
-        for (int i = 0; i < nc; ++i) {
+    void walk(const Kmer& seed, const Kmer& wseed, int wValid, std::string& out, uint16_t weakest) {
+        levels.clear();
+        enter(seed, wseed, wValid, weakest);
+        while (!levels.empty()) {
+            Level& l = levels.back();
+            if (l.below) {
+                l.below = false;
+                out.pop_back();
+                if (res.solutions.size() >= maxSolutions) { levels.pop_back(); continue; }
+                if (res.expansions > maxExpansions) {
+                    if (l.i + 1 < l.nc) res.truncated = true;
+                    levels.pop_back();
+                    continue;
+                }
+                ++l.i;
+            }
+            if (l.i >= l.nc) { levels.pop_back(); continue; }
             // The thread: a read must spell the last W bases, this one included.
-            const Kmer wnxt = pushBack(wcur, cands[i].base, W);
-            const int nValid = std::min(W, wValid + 1);
-            if (nValid >= W && countOf(words, wnxt, W) < wordFloor) continue;
-            const Kmer nxt = pushBack(cur, cands[i].base, k);
-            const uint16_t w = std::min(weakest, cands[i].count);
-            out.push_back(codeBase(cands[i].base));
+            const Kmer wnxt = pushBack(l.wcur, l.cands[l.i].base, W);
+            const int nValid = std::min(W, l.wValid + 1);
+            if (nValid >= W && countOf(words, wnxt, W) < wordFloor) { ++l.i; continue; }
+            const Kmer nxt = pushBack(l.cur, l.cands[l.i].base, k);
+            const uint16_t w = std::min(l.weakest, l.cands[l.i].count);
+            out.push_back(codeBase(l.cands[l.i].base));
             if (nxt == target && out.size() >= minLen) {
                 std::string fill = out.substr(0, out.size() - static_cast<size_t>(k));
                 const uint16_t mn = weakestWord(words, W, k, left, fill, right);
                 if (mn >= wordFloor) res.solutions.push_back({std::move(fill), w, mn});
-                if (res.solutions.size() >= maxSolutions) { out.pop_back(); return; }
+                if (res.solutions.size() >= maxSolutions) { out.pop_back(); levels.pop_back(); continue; }
                 // No stop here: where the first k-mer of the right flank recurs (a tandem), the
                 // fills with more units end at a later occurrence, and they are paths too.
             }
-            if (out.size() < maxLen) walk(nxt, wnxt, nValid, out, w);
-            out.pop_back();
-            if (res.solutions.size() >= maxSolutions) return;
-            if (res.expansions > maxExpansions) {
-                if (i + 1 < nc) res.truncated = true;
-                return;
-            }
+            l.below = true;
+            if (out.size() < maxLen) enter(nxt, wnxt, nValid, w);   // `l` is not valid after this
         }
     }
 };
@@ -103,7 +132,7 @@ void addSequence(Counts& counts, const std::string& s, int k, bool oncePerSequen
         }
     }
     if (!oncePerSequence) return;
-    std::sort(seen.begin(), seen.end());
+    ::steady::sort(seen.begin(), seen.end());
     seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
     for (const Kmer& km : seen) {
         uint16_t& c = counts[km];
@@ -247,7 +276,7 @@ Calibration calibrate(const std::vector<ControlGap>& controls, double alpha, int
         }
     }
     if (!trueWord.empty()) {
-        std::sort(trueWord.begin(), trueWord.end());
+        ::steady::sort(trueWord.begin(), trueWord.end());
         cal.trueWordMedian = trueWord[trueWord.size() / 2];
     }
     // Buckets in ascending order of length, each sorted.
@@ -257,7 +286,7 @@ Calibration calibrate(const std::vector<ControlGap>& controls, double alpha, int
                 std::swap(cal.bucketLen[i], cal.bucketLen[j]);
                 std::swap(cal.bucketTrueWord[i], cal.bucketTrueWord[j]);
             }
-    for (auto& b : cal.bucketTrueWord) std::sort(b.begin(), b.end());
+    for (auto& b : cal.bucketTrueWord) ::steady::sort(b.begin(), b.end());
     cal.flankControls = static_cast<int>(flankLog.size());
     if (!flankLog.empty()) {
         double m = 0, var = 0;

@@ -1,5 +1,6 @@
 #include "replicon.h"
 #include "envflags.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <cmath>
@@ -128,7 +129,7 @@ RepliconAssignment assignReplicons(const std::vector<std::string>& contigs,
             byCov.emplace_back(covs[i], contigs[i].size());
             total += contigs[i].size();
         }
-        std::sort(byCov.begin(), byCov.end());
+        ::steady::sort(byCov.begin(), byCov.end());
         size_t acc = 0;
         for (const auto& kv : byCov) {
             acc += kv.second;
@@ -353,7 +354,7 @@ RepliconAssignment assignReplicons(const std::vector<std::string>& contigs,
         for (const auto& h : hits) {
             if (seenM[h.second] == 1) contigMarkers[h.first].push_back(h.second);
         }
-        for (auto& v : contigMarkers) std::sort(v.begin(), v.end());
+        for (auto& v : contigMarkers) ::steady::sort(v.begin(), v.end());
     }
     // marker -> panel plasmids carrying it, built once over the plasmids that matter here.
     std::unordered_map<uint32_t, std::vector<uint32_t>> markerToPlasmid;
@@ -616,7 +617,7 @@ RepliconAssignment assignReplicons(const std::vector<std::string>& contigs,
         for (auto& kv : hubOwner) {
             std::vector<size_t>& members = kv.second;
             if (members.size() < 2) continue;
-            std::sort(members.begin(), members.end(), [&](size_t x, size_t y) {
+            ::steady::sort(members.begin(), members.end(), [&](size_t x, size_t y) {
                 if (out.calls[x].depthRatio != out.calls[y].depthRatio)
                     return out.calls[x].depthRatio < out.calls[y].depthRatio;
                 return x < y;

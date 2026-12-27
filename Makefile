@@ -26,7 +26,7 @@ CXXFLAGS  += $(CXXSTD) $(WARN) $(OPT) -pthread -MMD -MP
 LDFLAGS   += -pthread
 LDLIBS    += -lz
 
-.PHONY: componenttest all native debug asan clean install uninstall test unittest check model flagcheck \
+.PHONY: portcheck componenttest all native debug asan clean install uninstall test unittest check model flagcheck \
         envguard pytest recipecheck runnercheck
 
 # The model builder is deliberately NOT part of `all` or `install`. A model's value
@@ -62,6 +62,14 @@ $(BIN): $(OBJECTS)
 
 model: $(MODELBIN)
 
+# The second layer (src/second_layer.h) on a finished run, a program of its own like the model builder.
+second-layer: tools/second_layer_main.cpp $(UNITOBJS)
+	$(CXX) $(CXXFLAGS) -MF $(BUILDDIR)/second_layer_main.d -I$(SRCDIR) $< $(UNITOBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
+# All late steps (src/late_steps.h) on a finished run.
+late-steps: tools/late_steps_main.cpp $(UNITOBJS)
+	$(CXX) $(CXXFLAGS) -MF $(BUILDDIR)/late_steps_main.d -I$(SRCDIR) $< $(UNITOBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
 $(MODELBIN): $(MODELOBJS)
 	$(CXX) $(MODELOBJS) $(LDFLAGS) $(LDLIBS) -o $@
 
@@ -88,13 +96,14 @@ $(BUILDDIR)/p2_provenance.o: CXXFLAGS += -include $(BUILDDIR)/git_commit.h
 
 -include $(DEPS)
 -include $(BUILDDIR)/test_units.d
+-include $(BUILDDIR)/second_layer_main.d
 
 # run_tests.sh builds a track model with tesseract-model (test 15c fails without it), and
 # `check` reaches `test` before `flagcheck`, so the model builder is a prerequisite here.
 test: $(BIN) $(MODELBIN)
 	@bash tests/run_tests.sh
 
-flagcheck: $(BIN) $(MODELBIN)
+flagcheck: $(BIN) $(MODELBIN) late-steps
 	@bash tests/check_flags.sh ./$(BIN) ./$(MODELBIN)
 
 # Tests run with every ambient TESSERACT_* removed, so an exported experiment environment can
@@ -146,6 +155,13 @@ PYTEST_BASELINE ?= $(CURDIR)/$(BIN)
 $(FORKBIN): tests/test_dev_fork_batch.cpp $(FORKOBJS) | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -I$(SRCDIR) $< $(FORKOBJS) $(LDFLAGS) $(LDLIBS) -o $@
 
+# The assembler with a list of joins from a file in place of the second layer's vote (tests/second_layer_feed.cpp).
+FEEDBIN   := $(BUILDDIR)/tesseract-asm-feed
+.PHONY: second-layer-feed
+second-layer-feed: $(FEEDBIN)
+$(FEEDBIN): tests/second_layer_feed.cpp $(UNITOBJS) | $(BUILDDIR)
+	$(CXX) $(CXXFLAGS) -I$(SRCDIR) $< $(UNITOBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
 pytest: $(BIN) $(FORKBIN)
 	@d=$$(mktemp -d "$${TMPDIR:-/tmp}/tesseract-pytest.XXXXXXXX"); set -e; \
 	python3 tests/test_ec_memory_budget.py $(CURDIR)/$(BIN) $(PYTEST_BASELINE) $$d/ec > $$d/ec.log; \
@@ -163,13 +179,19 @@ runnercheck:
 	@bash tests/check_runner.sh
 
 # Header dependencies of the test binaries (tests/test_env.h and the library headers).
--include $(patsubst %,%.d,$(COMPBINS) $(FORKBIN))
+-include $(patsubst %,%.d,$(COMPBINS) $(FORKBIN) $(FEEDBIN))
 
 $(UNITBIN): $(UNITSRC) $(UNITOBJS) | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -I$(SRCDIR) $(UNITSRC) $(UNITOBJS) $(LDFLAGS) $(LDLIBS) -o $@
 
+# The C++ libraries of Linux and of a Mac put equal items in different orders and draw different random numbers, and then the
+# same reads give two assemblies. src uses steady_sort.h and steady_random.h instead. (The sorts in selfcal.cpp have no equals.)
+portcheck:
+	@if grep -nE 'std::(sort|shuffle|sample|[a-z_]+_distribution) *[(<]' $(filter-out $(SRCDIR)/selfcal.cpp $(SRCDIR)/steady_sort.h $(SRCDIR)/steady_random.h,$(wildcard $(SRCDIR)/*.cpp $(SRCDIR)/*.h)); then \
+	  echo "portcheck: FAILED, use steady::sort (steady_sort.h) or the draws of steady_random.h"; exit 1; else echo "portcheck: passed"; fi
+
 # Everything: unit tests then the end-to-end suite.
-check: unittest componenttest envguard test flagcheck pytest recipecheck runnercheck
+check: portcheck unittest componenttest envguard test flagcheck pytest recipecheck runnercheck
 
 # `tesseract` is the only command on the PATH. The engine and the model fetcher are helpers it
 # calls from libexec/tesseract; the organism-detection sketch goes to share/tesseract.
@@ -190,7 +212,7 @@ uninstall:
 	@rm -rf $(LIBEXEC) $(SHARE)
 
 clean:
-	@rm -rf $(BUILDDIR) $(BIN) $(MODELBIN)
+	@rm -rf $(BUILDDIR) $(BIN) $(MODELBIN) second-layer late-steps
 
 .PHONY: om2clonaltest
 # C4 end-to-end test on synthetic clonal panels (a clone, a novel IS, a clone missing an IS, a rearranged clone),

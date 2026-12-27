@@ -12,6 +12,7 @@
 #include "graph.h"
 #include "p2_ends.h"
 #include "seqio.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace dsingle {
@@ -211,7 +212,7 @@ std::vector<uint32_t> groupSizes(const std::vector<std::array<int64_t, 4>>& pair
     std::vector<Item> v;
     v.reserve(pairs.size());
     for (const auto& x : pairs) v.push_back({x[0], x[1], x[2], x[3], v.size()});
-    std::sort(v.begin(), v.end(), [](const Item& a, const Item& b) {
+    ::steady::sort(v.begin(), v.end(), [](const Item& a, const Item& b) {
         return std::tie(a.unitig, a.end, a.dist, a.at) < std::tie(b.unitig, b.end, b.dist, b.at);
     });
     std::vector<uint32_t> out(v.size(), 0);
@@ -219,7 +220,7 @@ std::vector<uint32_t> groupSizes(const std::vector<std::array<int64_t, 4>>& pair
     for (size_t lo = 0, hi; lo < v.size(); lo = hi) {
         std::vector<int64_t> from;
         for (hi = lo; hi < v.size() && v[hi].unitig == v[lo].unitig && v[hi].end == v[lo].end; ++hi) from.push_back(v[hi].from);
-        std::sort(from.begin(), from.end());
+        ::steady::sort(from.begin(), from.end());
         std::vector<int64_t> tree(from.size() + 1, 0);   // counts by origin, of the pairs in the window
         auto add = [&](int64_t f, int64_t by) {
             for (size_t i = static_cast<size_t>(std::lower_bound(from.begin(), from.end(), f) - from.begin()) + 1; i < tree.size(); i += i & (~i + 1)) tree[i] += by;
@@ -252,7 +253,7 @@ std::vector<Tandem> tandems(const std::string& s, uint32_t maxUnit, uint32_t nee
             if (same >= std::max(unit, need)) out.push_back({x - same - unit, x, unit, same});
             same = 0;
         }
-        if (before == 0 || out.size() == before) { std::sort(out.begin(), out.end(), [](const Tandem& x, const Tandem& y) { return x.from < y.from; }); continue; }
+        if (before == 0 || out.size() == before) { ::steady::sort(out.begin(), out.end(), [](const Tandem& x, const Tandem& y) { return x.from < y.from; }); continue; }
         // Both parts are sorted by place: a new one that lies in one of a divisor of its unit goes.
         std::vector<Tandem> kept;
         size_t first = 0;
@@ -265,7 +266,7 @@ std::vector<Tandem> tandems(const std::string& s, uint32_t maxUnit, uint32_t nee
         }
         out.resize(before);
         out.insert(out.end(), kept.begin(), kept.end());
-        std::sort(out.begin(), out.end(), [](const Tandem& x, const Tandem& y) { return x.from != y.from ? x.from < y.from : x.unit < y.unit; });
+        ::steady::sort(out.begin(), out.end(), [](const Tandem& x, const Tandem& y) { return x.from != y.from ? x.from < y.from : x.unit < y.unit; });
     }
     return out;
 }
@@ -664,7 +665,7 @@ void findChanged(const std::string& s, const std::string& left, const std::strin
         findAll(s, path.substr(w, kWord), hits);
         for (size_t p : hits) tried.push_back(static_cast<int64_t>(p) - static_cast<int64_t>(w));
     }
-    std::sort(tried.begin(), tried.end());
+    ::steady::sort(tried.begin(), tried.end());
     tried.erase(std::unique(tried.begin(), tried.end()), tried.end());
     for (const int64_t at : tried) {
         const int64_t lo = std::max<int64_t>(0, -at), hi = std::min(n, size - at);
@@ -786,7 +787,7 @@ MarkStats markWeak(const std::vector<std::string>& upper, const std::vector<std:
                 if (!j.weakRight[i]) continue;
                 at.push_back(pl.reverse ? pl.gapStart - 1 - i : gapEnd + i);
             }
-            std::sort(at.begin(), at.end());
+            ::steady::sort(at.begin(), at.end());
             for (size_t p : at) {
                 if (p >= w.size()) continue;
                 w[p] = static_cast<char>(std::tolower(static_cast<unsigned char>(w[p])));
@@ -805,7 +806,7 @@ MarkStats markWeak(const std::vector<std::string>& upper, const std::vector<std:
                 if (!pl.reverse) at.push_back(gapEnd + d);
                 else if (d < pl.gapStart) at.push_back(pl.gapStart - 1 - d);
             }
-            std::sort(at.begin(), at.end());
+            ::steady::sort(at.begin(), at.end());
             while (!at.empty() && at.back() >= w.size()) at.pop_back();
             for (size_t i = 0, k; i < at.size(); i = k) {
                 for (k = i; k < at.size() && at[k] == at[i] + (k - i); ++k)

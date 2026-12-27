@@ -5,6 +5,7 @@
 // library's own law of lengths allows. Each end is asked with its own molecules, the two answers must agree, and the answer must not be
 // contradicted when only one half of the molecules is heard.
 #include "end_bridge.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <array>
@@ -174,7 +175,7 @@ struct Solver {
         };
         vector<uint64_t> w;
         for (int e = 0; e < s.ends(); ++e) { words(s.enter(e, far), w); tips.insert(tips.end(), w.begin(), w.end()); }
-        std::sort(tips.begin(), tips.end());
+        ::steady::sort(tips.begin(), tips.end());
         tips.erase(std::unique(tips.begin(), tips.end()), tips.end());
         vector<uint8_t> n(tips.size(), 0);
         for (auto& c : s.contigs) {
@@ -661,7 +662,7 @@ struct Solver {
                     c.most = major(P, bi, rest.empty() ? rest : basis(rest, {rest[0]}), mol);
                     vector<int> w = S.rest;
                     w.insert(w.end(), in.begin(), in.end());
-                    std::sort(w.begin(), w.end());
+                    ::steady::sort(w.begin(), w.end());
                     c.with = mixture(P, basis(w, {in[0]}), z, mol) - top;
                 }
                 c.need = top - (rest.empty() ? double(mol.size()) * std::log(miss) : mixture(P, basis(rest, {rest[0]}), z, mol));
@@ -705,7 +706,7 @@ struct Solver {
         v.flank.resize(v.flank.size() - size_t(std::min<int>(v.trim, int(v.flank.size()))));
         anchor(v);
         if (int(v.mol.size()) > most) {
-            std::sort(v.mol.begin(), v.mol.end(), [](const Mol& a, const Mol& b) { return mix(a.id) < mix(b.id); });
+            ::steady::sort(v.mol.begin(), v.mol.end(), [](const Mol& a, const Mol& b) { return mix(a.id) < mix(b.id); });
             v.mol.resize(size_t(most));
         }
         v.best.assign(v.mol.size(), NO);
@@ -791,7 +792,7 @@ struct Solver {
                 for (auto it = open.begin(); it != open.end(); ++it) {
                     z.push_back({score(v, it->second.w.fit) + it->second.w.prior, it});
                 }
-                std::sort(z.begin(), z.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                ::steady::sort(z.begin(), z.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
                 for (size_t i = 200; i < z.size(); ++i) open.erase(z[i].second);
             }
         }
@@ -1322,7 +1323,7 @@ struct Solver {
                 w.push_back({depthOf(c), n});
                 sum += n;
             }
-            std::sort(w.begin(), w.end());
+            ::steady::sort(w.begin(), w.end());
             for (auto& x : w) {
                 up += x.second;
                 if (up * 2 >= sum) { usual = x.first; break; }

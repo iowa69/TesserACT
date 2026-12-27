@@ -306,6 +306,18 @@ bool writeJsonReport(const std::string& path, const AssemblyReport& rep, std::st
         w.s += ",\n";
     }
 
+    // The late steps (src/late_steps.h): each absent unless its switch makes it act.
+    if (!rep.mosaicJson.empty()) {
+        w.key("mosaic");
+        w.s += rep.mosaicJson;
+        w.s += ",\n";
+    }
+    if (!rep.secondLayerJson.empty()) {
+        w.key("second_layer");
+        w.s += rep.secondLayerJson;
+        w.s += ",\n";
+    }
+
     w.openObj("assembly");
     w.uint("contigs", rep.contigs.size());
     w.uint("total_length", rep.totalLength);

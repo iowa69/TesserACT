@@ -19,7 +19,7 @@ set -uo pipefail
 # macOS comes with bash 3.2, where "${A[@]}" of an empty array counts as an unset variable: lists that may be
 # empty are written ${A[@]+"${A[@]}"}.
 
-VERSION="1.9.2.dev5"
+VERSION="1.9.2.dev6"
 # Where this script really lives, following symlinks without GNU readlink -f (macOS).
 src="${BASH_SOURCE[0]}"
 while [ -h "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case "$src" in /*) ;; *) src="$d/$src" ;; esac; done
@@ -552,6 +552,17 @@ check_dir() {   # $1 = assembly dir, $2 = label, $3 = assembler exit status
     ncirc=$(printf '%s' "$js" | grep -o '"written_circular": *[0-9]*' | head -1 | sed 's/.*: *//')
     nlin=$(printf '%s' "$js" | grep -o '"written_linear": *[0-9]*' | head -1 | sed 's/.*: *//')
     [ -n "$ncirc" ] && pf OK "circles" "${ncirc} replicons written circular (read-verified join), ${nlin:-0} circle candidates failed verification and were written linear"
+    # The late steps, each when it is on: contigs that ran from one place of the genome into another (TESSERACT_MOSAIC=1), and the
+    # second layer (TESSERACT_SECOND_LAYER=1): what they changed.
+    local mo; mo="$(grep '^\[mosaic\] written ' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    [ -n "$mo" ] && pf OK "one place" "$(sed 's/.* opened=\([0-9]*\) rewritten=\([0-9]*\) letters=\([0-9]*\) .*/\1 contigs opened where two parts of the genome met; \3 bases in \2 places corrected to their own copy/' <<< "$mo")"
+    local sl; sl="$(grep '^\[second-layer\] mode=1 ' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    case "$sl" in
+        "") ;;
+        *" idle="*) pf OK "second layer" "0 joins; not asked: ${sl#* idle=}" ;;
+        *" quiet="*) pf OK "second layer" "0 joins between contig ends that were still open: ${sl#* quiet=}" ;;
+        *) pf OK "second layer" "$(sed 's/.* joins=\([0-9]*\) links=\([0-9]*\) .* renewed=\([0-9]*\) .*/\1 joins between contig ends that were still open; \2 neighbours with an estimated distance in scaffolds.fasta, \3 of them known before/' <<< "$sl")" ;;
+    esac
     spike=$(printf '%s' "$js" | grep -o '"spikein": *[0-9]*' | head -1 | sed 's/.*: *//')
     [ "${spike:-0}" -gt 0 ] && pf WARN "spike-in" "${spike} PhiX record(s) labelled _spikein: remove them before submission" || true
     local guard; guard=$(printf '%s' "$js" | grep -o '"r2": *{[^}]*"verdict": *"[a-z]*"' | sed 's/.*"verdict": *"//; s/"$//')

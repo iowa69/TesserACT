@@ -17,6 +17,7 @@
 
 #include "envflags.h"
 #include "kmer.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace certainty {
@@ -58,7 +59,7 @@ Evidence judge(std::vector<Observation> calls, const Calibration& c) {
     // of the own copy (4).
     constexpr size_t kHidden = 1 + 18 + 18 + 12, kTwo = 37;
     Evidence out;
-    std::sort(calls.begin(), calls.end(), [](const Observation& a, const Observation& b) { return a.fragment < b.fragment; });
+    ::steady::sort(calls.begin(), calls.end(), [](const Observation& a, const Observation& b) { return a.fragment < b.fragment; });
     std::array<double, 4 * kHidden> w;
     bool hasWeak[2] = {false, false};
     for (const Observation& o : calls) if (c.weak(o.quality)) hasWeak[o.strand & 1] = true;
@@ -264,7 +265,8 @@ size_t applyMask(std::string& text, const std::string& name, const std::vector<s
         if (plain && (it->position < from || it->position - from >= upper.size())) continue;
         const size_t p = locate(upper, records[record], it->position, from);
         if (p == std::string::npos) continue;
-        const bool mask = it->action == Action::Mask && p > 0 && p + 1 < text.size();   // a sequence does not begin or end with N
+        // A sequence does not begin or end with N, nor does a contig beside a gap: the scaffold shows the letter that the contig shows.
+        const bool mask = it->action == Action::Mask && p > 0 && p + 1 < text.size() && upper[p - 1] != 'N' && upper[p + 1] != 'N';
         if (mask) at.push_back(p);
         if (!rows) continue;
         char row[160];
@@ -432,7 +434,7 @@ public:
                                                          (static_cast<uint64_t>(p + 1 - kSeed) << 1) | (f <= r ? 0u : 1u)});
             }
         }
-        std::sort(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) {
+        ::steady::sort(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) {
             const uint64_t x = mix(a.word), y = mix(b.word);
             return x != y ? x < y : a.where < b.where; });
         first_.assign((1u << kBits) + 1, 0);
@@ -475,7 +477,7 @@ public:
                 if (q == votes.size()) votes.push_back({key, 1}); else ++votes[q].n;
             }
         }
-        std::sort(votes.begin(), votes.end(), [](const Vote& a, const Vote& b) { return a.n != b.n ? a.n > b.n : a.key < b.key; });
+        ::steady::sort(votes.begin(), votes.end(), [](const Vote& a, const Vote& b) { return a.n != b.n ? a.n > b.n : a.key < b.key; });
         if (votes.size() > static_cast<size_t>(kMostCandidates)) votes.resize(static_cast<size_t>(kMostCandidates));
         for (const Vote& v : votes) {
             Place p;
@@ -485,7 +487,7 @@ public:
             stretch(read, p);
             if (p.score >= std::min(kLeastScore, len)) out.push_back(p);
         }
-        std::sort(out.begin(), out.end(), [](const Place& a, const Place& b) {
+        ::steady::sort(out.begin(), out.end(), [](const Place& a, const Place& b) {
             if (a.score != b.score) return a.score > b.score;
             if (a.record != b.record) return a.record < b.record;
             return a.start != b.start ? a.start < b.start : a.reverse < b.reverse; });
@@ -575,7 +577,7 @@ Stats judgeRecords(const std::vector<std::string>& records, const std::vector<Li
             inserts.insert(inserts.end(), mine.begin(), mine.end());
         })) return stop("reads-not-readable");
     if (inserts.size() >= 100) {
-        std::sort(inserts.begin(), inserts.end());
+        ::steady::sort(inserts.begin(), inserts.end());
         const size_t cut = static_cast<size_t>(static_cast<double>(inserts.size()) / (2.0 * kWrongCost));
         st.insertLow = inserts[cut];
         st.insertHigh = inserts[inserts.size() - 1 - cut];
@@ -800,7 +802,7 @@ Stats judgeRecords(const std::vector<std::string>& records, const std::vector<Li
                 if (good < 3 || !agreed || k.calls.empty()) continue;
                 k.truth = static_cast<uint8_t>(truth);
                 k.good = static_cast<uint32_t>(good);
-                std::sort(k.calls.begin(), k.calls.end(), [](const Observation& a, const Observation& b) {
+                ::steady::sort(k.calls.begin(), k.calls.end(), [](const Observation& a, const Observation& b) {
                     return a.base != b.base ? a.base < b.base : a.quality < b.quality; });
                 strands.push_back(std::move(k));
             }
@@ -814,7 +816,7 @@ Stats judgeRecords(const std::vector<std::string>& records, const std::vector<Li
         for (size_t i = static_cast<size_t>(t); i < asked.size(); i += static_cast<size_t>(threads)) {
             std::vector<Observation> here(calls.begin() + begin[i], calls.begin() + begin[i + 1]);
             // Products of rounded numbers depend on their order: one order whatever the threads did.
-            std::sort(here.begin(), here.end(), [](const Observation& a, const Observation& b) {
+            ::steady::sort(here.begin(), here.end(), [](const Observation& a, const Observation& b) {
                 if (a.fragment != b.fragment) return a.fragment < b.fragment;
                 if (a.base != b.base) return a.base < b.base;
                 return a.quality != b.quality ? a.quality < b.quality : a.strand < b.strand; });
@@ -880,7 +882,7 @@ Stats judgeRecords(const std::vector<std::string>& records, const std::vector<Li
         for (uint32_t x = begin[i]; x < begin[i + 1]; ++x) { s.forWritten += calls[x].base == w; s.forBest += calls[x].base == d.best; }
         sites.push_back(s);
     }
-    std::sort(sites.begin(), sites.end(), [](const Site& a, const Site& b) { return a.record != b.record ? a.record < b.record : a.position < b.position; });
+    ::steady::sort(sites.begin(), sites.end(), [](const Site& a, const Site& b) { return a.record != b.record ? a.record < b.record : a.position < b.position; });
     st.judged = asked.size();
     for (const Site& s : sites) {
         if (s.action == Action::Mask) ++st.masked;

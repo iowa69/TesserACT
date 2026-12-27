@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "steady_sort.h"
 
 namespace ts { namespace shortpieces {
 
@@ -50,11 +51,11 @@ inline std::vector<size_t> missing(const std::vector<std::string>& records, cons
     have.reserve(total);
     const auto nothing = [] {};
     for (const std::string& s : records) eachWord(s, [&](uint64_t w) { have.push_back(w); }, nothing);
-    std::sort(have.begin(), have.end());
+    ::steady::sort(have.begin(), have.end());
     have.erase(std::unique(have.begin(), have.end()), have.end());
     std::vector<size_t> order;
     for (size_t i = 0; i < pieces.size(); ++i) if (i >= skip.size() || !skip[i]) order.push_back(i);
-    std::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+    ::steady::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
         if (pieces[x].size() != pieces[y].size()) return pieces[x].size() > pieces[y].size();
         if (pieces[x] != pieces[y]) return pieces[x] < pieces[y];
         return x < y;
@@ -73,7 +74,7 @@ inline std::vector<size_t> missing(const std::vector<std::string>& records, cons
         if (best < kWord) continue;
         out.push_back(i);
         added.insert(added.end(), own.begin(), own.end());
-        std::sort(added.begin(), added.end());
+        ::steady::sort(added.begin(), added.end());
         added.erase(std::unique(added.begin(), added.end()), added.end());
     }
     return out;

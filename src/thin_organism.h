@@ -15,6 +15,7 @@
 #pragma once
 
 #include "short_pieces.h"
+#include "steady_sort.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -58,7 +59,7 @@ struct Result {
 
 // The depth at which half of the bases lie.
 inline double middleDepth(std::vector<std::pair<double, size_t>> v) {
-    std::sort(v.begin(), v.end());
+    ::steady::sort(v.begin(), v.end());
     size_t all = 0, sum = 0;
     for (const auto& x : v) all += x.second;
     for (const auto& x : v) { sum += x.second; if (2 * sum >= all) return x.first; }
@@ -98,7 +99,7 @@ inline Result judge(const std::vector<Record>& records, const std::vector<Piece>
         if (c.gone || c.named || !c.seq || !c.walk.empty() || !(c.depth < line)) continue;
         shortpieces::eachWord(*c.seq, [&](uint64_t w) { words.emplace_back(w, i); }, [] {});
     }
-    std::sort(words.begin(), words.end());
+    ::steady::sort(words.begin(), words.end());
     std::vector<char> inThin(records.size(), 0), elsewhere(records.size(), 0);
     std::vector<uint32_t> partOf(records.size(), 0);
     if (!words.empty())
@@ -129,7 +130,7 @@ inline Result judge(const std::vector<Record>& records, const std::vector<Piece>
         parts.push_back(c.walk.empty() ? partOf[i] : top(c.walk[0]));
         thinOnes.emplace_back(c.depth, c.seq->size());
     }
-    std::sort(parts.begin(), parts.end());
+    ::steady::sort(parts.begin(), parts.end());
     r.parts = static_cast<size_t>(std::unique(parts.begin(), parts.end()) - parts.begin());
     r.thinDepth = middleDepth(thinOnes);
     r.certain = r.parts >= kParts && static_cast<double>(r.bases) >= kShare * static_cast<double>(r.mainBases);

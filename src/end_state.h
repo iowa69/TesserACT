@@ -169,10 +169,20 @@ using oneplace::Graph;
 using oneplace::Pair;
 using oneplace::PairSource;
 
+// What the state is made for. The end solver asks with the default and sees what it always saw; the second layer (second_layer.h) sets both.
+struct Learning {
+    // The library is learned from the longest contigs that hold half of all bases, however short they are. A long molecule fits into fewer places
+    // of a short contig than a short molecule does: every length is counted by the places it had. Default: contigs of 20,000 bases on only, far
+    // from their ends.
+    bool shortContigs = false;
+    // Pairs are numbered by what they say and not by their place in the files, so that the order of the reads does not matter.
+    bool ownNumbers = false;
+};
+
 // `open` starts the reading of all pairs from the beginning; it is called twice and must give the same pairs both times. Throws what
 // `open` and its sources throw, and std::bad_alloc.
 State makeState(const vector<string>& contigs, const vector<char>& closed, const Graph& graph,
-                const std::function<PairSource()>& open, int threads);
+                const std::function<PairSource()>& open, int threads, const Learning& way = Learning());
 
 }  // namespace endstate
 }  // namespace ts

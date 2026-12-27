@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "counter.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace weakk {
@@ -258,7 +259,7 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
         clean.insert(clean.end(), lc.begin(), lc.end());
         tips.insert(tips.end(), lt.begin(), lt.end());
     });
-    std::sort(clean.begin(), clean.end());   // independent of thread and shard order
+    ::steady::sort(clean.begin(), clean.end());   // independent of thread and shard order
     KmerTable endIndex;                      // oriented k-mer -> 1 + index, tips after the clean ones
     endIndex.reserve(clean.size() + tips.size());
     for (size_t i = 0; i < clean.size(); ++i) endIndex.put(clean[i], static_cast<uint32_t>(i + 1));
@@ -360,7 +361,7 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                                 if (++good >= k) own.push_back(canonical(w, k));
                             }
                         }
-                        std::sort(own.begin(), own.end());
+                        ::steady::sort(own.begin(), own.end());
                     }
                     const auto range = std::equal_range(own.begin(), own.end(), canonical(z, k));
                     const uint32_t mine = static_cast<uint32_t>(range.second - range.first), all = count(z);
@@ -422,8 +423,8 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
         occ.insert(occ.end(), lo.begin(), lo.end());
         holders.insert(holders.end(), lh.begin(), lh.end());
     });
-    std::sort(holders.begin(), holders.end());
-    std::sort(occ.begin(), occ.end());
+    ::steady::sort(holders.begin(), holders.end());
+    ::steady::sort(occ.begin(), occ.end());
     occ.erase(std::unique(occ.begin(), occ.end()), occ.end());
     stats.landOccupied = occ.size();
     stats.landTip = landTip.load();
@@ -445,7 +446,7 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
     auto fragmentsOf = [&](const std::vector<const Witness*>& v) {
         std::vector<uint32_t> id;
         for (const Witness* w : v) id.push_back(fragmentOf(w->read));
-        std::sort(id.begin(), id.end());
+        ::steady::sort(id.begin(), id.end());
         return static_cast<int>(std::unique(id.begin(), id.end()) - id.begin());
     };
     for (const auto& j : joins) {
@@ -515,7 +516,7 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
             if (c > 0 && c < cutoff) out.push_back({x, c});
         }
     }
-    std::sort(out.begin(), out.end(), [](const Admitted& a, const Admitted& b) { return a.key < b.key; });
+    ::steady::sort(out.begin(), out.end(), [](const Admitted& a, const Admitted& b) { return a.key < b.key; });
     out.erase(std::unique(out.begin(), out.end(), [](const Admitted& a, const Admitted& b) { return a.key == b.key; }), out.end());
     stats.kmersAdmitted = out.size();
     return out;

@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "kmer.h"
+#include "steady_sort.h"
 
 namespace ts { namespace ladder {
 
@@ -180,7 +181,7 @@ std::vector<Evidence> collect(const SequenceStore& reads, const std::vector<Junc
             seeds.push_back({r, w, at, true});
         }
     }
-    std::sort(seeds.begin(), seeds.end());
+    ::steady::sort(seeds.begin(), seeds.end());
     constexpr uint64_t kBits = 1ULL << 26;
     std::vector<uint64_t> seen(kBits / 64, 0);
     auto slot = [](uint64_t w) { return (w * 0x9E3779B97F4A7C15ULL) >> 38; };
@@ -246,7 +247,7 @@ std::vector<Evidence> collect(const SequenceStore& reads, const std::vector<Junc
                     }
                 }
                 // One place per window: the diagonal with the most exact words. Two equally good ones: the read does not know.
-                std::sort(hits[m].begin(), hits[m].end(), [](const Aligned& a, const Aligned& b) {
+                ::steady::sort(hits[m].begin(), hits[m].end(), [](const Aligned& a, const Aligned& b) {
                     return a.window != b.window ? a.window < b.window : a.seeds != b.seeds ? a.seeds > b.seeds
                          : a.start != b.start ? a.start < b.start : a.reverse < b.reverse; });
                 size_t kept = 0;
@@ -395,11 +396,11 @@ std::vector<Evidence> collect(const SequenceStore& reads, const std::vector<Junc
         // Another copy is a sequence: two fragments show the same differences. What one read shows alone is a failing read.
         std::vector<uint32_t> shown;
         for (auto& c : copies) {
-            std::sort(c.begin(), c.end());
+            ::steady::sort(c.begin(), c.end());
             c.erase(std::unique(c.begin(), c.end()), c.end());
             shown.insert(shown.end(), c.begin(), c.end());
         }
-        std::sort(shown.begin(), shown.end());
+        ::steady::sort(shown.begin(), shown.end());
         for (const auto& c : copies) {
             size_t twice = 0;
             for (uint32_t d : c)

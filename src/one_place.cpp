@@ -24,6 +24,7 @@
 
 #include "envflags.h"
 #include "util.h"
+#include "steady_sort.h"
 
 namespace ts {
 namespace oneplace {
@@ -297,7 +298,7 @@ void Solver::buildIndex() {
         words(C[i], kWord, 1, [&](int p, uint64_t a, uint64_t b) {
             index.push_back({mix(std::min(a, b)), static_cast<uint32_t>((start[i] + p) << 1 | (b < a ? 1 : 0))});
         });
-    std::sort(index.begin(), index.end(), [](const Entry& a, const Entry& b) { return a.h < b.h || (a.h == b.h && a.at < b.at); });
+    ::steady::sort(index.begin(), index.end(), [](const Entry& a, const Entry& b) { return a.h < b.h || (a.h == b.h && a.at < b.at); });
     bucket.assign((1u << 22) + 1, 0);
     for (const Entry& e : index) ++bucket[(e.h >> 42) + 1];
     for (size_t i = 1; i < bucket.size(); ++i) bucket[i] += bucket[i - 1];
@@ -437,7 +438,7 @@ void Solver::segmentCopies() {
     std::vector<std::pair<double, size_t>> u;
     for (int g = 0; g < m; ++g)
         if (G.seq[g].size() > 1000) { u.push_back({G.depth[g], G.seq[g].size()}); all += static_cast<double>(G.seq[g].size()); }
-    std::sort(u.begin(), u.end());
+    ::steady::sort(u.begin(), u.end());
     for (const auto& z : u) {
         sum += static_cast<double>(z.second);
         if (sum >= all / 2) { usual = z.first; break; }
@@ -538,7 +539,7 @@ void Solver::landmarks() {
     std::vector<uint64_t> w;                                  // the same for words of 20
     w.reserve(static_cast<size_t>(total));
     for (const std::string& c : C) words(c, 20, 1, [&](int, uint64_t a, uint64_t b) { w.push_back(std::min(a, b)); });
-    std::sort(w.begin(), w.end());
+    ::steady::sort(w.begin(), w.end());
     double D = 0;
     for (size_t i = 0; i < w.size();) {
         size_t j = i;
@@ -556,7 +557,7 @@ std::vector<Candidate> Solver::candidates() const {
     std::vector<Candidate> v;
     fromReads(v);
     fromGraph(v);
-    std::sort(v.begin(), v.end(), [](const Candidate& a, const Candidate& b) {
+    ::steady::sort(v.begin(), v.end(), [](const Candidate& a, const Candidate& b) {
         return std::tie(a.x, a.y, a.gap, a.mid, a.road) < std::tie(b.x, b.y, b.gap, b.mid, b.road);
     });
     v.erase(std::unique(v.begin(), v.end(), [](const Candidate& a, const Candidate& b) {
@@ -1105,7 +1106,7 @@ void Solver::weighRoads(std::vector<Row>& v) const {
     const std::vector<double> sum = fits(witnesses(x, y, deep, tx, ty), H, w, lastStart(x, deep, tx));
     std::vector<std::pair<double, size_t>> order;
     for (size_t i = 0; i < v.size(); ++i) order.push_back({-sum[i], i});
-    std::sort(order.begin(), order.end());
+    ::steady::sort(order.begin(), order.end());
     std::vector<std::string> others;
     for (size_t i = 1; i < order.size(); ++i) others.push_back(H[order[i].second]);
     rows.clear();
@@ -1367,7 +1368,7 @@ std::vector<double> Solver::matching(const std::vector<Row>& v, const std::vecto
     for (const auto& g : groups) {
         std::vector<int> tips;
         for (const size_t i : g.second) { tips.push_back(v[i].c.x); tips.push_back(v[i].c.y ^ 1); }
-        std::sort(tips.begin(), tips.end());
+        ::steady::sort(tips.begin(), tips.end());
         tips.erase(std::unique(tips.begin(), tips.end()), tips.end());
         const int m = static_cast<int>(tips.size());
         auto no = [&](int t) { return static_cast<int>(std::lower_bound(tips.begin(), tips.end(), t) - tips.begin()); };
@@ -1436,7 +1437,7 @@ void Solver::learnLengths() {
         copies[i] = d[d.size() / 2];
         if (C[i].size() > 3000) all.push_back({copies[i], static_cast<double>(C[i].size())});
     }
-    std::sort(all.begin(), all.end());
+    ::steady::sort(all.begin(), all.end());
     double whole = 0, part = 0;
     for (const auto& a : all) whole += a.second;
     for (const auto& a : all) {
@@ -1447,7 +1448,7 @@ void Solver::learnLengths() {
 
     // Two stray pairs of different molecules that tell the same story: false pairs do not come one by one.
     long close = 0;
-    std::sort(strays.begin(), strays.end(), [](const Stray& a, const Stray& b) { return std::tie(a.p1, a.d1, a.p2, a.d2) < std::tie(b.p1, b.d1, b.p2, b.d2); });
+    ::steady::sort(strays.begin(), strays.end(), [](const Stray& a, const Stray& b) { return std::tie(a.p1, a.d1, a.p2, a.d2) < std::tie(b.p1, b.d1, b.p2, b.d2); });
     const size_t m = std::min<size_t>(strays.size(), 4000);
     for (size_t i = 0; i < m; ++i)
         for (size_t j = i + 1; j < m && strays[j].p1 == strays[i].p1 && strays[j].d1 - strays[i].d1 < rate.reach; ++j)
@@ -1480,7 +1481,7 @@ std::vector<Join> Solver::solve(const std::vector<char>& finished, const std::ve
         std::vector<std::pair<double, double>> all;
         double whole = 0, part = 0, usual = 0;
         for (int i = 0; i < n; ++i) if (C[i].size() > 3000) { all.push_back({depths[i], static_cast<double>(C[i].size())}); whole += all.back().second; }
-        std::sort(all.begin(), all.end());
+        ::steady::sort(all.begin(), all.end());
         for (const auto& a : all) if ((part += a.second) >= whole / 2) { usual = a.first; break; }
         for (int i = 0; i < n && usual > 0; ++i) { foreign[i] = depths[i] < usual * foreignBelow(i); rate.foreign += foreign[i]; }
     }
@@ -1827,6 +1828,8 @@ std::vector<uint64_t> follow(std::vector<uint64_t> walk, size_t at, const std::s
     return walk;
 }
 
+constexpr size_t kShortestGap = 10;                           // N that every program takes for a gap (Join::first)
+
 struct Seam { const Join* j; bool turned; size_t at; };       // junction[cut, cut + bases()) stands at `at` of the record
 struct Member { size_t piece; int sign; long shift, from, to; };   // its bases [from, to) stand at sign * base + shift
 struct Element {                                              // one contig after joining, or a piece that is not written
@@ -1873,16 +1876,15 @@ std::string spell(const std::vector<int>& chain, const std::vector<int>& via, co
     return q;
 }
 
-// The class part of a replicon tag: the sequence it stands for is written linear once it is joined.
-std::string withGroup(const std::string& tag, size_t group) {      // "_plas_3..." with another number
+}  // namespace
+
+std::string withGroup(const std::string& tag, size_t group) {
     const std::string head = "_plas_";
     if (tag.compare(0, head.size(), head) != 0) return tag;
     size_t e = head.size();
     while (e < tag.size() && tag[e] >= '0' && tag[e] <= '9') ++e;
     return e == head.size() ? tag : head + std::to_string(group) + tag.substr(e);
 }
-
-}  // namespace
 
 Applied apply(const std::vector<Join>& joins, Records& r) {
     Applied out;
@@ -1922,33 +1924,66 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
     for (int i = 0; i < n; ++i) if (!used[i]) walkFrom(2 * i);
 
     // ---- links: the neighbour is proven, the bases between are not. A scaffold says so with N, if both ends are free.
-    struct Tie { int x, y; size_t length; };
+    struct Tie { int x, y; size_t length; bool first; };
     std::vector<Tie> ties;
+    std::vector<char> gone(P.size(), 0);                      // gaps (behind piece i) that a link with `first` puts aside
     {
         std::vector<char> taken(2 * live.size(), 0);
         for (int i = 0; i < 2 * n; ++i) taken[i] = next[i] >= 0;   // oriented contig i goes on behind its end
-        for (size_t i = 0; i + 1 < P.size(); ++i) {           // a gap of a scaffold is a claim already
-            if (P[i].scaffold != P[i + 1].scaffold) continue;
-            if (number[i] >= 0) taken[2 * number[i]] = 1;
-            if (number[i + 1] >= 0) taken[2 * number[i + 1] + 1] = 1;
-        }
+        const auto inside = [&](const Join& j) { return !j.made() && j.link && j.x >= 0 && j.y >= 0 && j.x < 2 * n && j.y < 2 * n; };
         // Pieces that one scaffold already holds, through its joins and the gaps that stay: a link among them
         // would close a ring, and the ring would be cut at a gap without a word.
         std::vector<size_t> held(P.size());
         for (size_t i = 0; i < P.size(); ++i) held[i] = i;
         auto top = [&](size_t a) { while (held[a] != a) a = held[a] = held[held[a]]; return a; };
         for (const auto& c : chains) for (const int o : c) held[top(live[o >> 1])] = top(live[c[0] >> 1]);
+        for (size_t k = 0; k < joins.size(); ++k) {           // those that go before the gaps
+            const Join& j = joins[k];
+            if (!inside(j) || !j.first) continue;
+            const auto unwritten = [&](int o) {               // behind the end of oriented contig o
+                const size_t p = live[o >> 1], q = (o & 1) ? p - 1 : p + 1;
+                return q < P.size() && P[q].scaffold == P[p].scaffold && P[q].drop;
+            };
+            if (taken[j.x] || taken[j.y ^ 1] || top(live[j.x >> 1]) == top(live[j.y >> 1]) || unwritten(j.x) || unwritten(j.y ^ 1)) { ++out.linksLeft; continue; }
+            held[top(live[j.x >> 1])] = top(live[j.y >> 1]);
+            taken[j.x] = taken[j.y ^ 1] = 1;
+            ties.push_back({j.x, j.y, static_cast<size_t>(std::max(1, j.distance)), true});
+            out.linked.push_back(k);
+        }
+        if (!ties.empty())
+            for (size_t i = 0; i + 1 < P.size(); ++i) {
+                if (P[i].scaffold != P[i + 1].scaffold) continue;
+                const int a = number[i] < 0 ? -1 : 2 * number[i], b = number[i + 1] < 0 ? -1 : 2 * number[i + 1];   // a goes on with b
+                if ((a >= 0 && next[a] >= 0) || (b >= 0 && next[b + 1] >= 0)) continue;   // a join speaks for one of them
+                if ((a < 0 || !taken[a]) && (b < 0 || !taken[b + 1])) {
+                    if (top(i) != top(i + 1)) { held[top(i)] = top(i + 1); continue; }    // kept
+                    gone[i] = 1;                              // it would close a ring now
+                    ++out.displaced;
+                    continue;
+                }
+                gone[i] = 1;
+                bool same = false;
+                for (const Tie& t : ties) same |= (t.x == a && t.y == b) || (t.x == b + 1 && t.y == a + 1);
+                ++(same ? out.renewed : out.displaced);
+            }
+        for (size_t i = 0; i + 1 < P.size(); ++i) {           // a gap of a scaffold is a claim already
+            if (P[i].scaffold != P[i + 1].scaffold || gone[i]) continue;
+            if (number[i] >= 0) taken[2 * number[i]] = 1;
+            if (number[i + 1] >= 0) taken[2 * number[i + 1] + 1] = 1;
+        }
         for (size_t i = 0; i + 1 < P.size(); ++i) {
-            if (P[i].scaffold != P[i + 1].scaffold) continue;
+            if (P[i].scaffold != P[i + 1].scaffold || gone[i]) continue;
             const bool back = number[i] < 0 || next[2 * number[i]] < 0, front = number[i + 1] < 0 || next[2 * number[i + 1] + 1] < 0;
             if (back && front) held[top(i)] = top(i + 1);
         }
-        for (const Join& j : joins) {
-            if (j.made() || !j.link || j.x < 0 || j.y < 0 || j.x >= 2 * n || j.y >= 2 * n) continue;
+        for (size_t k = 0; k < joins.size(); ++k) {
+            const Join& j = joins[k];
+            if (!inside(j) || j.first) continue;
             if (taken[j.x] || taken[j.y ^ 1] || top(live[j.x >> 1]) == top(live[j.y >> 1])) { ++out.linksLeft; continue; }
             held[top(live[j.x >> 1])] = top(live[j.y >> 1]);
             taken[j.x] = taken[j.y ^ 1] = 1;
-            ties.push_back({j.x, j.y, static_cast<size_t>(std::max(1, j.distance))});
+            ties.push_back({j.x, j.y, static_cast<size_t>(std::max(1, j.distance)), false});
+            out.linked.push_back(k);
         }
         out.links = ties.size();
     }
@@ -2021,7 +2056,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
     std::vector<Gap> gaps(2 * E.size());
     for (size_t i = 0; i + 1 < P.size(); ++i) {
         const EmitPiece &a = P[i], &b = P[i + 1];
-        if (a.scaffold != b.scaffold || !touched[a.scaffold]) continue;
+        if (a.scaffold != b.scaffold || !touched[a.scaffold] || gone[i]) continue;
         const int ea = holds[i], eb = holds[i + 1];
         if (ea == eb) {                                       // one contig now: does it run from a to b as the scaffold did?
             const Member *ma = nullptr, *mb = nullptr;
@@ -2040,8 +2075,14 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
         const size_t a = live[t.x >> 1], b = live[t.y >> 1];
         const char ox = (t.x & 1) ? frontOut[a] : backOut[a], oy = (t.y & 1) ? backOut[b] : frontOut[b];
         const int u = 2 * holds[a] + (ox == 2), v = 2 * holds[b] + (oy == 2);
-        gaps[u] = {v, t.length};
-        gaps[v] = {u, t.length};
+        size_t length = t.length;
+        if (t.first) {                                        // the scaffold shows the trimmed bases before and behind the N
+            const EmitPiece &p = E[holds[a]].rec, &q = E[holds[b]].rec;
+            const size_t shown = (ox == 2 ? p.cutBackSeq : p.cutFrontSeq).size() + (oy == 2 ? q.cutBackSeq : q.cutFrontSeq).size();
+            if (shown > 0) length = std::max(std::min(length, kShortestGap), length > shown ? length - shown : 0);
+        }
+        gaps[u] = {v, length};
+        gaps[v] = {u, length};
     }
 
     // ---- new scaffolds
@@ -2155,7 +2196,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
     std::map<size_t, size_t> size;
     for (Scaffold& x : S) if (x.block >= 1 && x.block <= r.groups) { x.block = root(x.block); size[x.block] += x.text.size(); }
     std::vector<std::pair<size_t, size_t>> bySize(size.begin(), size.end());
-    std::sort(bySize.begin(), bySize.end(), [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+    ::steady::sort(bySize.begin(), bySize.end(), [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
     std::vector<size_t> groupNow(r.groups + 3, 0);
     for (size_t i = 0; i < bySize.size(); ++i) groupNow[bySize[i].first] = i + 1;
     for (size_t g = 1; g <= r.groups; ++g) if (root(g) != g) groupNow[g] = groupNow[root(g)];
@@ -2182,6 +2223,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
     struct Now { int sign = 1; long shift = 0, from = 0, to = 0; size_t scaffold = 0; bool front = false, back = false; };
     std::vector<Now> now(P.size());                           // where the bases of an old piece stand in its new scaffold
     std::vector<size_t> pieceNow(P.size(), SIZE_MAX);
+    out.moved.resize(P.size());
     std::vector<std::pair<size_t, const Element*>> joined;    // new pieces that hold joins
     std::vector<std::vector<size_t>> ofScaffold(nScaffolds);
     for (size_t i = 0; i < P.size(); ++i) ofScaffold[P[i].scaffold].push_back(i);
@@ -2191,6 +2233,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
             scaffoldNow[x.old] = s;
             for (const size_t i : ofScaffold[x.old]) {
                 pieceNow[i] = pieces.size();
+                out.moved[i] = {pieces.size(), 1, 0, 0, static_cast<long>(P[i].seq.size())};
                 pieces.push_back(std::move(P[i]));
                 pieces.back().scaffold = s;
                 pieces.back().tag = withGroup(pieces.back().tag, x.block);
@@ -2210,6 +2253,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
                     now[k.piece] = {k.sign, base + k.shift, k.from, k.to, s, low == 0,
                                     low + static_cast<long>(P[k.piece].seq.size()) == static_cast<long>(e.rec.seq.size())};
                     pieceNow[k.piece] = pieces.size();
+                    out.moved[k.piece] = {pieces.size(), k.sign, k.shift, k.from, k.to};
                 }
                 if (e.members.size() > 1) joined.push_back({pieces.size(), &e});
                 pieces.push_back(e.rec);
@@ -2402,10 +2446,32 @@ double usualDoubt(const Records& r, int near) {
 
 }  // namespace
 
+void renew(const Zones& zones, const std::vector<certainty::Site>& fresh, std::vector<certainty::Site>& uncertain, Review& v) {
+    auto inZone = [&](const certainty::Site& y) {
+        const auto z = zones.find(y.record);
+        if (z != zones.end()) for (const Zone& q : z->second) if (y.position >= q.from && y.position < q.to) return true;
+        return false;
+    };
+    std::map<std::pair<size_t, size_t>, certainty::Site> now;
+    for (const certainty::Site& y : uncertain) {
+        if (!inZone(y)) { now[{y.record, y.position}] = y; continue; }
+        if (y.best == 'N') now[{y.record, y.position}] = y;   // the reads across did not settle this base
+    }
+    for (certainty::Site y : fresh) {
+        if (!inZone(y)) continue;
+        const auto old = now.find({y.record, y.position});
+        if (old != now.end()) { if (!doubted(y)) continue; y.action = certainty::Action::Mask; }
+        now[{y.record, y.position}] = y;
+        ++v.sites;
+        v.masked += y.action == certainty::Action::Mask;
+    }
+    uncertain.clear();
+    for (const auto& y : now) uncertain.push_back(y.second);
+}
+
 std::vector<size_t> review(const Applied& done, Records& r, const std::vector<certainty::Site>& fresh, int near, double usual, Review& v) {
     std::vector<size_t> refused;
-    struct Zone { size_t from, to; };
-    std::map<size_t, std::vector<Zone>> zones;                // by scaffold
+    Zones zones;
     auto from = [&](size_t s, const std::vector<certainty::Site>& all) {
         return std::lower_bound(all.begin(), all.end(), s, [](const certainty::Site& y, size_t q) { return y.record < q; });
     };
@@ -2433,27 +2499,30 @@ std::vector<size_t> review(const Applied& done, Records& r, const std::vector<ce
         const size_t at = p.objBegin + p.cutFrontSeq.size() + t.at;
         zones[p.scaffold].push_back({at, at + 1});
     }
-    auto inZone = [&](const certainty::Site& y) {
-        const auto z = zones.find(y.record);
-        if (z != zones.end()) for (const Zone& q : z->second) if (y.position >= q.from && y.position < q.to) return true;
-        return false;
-    };
-    std::map<std::pair<size_t, size_t>, certainty::Site> now;
-    for (const certainty::Site& y : *r.uncertain) {
-        if (!inZone(y)) { now[{y.record, y.position}] = y; continue; }
-        if (y.best == 'N') now[{y.record, y.position}] = y;   // the reads across did not settle this base
-    }
-    for (certainty::Site y : fresh) {
-        if (!inZone(y)) continue;
-        const auto old = now.find({y.record, y.position});
-        if (old != now.end()) { if (!doubted(y)) continue; y.action = certainty::Action::Mask; }
-        now[{y.record, y.position}] = y;
-        ++v.sites;
-        v.masked += y.action == certainty::Action::Mask;
-    }
-    r.uncertain->clear();
-    for (const auto& y : now) r.uncertain->push_back(y.second);
+    renew(zones, fresh, *r.uncertain, v);
     return refused;
+}
+
+void follow(Applied& before, const std::vector<std::vector<Applied::Moved>>& moved) {
+    std::vector<std::string> rows;
+    std::vector<size_t> pieces;
+    for (size_t i = 0; i < before.editRows.size(); ++i) {
+        const std::string& row = before.editRows[i];
+        const size_t t2 = row.find('\t', row.find('\t') + 1), t3 = row.find('\t', t2 + 1), t4 = row.find('\t', t3 + 1);
+        const long s = std::stol(row.substr(t2 + 1, t3 - t2 - 1)), e = std::stol(row.substr(t3 + 1, t4 - t3 - 1));
+        for (const Applied::Moved& m : moved[before.editPieces[i]]) {
+            if (m.piece == SIZE_MAX) continue;
+            const long from = std::max(s, m.from), to = std::min(e, m.to);
+            if (s < e ? from >= to : s < m.from || s > m.to) continue;
+            const long a = m.sign > 0 ? from + m.shift : m.shift - to + 1, length = std::max(0L, to - from);
+            const bool whole = from == s && to == e;              // then the count of bases stays: it need not be the length of the stretch
+            rows.push_back(row.substr(0, t2 + 1) + std::to_string(a) + "\t" + std::to_string(a + length) + "\t" + (whole ? row.substr(t4 + 1) : std::to_string(length)));
+            pieces.push_back(m.piece);
+            if (s >= e) break;                                // a point between two parts belongs to the first
+        }
+    }
+    before.editRows.swap(rows);
+    before.editPieces.swap(pieces);
 }
 
 Written written(const Records& r) {

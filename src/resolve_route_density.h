@@ -6,6 +6,7 @@
 #include <limits>
 #include <numeric>
 #include <vector>
+#include "steady_sort.h"
 
 namespace ts { namespace detail {
 struct RouteTrainingSequence { size_t length; double coverage; };
@@ -60,7 +61,7 @@ inline RouteInsertDensity fitRouteInsertDensity(const std::vector<uint64_t>& his
         return !u.length || !std::isfinite(u.coverage) || u.coverage <= 0;
     }), population.end());
     if (population.empty()) return result;
-    std::sort(population.begin(), population.end(), [](const auto& a, const auto& b) {
+    ::steady::sort(population.begin(), population.end(), [](const auto& a, const auto& b) {
         return a.length < b.length;
     });
     maximum = std::min<int64_t>(maximum, population.back().length);

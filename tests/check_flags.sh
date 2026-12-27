@@ -89,8 +89,8 @@ for e in "TESSERACT_MIN_FALLBACK_DEST=1e9" "TESSERACT_MIN_FALLBACK_DEST=abc" \
          "TESSERACT_SPADES_RR_SUPPORT_RATIO=1.5" "TESSERACT_EC_ALL_LINKS=yes" "TESSERACT_LEDGER=2" \
          "TESSERACT_EVALUATE=true" "TESSERACT_LINKAGE_VETO=2" "TESSERACT_ARM_CORE=yes" \
          "TESSERACT_SELFCAL=2" "TESSERACT_STRAND_BUBBLES=yes" "TESSERACT_STRAND_FLOOR=1.5" "TESSERACT_STRAND_CAP=abc" \
-         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes" "TESSERACT_ONE_PLACE=3" "TESSERACT_ONE_PLACE=on" "TESSERACT_END_SOLVER=3" "TESSERACT_END_SOLVER=on" "TESSERACT_SHORT_PIECES=2" "TESSERACT_THIN_ORGANISM=2" "TESSERACT_LABEL_READS_ONLY=2" "TESSERACT_REPLICON_TRUE_DEPTH=on" \
-         "TESSERACT_ROUTE_SOLVER=3" "TESSERACT_ROUTE_SOLVER=on" "TESSERACT_ROUTE_LADDER=3"; do
+         "TESSERACT_EVAL_R10=2" "TESSERACT_EVAL_COMPLETE=yes" "TESSERACT_ONE_PLACE=3" "TESSERACT_ONE_PLACE=on" "TESSERACT_RING_PROOF=3" "TESSERACT_RING_PROOF=on" "TESSERACT_END_SOLVER=3" "TESSERACT_END_SOLVER=on" "TESSERACT_SECOND_LAYER=3" "TESSERACT_SECOND_LAYER=on" "TESSERACT_SHORT_PIECES=2" "TESSERACT_THIN_ORGANISM=2" "TESSERACT_LABEL_READS_ONLY=2" "TESSERACT_REPLICON_TRUE_DEPTH=on" \
+         "TESSERACT_ROUTE_SOLVER=3" "TESSERACT_ROUTE_SOLVER=on" "TESSERACT_ROUTE_LADDER=3" "TESSERACT_MOSAIC=4" "TESSERACT_MOSAIC=on"; do
   d="$TMP/e$(printf '%s' "$e" | tr -c 'A-Za-z0-9' '_')"; mkdir -p "$d"
   env "$e" "$BIN" -1 "$R1" -2 "$R2" -o "$d" -t 4 > "$d.log" 2>&1; rc=$?
   if [ "$rc" -ne 2 ]; then bad "reject env $e" "exit $rc, expected 2"
@@ -112,6 +112,51 @@ if [ -s "$TMP/ends1/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/endsnone" "
    && grep -q "^\[end-solver\] mode=1 contigs=" "$TMP/endsnone.log" && grep -q "^\[end-solver\] written joins=" "$TMP/ends1.log"; then
   ok "TESSERACT_END_SOLVER: 1 acts, and is what a run without the switch does"
 else bad "TESSERACT_END_SOLVER" "1 failed, did not say what it wrote, or differs from the default"; fi
+# The second layer, alone among the late steps: 0 says nothing, 2 writes to the log alone, 1 leaves files that agree with each other.
+for v in 0 2 1; do
+  mkdir -p "$TMP/second$v"
+  TESSERACT_MOSAIC=0 TESSERACT_RING_PROOF=0 TESSERACT_SECOND_LAYER=$v "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/second$v" -t 4 > "$TMP/second$v.log" 2>&1
+done
+if [ -s "$TMP/second0/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/second0" "$TMP/second2" \
+   && ! grep -q "^\[second-layer\]" "$TMP/second0.log" && grep -q "^\[second-layer\] mode=2 " "$TMP/second2.log" && ! grep -q '"second_layer"' "$TMP/second0/report.json" "$TMP/second2/report.json"; then
+  ok "TESSERACT_SECOND_LAYER: 0 is silent, 2 only logs"
+else bad "TESSERACT_SECOND_LAYER" "2 changed a file, or the log is not as it should be"; fi
+if [ -s "$TMP/second1/contigs.fasta" ] && grep -q "^\[second-layer\] mode=1 " "$TMP/second1.log" && grep -q '"second_layer"' "$TMP/second1/report.json" \
+   && python3 "$(dirname "$0")/check_outputs.py" -q --before "$TMP/second0" "$TMP/second1"; then
+  ok "TESSERACT_SECOND_LAYER: 1 acts, and its files agree"
+else bad "TESSERACT_SECOND_LAYER" "1 failed, or its files do not agree"; fi
+# Two texts that meet inside a contig, again alone: 0 says nothing; 2 writes to the log alone; 1 and 3 run; unset is the same run as 1.
+for v in none 0 2 1 3; do
+  mkdir -p "$TMP/mos$v"
+  if [ "$v" = none ]; then TESSERACT_SECOND_LAYER=0 TESSERACT_RING_PROOF=0 "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/mos$v" -t 4 > "$TMP/mos$v.log" 2>&1
+  else TESSERACT_SECOND_LAYER=0 TESSERACT_RING_PROOF=0 TESSERACT_MOSAIC=$v "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/mos$v" -t 4 > "$TMP/mos$v.log" 2>&1; fi
+done
+if [ -s "$TMP/mosnone/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/mosnone" "$TMP/mos1" && diff -rq -x 'report.*' "$TMP/mos0" "$TMP/mos2" \
+   && grep -q "^\[mosaic\] mode=1 " "$TMP/mosnone.log" && ! grep -q "^\[mosaic\]" "$TMP/mos0.log" && grep -q "^\[mosaic\] mode=2 " "$TMP/mos2.log"; then
+  ok "TESSERACT_MOSAIC: on by default, 0 is silent, 2 only logs"
+else bad "TESSERACT_MOSAIC" "0 or 2 changed a file, or the log is not as it should be"; fi
+if [ -s "$TMP/mos1/contigs.fasta" ] && [ -s "$TMP/mos3/contigs.fasta" ] && grep -q "^\[mosaic\] mode=1 " "$TMP/mos1.log" && grep -q "^\[mosaic\] mode=3 " "$TMP/mos3.log"; then
+  ok "TESSERACT_MOSAIC: 1 and 3 run"
+else bad "TESSERACT_MOSAIC" "1 or 3 failed or did not say what it did"; fi
+# The late steps together: all on log change nothing; all acting leave files that agree. The program for finished runs reads every file it
+# needs (written anew they are the same bytes) and does what the whole assembly does. Only the audit of new contig ends is not in a finished run.
+for v in 2 1; do
+  mkdir -p "$TMP/late$v"
+  TESSERACT_MOSAIC=$v TESSERACT_SECOND_LAYER=$v TESSERACT_RING_PROOF=$v "$BIN" -1 "$R1" -2 "$R2" -o "$TMP/late$v" -t 4 > "$TMP/late$v.log" 2>&1
+done
+if [ -s "$TMP/late2/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/second0" "$TMP/late2"; then ok "late steps: all three on log change nothing"
+else bad "late steps" "on log they changed a file"; fi
+if [ -s "$TMP/late1/contigs.fasta" ] && diff -rq -x 'report.*' "$TMP/endsnone" "$TMP/late1" && python3 "$(dirname "$0")/check_outputs.py" -q --before "$TMP/second0" "$TMP/late1"; then ok "late steps: all three act, the files agree, and a run without switches does the same"
+else bad "late steps" "all three on: failed, or the files do not agree"; fi
+LATE="$(dirname "$BIN")/late-steps"
+if [ -x "$LATE" ]; then
+  if TESSERACT_MOSAIC=0 TESSERACT_SECOND_LAYER=0 TESSERACT_RING_PROOF=0 "$LATE" "$TMP/second0" "$R1" "$R2" "$TMP/late_same" 4 --rewrite > "$TMP/late_same.log" 2>&1 \
+     && bash "$(dirname "$0")/same_records.sh" --bytes "$TMP/second0" "$TMP/late_same"; then ok "late-steps: reads a finished run without loss"
+  else bad "late-steps" "the files written anew are not those of the run"; fi
+  if "$LATE" "$TMP/second0" "$R1" "$R2" "$TMP/late_alone" 4 > "$TMP/late_alone.log" 2>&1 && bash "$(dirname "$0")/same_records.sh" "$TMP/late1" "$TMP/late_alone"; then
+    ok "late-steps: a finished run gets the same files as the whole assembly"
+  else bad "late-steps" "not the files of the whole assembly"; fi
+else bad "late-steps" "not built (make late-steps)"; fi
 # ...and a valid configuration (the K2 arm) is accepted and recorded with parsed values.
 # 1.4.0: FIXES, PREFIX_MIN_BODY and DROPOUT_BRIDGE are on by default, so the K2 arm now also
 # names their 1.3.0 values (RELEASE_PLAN 1.4.0 step 4d).
