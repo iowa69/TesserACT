@@ -282,7 +282,7 @@ void together(const Sample& s) {
         int a = -1, w = -1;
         for (size_t i = 0; i < now.texts.size(); ++i) {
             if (now.texts[i].compare(0, 2900, s.A, 0, 2900) == 0 && now.texts[i].size() < 4000) a = static_cast<int>(i);
-            if (now.texts[i].size() < 4000 && now.texts[i].size() > 3000 && now.texts[i].substr(now.texts[i].size() - 2900) == s.R.substr(100)) w = static_cast<int>(i);
+            else if (now.texts[i].size() < 4000 && now.texts[i].size() >= 2900 && now.texts[i].substr(now.texts[i].size() - 2900) == s.R.substr(100)) w = static_cast<int>(i);
         }
         if (a >= 0 && w >= 0) d.joins = {join(2 * a + 1, 2 * w)};
         return d;

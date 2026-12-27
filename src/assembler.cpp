@@ -3077,20 +3077,27 @@ bool Assembler::run(std::string& error) {
         }
         return shortpieces::missing(shown, shortSeqs, inWalk);
     };
-    // The assembly is finished when the late steps begin, and these can take minutes. Whoever stops the program there finds the contigs
-    // as they were; the file goes when contigs.fasta is written.
+    // The late steps can take minutes. Whoever stops the program there finds the letters of the contigs as they were, short pieces too; the file
+    // goes when contigs.fasta is written. Circles are checked by the late steps, so no name says "circular" yet.
     const std::string firstLayerPath = opt_.outDir + "/contigs.first_layer.fasta";
-    const auto keepFirstLayer = [&](const std::vector<std::string>& texts) {
+    const auto keepFirstLayer = [&](std::vector<std::string> texts, const std::vector<late::Piece>& behind) {
         std::vector<std::string> names;
         for (const EmitPiece& p : pieces) {
             if (p.drop) continue;
+            std::string tag = p.tag;
+            const size_t circle = tag.find("_circular");
+            if (circle != std::string::npos) tag.erase(circle, 9);
             char name[256];
-            std::snprintf(name, sizeof(name), "NODE_%zu_length_%zu_cov_%.4f%s", names.size() + 1, p.seq.size(), labelDepth_(p.seq, p.cov), p.tag.c_str());
+            std::snprintf(name, sizeof(name), "NODE_%zu_length_%zu_cov_%.4f%s", names.size() + 1, p.seq.size(), labelDepth_(p.seq, p.cov), tag.c_str());
             names.emplace_back(name);
+        }
+        for (const late::Piece& p : behind) {
+            texts.push_back(p.text);
+            names.push_back("NODE_" + std::to_string(names.size() + 1) + "_length_" + std::to_string(p.text.size()) + "_short");
         }
         std::string why;
         if (names.size() != texts.size() || !writeFasta(firstLayerPath, texts, names, 80, why)) std::fprintf(stderr, "[late] the contigs before the late steps are not on disk: %s\n", why.c_str());
-        else std::fprintf(stderr, "[late] the contigs before the late steps are in %s until these are done\n", firstLayerPath.c_str());
+        else std::fprintf(stderr, "[late] the contigs before the late steps (circles not named yet) are in %s until these are done\n", firstLayerPath.c_str());
     };
     std::vector<late::Piece> behind;  // the short pieces, as chosen before the late steps
     if ((onePlace != 0 || endSolver != 0 || lateModes.any()) && !splitSeqs.empty()) {
@@ -3119,10 +3126,10 @@ bool Assembler::run(std::string& error) {
             else if (pairs && onePlace) placed = oneplace::run(rec, files, opt_.threads, onePlace);
             if (lateModes.any()) {
                 const std::vector<std::string> shown = oneplace::written(rec).texts;
-                keepFirstLayer(shown);
                 if (shortPieces)
                     for (const size_t i : pickShort(shown, walkedSegments()))
                         behind.push_back({shortSeqs[i], late::shown(labelDepth_(shortSeqs[i], shortCov[i]))});
+                keepFirstLayer(shown, behind);
                 late::Task task;
                 task.records = &rec;
                 task.placed = &placed;

@@ -24,6 +24,7 @@
 #include "emit_post.h"
 #include "graph.h"
 #include "report.h"
+#include "steady_sort.h"
 #include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 namespace {
@@ -41,12 +42,12 @@ std::string dna(size_t n) {
 }
 std::string rc(const std::string& s) { return ts::reverseComplement(s); }
 
-// ---- fix 37: the release loop, verbatim, as the oracle ---------------------------------------
+// ---- fix 37: the release loop as the oracle; twins stand in the engine's order with every C++ library ----
 std::vector<char> releaseDedup(const std::vector<std::string>& seqs, const std::vector<char>& prot) {
     std::vector<char> contained(seqs.size(), 0);
     std::vector<size_t> byLen(seqs.size());
     for (size_t i = 0; i < byLen.size(); ++i) byLen[i] = i;
-    std::sort(byLen.begin(), byLen.end(), [&](size_t a, size_t b) {
+    ::steady::sort(byLen.begin(), byLen.end(), [&](size_t a, size_t b) {
         if (seqs[a].size() != seqs[b].size()) return seqs[a].size() > seqs[b].size();
         return seqs[a] < seqs[b];
     });

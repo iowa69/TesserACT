@@ -12,6 +12,7 @@
 #include <memory>
 #include <random>
 
+#include "steady_random.h"
 #include "test_env.h"
 
 using ts::mosaic::Answer;
@@ -36,10 +37,10 @@ struct Sample {
     explicit Sample(unsigned seed) : g(seed) {}
     string random(int n) { string s; for (int i = 0; i < n; ++i) s += "ACGT"[g() & 3]; return s; }
     void read(const string& text, double depth) {           // 150 letters from both ends of 380 +- 50
-        std::normal_distribution<double> wide(380, 50);
+        ts::steady::Normal wide;                            // the same reads with every C++ library
         const int m = static_cast<int>(depth * static_cast<double>(text.size()) / 300);
         for (int i = 0; i < m; ++i) {
-            const int n = std::max(160, static_cast<int>(wide(g)));
+            const int n = std::max(160, static_cast<int>(380 + 50 * wide(g)));
             string f = text.substr(g() % (text.size() - n), n);
             if (g() & 1) f = back(f);
             ts::oneplace::Pair p;
