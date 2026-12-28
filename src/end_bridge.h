@@ -3,6 +3,8 @@
 // several halves of the molecules says something else. Asked by end_solver.cpp for the ends that its own posterior leaves open.
 #pragma once
 
+#include <utility>
+
 #include "end_state.h"
 
 namespace ts {
@@ -11,6 +13,8 @@ namespace endbridge {
 // One Decision per join, link and open end. Its joins and links say in `why` what they are: "bridge; ..." and "link; ..." are found
 // without the graph; the other ones follow the graph and serve inside to keep repeats apart.
 endstate::Answer solve(const endstate::State& state, int threads);
+// What it learns of the reads: the share of those with many errors, and their errors per letter. For the tests.
+std::pair<double, double> poorReads(const endstate::State& state);
 
 }  // namespace endbridge
 }  // namespace ts

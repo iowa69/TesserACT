@@ -10,6 +10,7 @@
 //     over enough reads to occupy every worker stays under it. Release 1.3.0 stages
 //     512 MiB there and trips the guard (the assembler then aborts the run).
 // Uses only release APIs, so the same source fails on release 1.3.0.
+#include "test_env.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -85,7 +86,7 @@ Digest countAt(const ts::SequenceStore& store, int threads, long long limitAbove
 
 int main() {
     clearTesseractEnv();
-    char tmpl[] = "/tmp/tess_v3_staging.XXXXXX";
+    testenv::Scratch tmpl("tess_v3_staging");
     const char* dir = mkdtemp(tmpl);
     if (!dir) return 2;
     const std::string path = std::string(dir) + "/reads.fa";

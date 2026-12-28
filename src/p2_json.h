@@ -7,13 +7,15 @@
 #include <string>
 #include <vector>
 
+#include "util.h"
+
 namespace ts {
 namespace p2 {
 
 inline std::string jsonEscape(const std::string& s) {
     std::string o;
     o.reserve(s.size() + 2);
-    for (unsigned char c : s) {
+    for (unsigned char c : util::validUtf8(s)) {
         switch (c) {
             case '"': o += "\\\""; break;
             case '\\': o += "\\\\"; break;

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string>
@@ -206,6 +207,43 @@ void testReadPass(const std::string& dir) {
     check(s1.error.empty() && s1.reads == all.size() && s1.bases == all.size() * 100, "read pass: every record of FASTQ.gz + FASTA read");
     check(c1 == c4 && h1 == h4, "read pass: identical counts at 1 and 4 threads");
     check(c1 == cm && h1 == hm && sm.reads == s1.reads, "read pass on files == in-memory counting");
+    // Blank lines between records and behind the last one, as SequenceStore::load takes them.
+    std::string blank;
+    for (size_t i = 0; i < r1.size(); ++i)
+        blank += "@r" + std::to_string(i) + "/1\n" + r1[i] + "\n+\n" + std::string(r1[i].size(), 'I') + (i == 1 || i == 7 || i + 1 == r1.size() ? "\n\n" : "\n");
+    writeFile(dir + "/rp_blank.fq", blank);
+    ReadPassStats plainStats, blankStats;
+    FixedCountTable plainTable, blankTable;
+    for (FixedCountTable* t : {&plainTable, &blankTable}) {
+        for (uint64_t k : keys) t->addKey(k);
+        t->freeze();
+        ReadPassSinks s;
+        s.exact = t;
+        const bool plain = t == &plainTable;
+        check(runReadPass({dir + (plain ? "/rp_1.fq.gz" : "/rp_blank.fq")}, 2, s, plain ? plainStats : blankStats), "read pass: blank lines, read");
+    }
+    bool equal = blankStats.reads == r1.size() && blankStats.bases == plainStats.bases;
+    for (uint64_t k : keys) equal = equal && plainTable.count(k) == blankTable.count(k);
+    check(equal, "read pass: a blank line between records does not shift the records behind it");
+    // An empty FASTA record is a read without letters, for SequenceStore::load too: the reads behind it keep their numbers.
+    writeFile(dir + "/rp_empty.fa", ">a\n" + r1[0] + "\n>b\n>c\n" + r1[1] + "\n>d\n\n>e\n" + r1[2] + "\n>f\n");
+    SequenceStore stored;
+    std::string why;
+    std::vector<Library> single(1);
+    single[0].r1 = dir + "/rp_empty.fa";
+    check(stored.load(single, 1, why), "read pass: empty records, loaded: " + why);
+    ReadPassStats emptyStats;
+    ReadPassSinks numbered;
+    const std::vector<uint64_t> bits{(1u << 4) | (1u << 2)};
+    std::vector<std::pair<uint64_t, std::string>> wanted;
+    std::mutex wantedLock;
+    numbered.wantBits = &bits;
+    numbered.layout = {{0, 1}};
+    numbered.onWanted = [&](uint64_t i, const char* s, size_t n) { const std::lock_guard<std::mutex> l(wantedLock); wanted.push_back({i, std::string(s, n)}); };
+    const bool passed = runReadPass({dir + "/rp_empty.fa"}, 2, numbered, emptyStats);
+    check(passed && emptyStats.reads == 6 && emptyStats.reads == stored.size(), "read pass: empty records count (" + std::to_string(emptyStats.reads) + ", loaded " + std::to_string(stored.size()) + ")");
+    std::sort(wanted.begin(), wanted.end());
+    check(wanted == std::vector<std::pair<uint64_t, std::string>>({{2, r1[1]}, {4, r1[2]}}), "read pass: the reads behind an empty record keep their numbers");
     ReadPassStats bad;
     ReadPassSinks none;
     FixedCountTable ex;
@@ -406,6 +444,25 @@ void testEnds(const std::string& dir) {
     std::string upper = lc[0];
     for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     check(runsOk && upper == seqs[0] && lc[3] == seqs[3], "lower case: suffix run of tip bases; upper-cased record unchanged");
+    {
+        // An open letter inside a tip (a copy of a shared piece brings its N along) stays N: readers know N, not n.
+        size_t at = rows.size();
+        for (size_t i = 0; i < rows.size(); ++i) if (rows[i].tip) { at = i; break; }
+        check(at < rows.size(), "a tipped end to put an N into");
+        if (at < rows.size()) {
+            std::vector<std::string> open = seqs;
+            std::string& q = open[rows[at].record];
+            const size_t p = rows[at].end == 'L' ? 0 : q.size() - 1;
+            q[p] = 'N';
+            std::vector<EndRow> again = rows;
+            EndsStats st;
+            std::vector<std::string> log;
+            const std::vector<std::string> low = lowercaseTips(open, names, again, st, log);
+            size_t small = 0;
+            for (const std::string& t : low) for (char c : t) if (std::islower(static_cast<unsigned char>(c))) ++small;
+            check(low[rows[at].record][p] == 'N' && small == lower - 1, "lower case: an open letter in a tip stays N");
+        }
+    }
     const std::string tsv = endsTsv(rows, names, seqs);
     check(tsv.find("record\tend\tlength\ttopology\tcn\tanchor") == 0 &&
               std::count(tsv.begin(), tsv.end(), '\n') == 7, "ends.tsv: header + one line per end");

@@ -1,4 +1,5 @@
 #include "om2_evidence.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -877,9 +878,9 @@ PairIndex::PairIndex(const std::vector<std::string>& origin, const SequenceStore
         }
     };
     {
-        std::vector<std::thread> pool;
+        WorkerPool pool;
         for (size_t t = 0; t < nthreads; ++t) pool.emplace_back(worker, t);
-        for (std::thread& t : pool) t.join();
+        for (auto& t : pool) t.join();
     }
     std::vector<uint32_t> ctrlSum(static_cast<size_t>(n) * 2, 0);
     double bases = 0;

@@ -16,9 +16,10 @@
 
 #include <cstdint>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
+
+#include "worker_pool.h"
 
 namespace ts {
 namespace p2 {
@@ -53,7 +54,7 @@ public:
 private:
     void work();
     ProvenanceInput in_;
-    std::thread t_;
+    WorkerPool thread_;
     bool started_ = false;
     std::vector<FileDigest> inputs_, named_, env_;
     FileDigest binary_;

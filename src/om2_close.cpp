@@ -1,4 +1,5 @@
 #include "om2_close.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <chrono>
@@ -699,7 +700,7 @@ std::unordered_map<uint64_t, LinkCount> countLinks(const SequenceStore& rs, cons
             c.pair += kv.second.pair;
         }
     };
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 0; t < T; ++t) pool.emplace_back(worker, t);
     for (auto& th : pool) th.join();
     return total;

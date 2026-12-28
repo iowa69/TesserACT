@@ -6,19 +6,26 @@
 // No framework: every check funnels through CHECK, which counts and reports.
 // Build and run with `make unittest`.
 
+#include <atomic>
 #include <cmath>
 #include "test_env.h"
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <random>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include <unistd.h>
 
 #include "counter.h"
 #include "seqio.h"
 #include "graph.h"
 #include "kmer.h"
+#include "util.h"
 
 namespace {
 
@@ -395,6 +402,37 @@ void testKmerTable() {
 
 // ---------------------------------------------------------------------------
 
+// Two runs that start together under the same new folder: both make it, neither is refused.
+void testMakeDirsTogether() {
+    const char* t = std::getenv("TMPDIR");
+    std::string dir = std::string(t && *t ? t : "/tmp") + "/make_dirs_XXXXXX";
+    Section s("makeDirs");
+    CHECK(mkdtemp(&dir[0]) != nullptr);
+    int refused = 0;
+    for (int i = 0; i < 300; ++i) {
+        std::atomic<int> ready{0};
+        bool made[2] = {false, false};
+        auto run = [&](int k) {
+            ++ready;
+            while (ready < 2) {}
+            made[k] = ts::util::makeDirs(dir + "/" + std::to_string(i) + "/run" + std::to_string(k));
+        };
+        std::thread a(run, 0), b(run, 1);
+        a.join();
+        b.join();
+        refused += !made[0] || !made[1];
+    }
+    CHECK_NOTE(refused == 0, "two runs under one new folder: refused " + std::to_string(refused) + " of 300");
+    {
+        const ts::util::DirHold first(dir), second(dir), other(dir + "/1");
+        CHECK_NOTE(!first.refused() && second.refused() && !other.refused(), "a folder is held by one run at a time");
+    }
+    CHECK_NOTE(!ts::util::DirHold(dir).refused(), "and is free when that run has ended");
+    CHECK_NOTE(!ts::util::DirHold(dir + "/none").refused(), "a folder that is not there refuses nobody");
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+}
+
 void testSequenceIdentity() {
     Section s("sequenceIdentity");
     const std::string a = randomSeq(200);
@@ -586,6 +624,7 @@ int main() {
     testCutoffIgnoresSaturationBin();
     testCutoffStaysPermissive();
     testQualityTrim();
+    testMakeDirsTogether();
     testSequenceIdentity();
     testGraphInvariants();
     testUnitigReconstruction();

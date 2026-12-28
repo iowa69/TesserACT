@@ -1,4 +1,5 @@
 #include "tandem_count.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <cmath>
@@ -378,7 +379,7 @@ SpanLibrary collectSpans(const UnitigGraph& g, const SequenceStore& reads, const
                 }
         }
     };
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (size_t t = 0; t < T; ++t) pool.emplace_back(worker, t);
     for (auto& th : pool) th.join();
 

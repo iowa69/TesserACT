@@ -51,6 +51,7 @@ struct EmitConfig {
     bool spikein = false;           // TESSERACT_P2_SPIKEIN
     int circleLr = 0;               // TESSERACT_CIRCLE_LR: 0 off, 1 act, 2 audit (circle_lr.h)
     int ringProof = 0;              // TESSERACT_RING_PROOF: 0 off, 1 act, 2 log only
+    bool ringRoutes = false;        // TESSERACT_RING_PROOF_ROUTES: also asked of circles that the reads closed through several segments
     bool recordStage() const { return circ != CircMode::Off || spikein; }
     bool any() const { return libGuard || recordStage(); }
 };
@@ -195,6 +196,8 @@ struct RecordRow {
     size_t lenBefore = 0, lenAfter = 0;
     size_t trimBp = 0, insertBp = 0, kMinusOneTrim = 0;
     std::string edit;            // none | closed | trimmed_duplicate | kminus1_trim
+    int untied = 0;              // TESSERACT_RING_TIED: a place inside that no molecule ties while others leave and come (mosaic.h), 1-based; 0: none
+    double untiedOdds = 0;       // bits for two texts there
 };
 struct EditRow {
     size_t piece = 0;

@@ -79,7 +79,7 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
         audit->computeStructure();
         audit->addRawKeys(endKmers);
         for (const std::string& s : in.stretches) forEachCanon31(s.data(), s.size(), [&](size_t, uint64_t c) { endKmers.addKey(c); });
-        endKmers.freeze();
+        endKmers.freeze(true, in.threads);
         sinks.exact = &endKmers;
         // the locus pools' raw reads, fetched by their store index while the files stream past
         sinks.wantBits = &audit->poolBits();
@@ -91,7 +91,7 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
     std::unique_ptr<SelfQa> sqa;
     if (o.selfQa) {
         sqa.reset(new SelfQa);
-        sqa->prepare(*in.seqs, *in.names, {std::string(kPhiX174)});
+        sqa->prepare(*in.seqs, *in.names, {std::string(kPhiX174)}, in.threads);
         sqa->alsoWritten(in.shortPieces);
         sinks.sampled = &sqa->table();
         sinks.sampleS = kSqaSample;
@@ -173,7 +173,7 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
         }
     }
     if (sqa) {
-        st.sqa = sqa->finish(st.rp.reads, st.rp.bases);
+        st.sqa = sqa->finish(st.rp.reads, st.rp.bases, in.threads);
         std::string err;
         if (!writeSelfQaFiles(in.outDir, st.sqa, err) && st.fileError.empty()) st.fileError = err;
     }

@@ -93,7 +93,7 @@ bool same(const KmerTable& a, const KmerTable& b) {
 
 int main() {
     testenv::clearTesseractEnv();
-    char tmpl[] = "/tmp/weakk.XXXXXX";
+    testenv::Scratch tmpl("weakk");
     dir = mkdtemp(tmpl);
 
     std::printf("pure decisions\n");

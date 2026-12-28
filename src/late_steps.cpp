@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <iterator>
 #include <set>
 #include <tuple>
 
@@ -14,6 +13,7 @@
 #include "second_layer.h"
 #include "short_pieces.h"
 #include "steady_sort.h"
+#include "util.h"
 
 namespace ts {
 namespace late {
@@ -47,9 +47,9 @@ void asShown(RecordsCopy& c, const LabelDepth* label) {
     const auto printed = [&](const std::string& s, double depth) { return shown(label ? (*label)(s, depth) : depth); };
     for (EmitPiece& p : c.pieces) p.cov = printed(p.seq, p.cov);
     for (size_t s = 0; s < c.scaffolds.size(); ++s) c.covs[s] = printed(c.scaffolds[s], c.covs[s]);
-    // base_certainty.tsv has no row for a base that stays without a doubt.
+    // base_certainty.tsv has no row for a base that stays without a doubt. A letter that is shown small because the reads show two real ones is in doubt.
     c.uncertain.erase(std::remove_if(c.uncertain.begin(), c.uncertain.end(), [](const certainty::Site& y) {
-        return y.action == certainty::Action::Keep || y.action == certainty::Action::Mixed;
+        return (y.action == certainty::Action::Keep && !y.closed && !y.weak) || (y.action == certainty::Action::Mixed && !y.settled);
     }), c.uncertain.end());
     // Nor does it say more of a base that no read shows than its letter, or call the first and the last letter of a contig masked.
     std::set<std::pair<size_t, size_t>> ends;
@@ -71,39 +71,38 @@ std::vector<std::string> textsOf(const oneplace::Records& r, const std::vector<P
     return t;
 }
 
-std::vector<uint64_t> wordsOf(const std::vector<std::string>& texts) {
-    std::vector<uint64_t> w;
-    for (const std::string& t : texts) shortpieces::eachWord(t, [&](uint64_t x) { w.push_back(x); }, [] {});
-    ::steady::sort(w.begin(), w.end());
-    w.erase(std::unique(w.begin(), w.end()), w.end());
-    return w;
-}
-
 // A contig that got the letters of its own copy no longer shows those of the other one. Where that copy stands in no other record, a segment of
 // the graph that is too short for one still has it. Segments that show nothing of what was lost are not asked: where a contig differs from them,
-// it was corrected on purpose.
-void addLost(std::vector<Piece>& pieces, const std::vector<std::string>& before, const oneplace::Records& r, size_t least) {
+// it was corrected on purpose. Nor are those that were left out before (`out`, Task::out).
+void addLost(std::vector<Piece>& pieces, const std::vector<std::string>& before, const oneplace::Records& r, const std::vector<char>& out, size_t least, int threads) {
     if (!r.graph) return;
-    std::vector<uint64_t> lost;
-    {
-        const std::vector<uint64_t> had = wordsOf(before), has = wordsOf(textsOf(r, pieces));
-        std::set_difference(had.begin(), had.end(), has.begin(), has.end(), std::back_inserter(lost));
-    }
-    if (lost.empty()) return;
-    for (const Unitig& n : r.graph->nodes) {
-        if (n.deleted || n.seq.size() >= least) continue;
+    p2::FixedCountTable had, has;                             // the words of these segments in the texts before and now
+    const auto each = [&](const auto& fn) {
+        for (size_t u = 0; u < r.graph->nodes.size(); ++u) {
+            const Unitig& n = r.graph->nodes[u];
+            if (!n.deleted && n.seq.size() < least && !(u < out.size() && out[u])) fn(n);
+        }
+    };
+    each([&](const Unitig& n) { shortpieces::eachWord(n.seq, [&](uint64_t x) { had.addKey(x); has.addKey(x); }, [] {}); });
+    const auto look = [&](p2::FixedCountTable& t, const std::vector<std::string>& texts) {
+        t.freeze(true, threads);
+        secondlayer::parallel(texts.size(), threads, [&](size_t i) { shortpieces::eachWord(texts[i], [&](uint64_t x) { t.hit(x); }, [] {}); });
+    };
+    look(had, before);
+    look(has, textsOf(r, pieces));
+    each([&](const Unitig& n) {
         bool shows = false;
-        shortpieces::eachWord(n.seq, [&](uint64_t x) { shows = shows || std::binary_search(lost.begin(), lost.end(), x); }, [] {});
+        shortpieces::eachWord(n.seq, [&](uint64_t x) { shows = shows || (had.count(x) && !has.count(x)); }, [] {});
         if (shows) pieces.push_back({n.seq, n.coverage});
-    }
+    });
 }
 
 // Those of the short pieces that still show something new.
-void keepNeeded(std::vector<Piece>& pieces, const oneplace::Records& r) {
+void keepNeeded(std::vector<Piece>& pieces, const oneplace::Records& r, int threads) {
     std::vector<std::string> texts;
     for (const Piece& p : pieces) texts.push_back(p.text);
     std::vector<Piece> now;
-    for (const size_t i : shortpieces::missing(oneplace::written(r).texts, texts, {})) now.push_back(pieces[i]);
+    for (const size_t i : shortpieces::missing(oneplace::written(r).texts, texts, {}, threads)) now.push_back(pieces[i]);
     pieces.swap(now);
 }
 
@@ -124,16 +123,18 @@ Done run(Task& t, const Modes& m) {
     if (m.mosaic && !t.pairs) { d.opened.idle = "library guard"; std::fprintf(stderr, "[mosaic] mode=%d idle=library guard\n", m.mosaic); }
     if (m.layer && !t.pairs) { d.layer.idle = "library guard"; std::fprintf(stderr, "[second-layer] mode=%d idle=library guard\n", m.layer); }
     if (m.mosaic && t.pairs) {
+        util::giveBackMemory();
         const std::vector<std::string> had = textsOf(now.rec, behind);
         d.opened = mosaic::open(now.rec, rows, t.libraries, t.threads, m.mosaic, t.least);
-        if (d.opened.rewritten && t.pieces) addLost(behind, had, now.rec, t.least);
-        if (d.opened.wrote()) keepNeeded(behind, now.rec);
+        if (d.opened.rewritten && t.pieces) addLost(behind, had, now.rec, t.out, t.least, t.threads);
+        if (d.opened.wrote()) keepNeeded(behind, now.rec, t.threads);
     }
     if (m.layer && t.pairs) {
+        util::giveBackMemory();
         std::vector<std::string> texts;
         for (const Piece& p : behind) texts.push_back(p.text);
         d.layer = secondlayer::run(now.rec, texts, t.libraries, t.threads, m.layer, rows);
-        if (d.layer.wrote()) keepNeeded(behind, now.rec);
+        if (d.layer.wrote()) keepNeeded(behind, now.rec, t.threads);
     }
     if (m.ring && now.rec.recordStage) {
         const size_t back = p2::takeBackCircles(now.pieces, now.tags, *now.rec.recordStage, m.ring == 1);

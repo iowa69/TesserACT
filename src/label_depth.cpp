@@ -1,4 +1,5 @@
 #include "label_depth.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <thread>
@@ -34,7 +35,7 @@ void LabelDepth::addLeftOut(const SequenceStore& reads, const std::vector<uint32
     const size_t T = static_cast<size_t>(std::max(1, threads));
     std::vector<KmerTable> part(T);
     auto parallel = [&](auto&& work) {
-        std::vector<std::thread> pool;
+        WorkerPool pool;
         for (size_t t = 0; t < T; ++t) pool.emplace_back([&, t] { work(t); });
         for (auto& th : pool) th.join();
     };

@@ -231,6 +231,7 @@ struct Closed {
     std::string path;        // decisions.tsv or decisions.tsv.gz
     bool gzipped = false;
     std::size_t bytes = 0;   // size of that file
+    std::string unwritten;   // the first file that could not be written whole, empty when all are
     // One line, "rule=decision:n,decision:n rule=..." for the 12 rules with the most decisions, then
     // "+N more": every decision counted, written as a row or not. A join row counts under
     // "join/<kind>", a note row not at all.

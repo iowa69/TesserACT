@@ -1,4 +1,5 @@
 #include "p2_readpass.h"
+#include "worker_pool.h"
 
 #include <zlib.h>
 
@@ -7,6 +8,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -15,16 +17,20 @@ namespace p2 {
 
 namespace {
 
-// A batch: record sequences back to back, `ends` holding each record's end offset.
+// A batch: record sequences back to back, `ends` holding each record's end offset; and which of them sinks.onWanted gets.
 struct Batch {
+    struct Wanted { uint32_t from, length; uint64_t read; };
     std::string data;
     std::vector<uint32_t> ends;
+    std::vector<Wanted> wanted;
 };
 
 class BatchQueue {
 public:
     explicit BatchQueue(size_t cap) : cap_(cap) {}
+    std::function<void(const Batch&)> direct;   // set when there is no worker: whoever pushes a batch counts it
     void push(std::unique_ptr<Batch> b) {
+        if (direct) { direct(*b); return; }
         std::unique_lock<std::mutex> l(m_);
         notFull_.wait(l, [&] { return q_.size() < cap_; });
         q_.push_back(std::move(b));
@@ -68,9 +74,9 @@ inline bool wantedRead(const ReadPassSinks& k, uint64_t idx) {
     return w < b.size() && ((b[w] >> (idx & 63)) & 1ULL);
 }
 
-// Decompresses one file and pushes its record sequences in batches; hands the wanted records to
-// sinks.onWanted (after the 3' quality trim for FASTQ).
-void readFile(const std::string& path, size_t fileIdx, BatchQueue& q, FileResult& out, ReadPassSinks& sinks) {
+// Decompresses one file and pushes its record sequences in batches, with the wanted records (their length after the
+// 3' quality trim for FASTQ).
+void readFile(const std::string& path, size_t fileIdx, BatchQueue& q, FileResult& out, const ReadPassSinks& sinks) {
     gzFile g = gzopen(path.c_str(), "rb");
     if (!g) { out.error = "cannot open " + path; return; }
     gzbuffer(g, 1 << 20);
@@ -81,8 +87,8 @@ void readFile(const std::string& path, size_t fileIdx, BatchQueue& q, FileResult
     std::vector<char> buf(1u << 22);
     std::string carry;           // an incomplete line from the previous block
     std::string fastaSeq;        // the FASTA record being assembled
-    std::string lastSeq;         // the FASTQ sequence line awaiting its quality line
-    bool lastWanted = false;
+    bool inFasta = false;        // there is one: an empty record counts too, as in SequenceStore::load
+    bool lastWanted = false;     // the last FASTQ sequence awaits its quality line
     int format = 0;              // 1 FASTQ, 2 FASTA
     uint64_t lineNo = 0;
     std::unique_ptr<Batch> b(new Batch);
@@ -91,10 +97,27 @@ void readFile(const std::string& path, size_t fileIdx, BatchQueue& q, FileResult
         out.bases += n;
         b->data.append(s, n);
         b->ends.push_back(static_cast<uint32_t>(b->data.size()));
-        if (b->data.size() >= kBatchBytes) {
-            q.push(std::move(b));
-            b.reset(new Batch);
-        }
+    };
+    // The last record, whose first n bases are wanted.
+    auto want = [&](size_t n) {
+        const uint32_t from = b->ends.size() > 1 ? b->ends[b->ends.size() - 2] : 0;
+        b->wanted.push_back({from, static_cast<uint32_t>(n), base + (out.reads - 1) * stride});
+        ++out.wanted;
+    };
+    // Before the next record: the last one is whole.
+    auto pushFull = [&] {
+        if (b->data.size() < kBatchBytes) return;
+        q.push(std::move(b));
+        b.reset(new Batch);
+    };
+    auto fasta = [&] {
+        if (!inFasta) return;
+        inFasta = false;
+        pushFull();
+        const uint64_t rec = out.reads;
+        emit(fastaSeq.data(), fastaSeq.size());
+        if (collect && wantedRead(sinks, base + rec * stride)) want(fastaSeq.size());
+        fastaSeq.clear();
     };
     auto line = [&](const char* s, size_t n) {
         while (n && (s[n - 1] == '\r')) --n;
@@ -103,34 +126,22 @@ void readFile(const std::string& path, size_t fileIdx, BatchQueue& q, FileResult
             format = s[0] == '>' ? 2 : 1;
         }
         if (format == 1) {
+            if (n == 0 && (lineNo & 3) == 0) return;   // a blank line between records, skipped as SequenceStore::load skips it
             const uint64_t phase = lineNo & 3;
             if (phase == 1) {
+                pushFull();
                 const uint64_t rec = out.reads;       // record index in this file
                 emit(s, n);
                 lastWanted = collect && wantedRead(sinks, base + rec * stride);
-                if (lastWanted) lastSeq.assign(s, n);
             } else if (phase == 3 && lastWanted) {
-                size_t e = std::min(n, lastSeq.size());
+                size_t e = std::min<size_t>(n, b->ends.back() - (b->ends.size() > 1 ? b->ends[b->ends.size() - 2] : 0));
                 while (e > 0 && static_cast<int>(static_cast<unsigned char>(s[e - 1])) - 33 < sinks.trimQ) --e;
-                sinks.onWanted(base + (out.reads - 1) * stride, lastSeq.data(), e);
-                ++out.wanted;
+                want(e);
                 lastWanted = false;
             }
             ++lineNo;
         } else {
-            if (n && s[0] == '>') {
-                if (!fastaSeq.empty()) {
-                    const uint64_t rec = out.reads;
-                    emit(fastaSeq.data(), fastaSeq.size());
-                    if (collect && wantedRead(sinks, base + rec * stride)) {
-                        sinks.onWanted(base + rec * stride, fastaSeq.data(), fastaSeq.size());
-                        ++out.wanted;
-                    }
-                }
-                fastaSeq.clear();
-            } else {
-                fastaSeq.append(s, n);
-            }
+            if (n && s[0] == '>') { fasta(); inFasta = true; } else fastaSeq.append(s, n);
         }
     };
     for (;;) {
@@ -159,14 +170,7 @@ void readFile(const std::string& path, size_t fileIdx, BatchQueue& q, FileResult
     }
     if (out.error.empty()) {
         if (!carry.empty()) line(carry.data(), carry.size());
-        if (format == 2 && !fastaSeq.empty()) {
-            const uint64_t rec = out.reads;
-            emit(fastaSeq.data(), fastaSeq.size());
-            if (collect && wantedRead(sinks, base + rec * stride)) {
-                sinks.onWanted(base + rec * stride, fastaSeq.data(), fastaSeq.size());
-                ++out.wanted;
-            }
-        }
+        if (format == 2) fasta();
         if (!b->ends.empty()) q.push(std::move(b));
     }
     gzclose(g);
@@ -223,29 +227,49 @@ bool runReadPass(const std::vector<std::string>& files, int threads, ReadPassSin
     if (threads < 1) threads = 1;
     BatchQueue q(static_cast<size_t>(threads) * 2 + 2);
     std::vector<FileResult> results(files.size());
-    std::vector<std::thread> readers, workers;
     for (size_t i = 0; i < files.size(); ++i) q.addProducer();
-    for (size_t i = 0; i < files.size(); ++i) {
-        readers.emplace_back([&, i]() {
-            readFile(files[i], i, q, results[i], sinks);
-            q.producerDone();
-        });
-    }
+    Worker own(sinks.sampled != nullptr);
+    auto count = [&](const Batch& b, Worker& w) {
+        uint32_t from = 0;
+        for (uint32_t e : b.ends) {
+            countOne(b.data.data() + from, e - from, sinks, w);
+            from = e;
+        }
+        for (const Batch::Wanted& x : b.wanted) sinks.onWanted(x.read, b.data.data() + x.from, x.length);
+    };
+    // The workers first: with one of them, a file that gets no thread can be read here.
+    WorkerPool readers, workers;
+    bool counted = false;
     for (int t = 0; t < threads; ++t) {
-        workers.emplace_back([&]() {
-            Worker w(sinks.sampled != nullptr);
-            while (std::unique_ptr<Batch> b = q.pop()) {
-                uint32_t from = 0;
-                for (uint32_t e : b->ends) {
-                    countOne(b->data.data() + from, e - from, sinks, w);
-                    from = e;
-                }
+        counted |= workers.start([&]() {
+            try {
+                Worker w(sinks.sampled != nullptr);
+                while (std::unique_ptr<Batch> b = q.pop()) count(*b, w);
+                flushWorker(sinks, w);
+            } catch (...) {
+                while (q.pop()) {}      // the readers wait for room
+                throw;
             }
-            flushWorker(sinks, w);
         });
     }
-    for (std::thread& t : readers) t.join();
-    for (std::thread& t : workers) t.join();
+    if (!counted) q.direct = [&](const Batch& b) { count(b, own); };
+    auto read = [&](size_t i) {
+        try {
+            readFile(files[i], i, q, results[i], sinks);
+        } catch (...) {
+            q.producerDone();           // the workers wait for the last one
+            throw;
+        }
+        q.producerDone();
+    };
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (counted) readers.emplace_back(read, i);
+        else read(i);
+    }
+    readers.wait();
+    workers.join();
+    readers.join();
+    if (!counted) flushWorker(sinks, own);
     for (const FileResult& r : results) {
         st.reads += r.reads;
         st.bases += r.bases;

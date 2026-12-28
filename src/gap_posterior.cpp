@@ -1,4 +1,5 @@
 #include "gap_posterior.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include "seqio.h"
 #include "tip_overlap.h"
 #include "util.h"
+#include "word_tables.h"
 #include "steady_sort.h"
 
 namespace ts {
@@ -69,7 +71,7 @@ double matchingLowerBound(double w, double rivalsA, double rivalsB, double other
     return w / (w + otherGaps + (1 + rivalsA) * (1 + rivalsB));
 }
 
-std::vector<size_t> countCopies(const std::vector<std::string>& sequences, const std::vector<std::string>& words) {
+std::vector<size_t> countCopies(const std::vector<std::string>& sequences, const std::vector<std::string>& words, int threads) {
     std::vector<size_t> count(words.size(), 0);
     if (words.empty()) return count;
     // Every word and its reverse complement (2 * i, 2 * i + 1) filed under the code of its first kFile bases.
@@ -83,16 +85,23 @@ std::vector<size_t> countCopies(const std::vector<std::string>& sequences, const
         if (plain) filed[f].push_back(i);
     }
     const size_t mask = filed.size() - 1;
-    for (const std::string& s : sequences) {
-        size_t f = 0, valid = 0;
-        for (size_t p = 0; p < s.size(); ++p) {
-            const int c = baseCode(s[p]);
-            if (c < 0) { valid = 0; continue; }
-            f = (f * 4 + static_cast<size_t>(c)) & mask;
-            if (++valid < kFile) continue;
-            for (const size_t i : filed[f]) count[i / 2] += s.compare(p + 1 - kFile, patterns[i].size(), patterns[i]) == 0;
+    std::vector<std::atomic<size_t>> seen(words.size());
+    for (auto& x : seen) x = 0;
+    constexpr size_t kBlock = 64;
+    shareOut((sequences.size() + kBlock - 1) / kBlock, threads, [&](size_t q) {
+        for (size_t at = q * kBlock; at < std::min(sequences.size(), (q + 1) * kBlock); ++at) {
+            const std::string& s = sequences[at];
+            size_t f = 0, valid = 0;
+            for (size_t p = 0; p < s.size(); ++p) {
+                const int c = baseCode(s[p]);
+                if (c < 0) { valid = 0; continue; }
+                f = (f * 4 + static_cast<size_t>(c)) & mask;
+                if (++valid < kFile) continue;
+                for (const size_t i : filed[f]) if (s.compare(p + 1 - kFile, patterns[i].size(), patterns[i]) == 0) ++seen[i / 2];
+            }
         }
-    }
+    });
+    count.assign(seen.begin(), seen.end());
     return count;
 }
 
@@ -213,30 +222,6 @@ constexpr int kSeed = 31;
 constexpr int kFar = 5000;          // the nominator's neighbourhood: only a storage bound here
 constexpr int kBin = 50;
 
-struct Seeds {                       // every k-mer that occurs once in the live graph
-    struct Slot { uint64_t key = 0, val = kFree; };
-    static constexpr uint64_t kFree = UINT64_MAX, kRepeat = UINT64_MAX - 1;
-    std::vector<Slot> slots;
-    size_t mask = 0;
-    static uint64_t mix(uint64_t x) { x ^= x >> 31; x *= 0x9e3779b97f4a7c15ULL; return x ^ (x >> 29); }
-    explicit Seeds(size_t keys) {
-        size_t n = 1024;
-        while (n < keys * 2) n *= 2;
-        slots.resize(n);
-        mask = n - 1;
-    }
-    Slot& slot(uint64_t key) {
-        size_t i = mix(key) & mask;
-        while (slots[i].val != kFree && slots[i].key != key) i = (i + 1) & mask;
-        return slots[i];
-    }
-    uint64_t find(uint64_t key) const {
-        size_t i = mix(key) & mask;
-        while (slots[i].val != kFree && slots[i].key != key) i = (i + 1) & mask;
-        return slots[i].val == kRepeat ? kFree : slots[i].val;
-    }
-};
-
 template <typename Base, typename Fn>
 void forSeeds(size_t length, Base&& base, Fn&& fn) {
     constexpr uint64_t mask = (uint64_t{1} << (2 * kSeed)) - 1;
@@ -276,6 +261,11 @@ std::string outOf(const UnitigGraph& g, uint64_t end) {
     const std::string& s = g.nodes[nodeOf(end)].seq;
     return end & 1 ? s : reverseComplement(s);
 }
+std::string lastOf(const UnitigGraph& g, uint64_t end, size_t n) {      // the last n bases of outOf
+    const std::string& s = g.nodes[nodeOf(end)].seq;
+    n = std::min(n, s.size());
+    return end & 1 ? s.substr(s.size() - n) : reverseComplement(s.substr(0, n));
+}
 }  // namespace
 
 Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int threads, int mode,
@@ -309,22 +299,11 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
     if (!reads.paired() || ends.size() < 2 || k < 3) return report();
 
     // 1. Seeds that occur once in the graph.
-    Seeds seeds(keys);
-    for (uint32_t u = 0; u < n; ++u) {
-        if (graph.nodes[u].deleted) continue;
-        const std::string& s = graph.nodes[u].seq;
-        forSeeds(s.size(), [&](size_t p) { return baseCode(s[p]); }, [&](uint64_t key, bool rev, size_t p) {
-            Seeds::Slot& slot = seeds.slot(key);
-            const bool fresh = slot.val == Seeds::kFree;
-            slot.key = key;
-            slot.val = fresh ? (uint64_t{u} << 33) | (static_cast<uint64_t>(p) << 1) | rev : Seeds::kRepeat;
-        });
-    }
+    const UniqueWords seeds(graph, kSeed, threads);
 
     // Where a fragment has one place: the bases and, below, the fragments of every unitig.
     std::vector<double> placeBases(n, 0.0);
-    for (const Seeds::Slot& slot : seeds.slots)
-        if (slot.val != Seeds::kFree && slot.val != Seeds::kRepeat) ++placeBases[slot.val >> 33];
+    seeds.eachPlace([&](uint64_t place) { ++placeBases[place >> 33]; });
     std::vector<size_t> firstTile(n + 1, 0);
     for (size_t u = 0; u < n; ++u) firstTile[u + 1] = firstTile[u] + (graph.nodes[u].deleted ? 0 : graph.nodes[u].seq.size() / copytest::kTile + 1);
     std::vector<std::atomic<uint32_t>> tiles(firstTile[n]);
@@ -346,15 +325,20 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
     auto work = [&](size_t t) {
         Local& L = locals[t];
         std::vector<Segment> seg[2];
+        std::vector<uint64_t> words;
+        std::vector<std::pair<bool, size_t>> where;          // of a word: whether it is turned, and where it stands in the read
         for (size_t p = t; p < reads.pairCount(); p += static_cast<size_t>(threads)) {
             for (int m = 0; m < 2; ++m) {
                 const size_t r = 2 * p + static_cast<size_t>(m);
                 std::vector<Segment>& S = seg[m];
                 S.clear();
+                words.clear();
+                where.clear();
                 forSeeds(reads.length(r), [&](size_t i) { return reads.rawBaseAt(r, static_cast<uint32_t>(i)); },
-                         [&](uint64_t key, bool rev, size_t i) {
-                    const uint64_t v = seeds.find(key);
-                    if (v == Seeds::kFree) return;
+                         [&](uint64_t key, bool rev, size_t i) { words.push_back(key); where.push_back({rev, i}); });
+                seeds.findAll(words, [&](size_t w, uint64_t v) {
+                    if (v == UniqueWords::kNone) return;
+                    const auto [rev, i] = where[w];
                     const uint64_t u = v >> 33;
                     const int64_t pos = static_cast<int64_t>((v >> 1) & 0xffffffffu), at = static_cast<int64_t>(i);
                     const bool back = rev != static_cast<bool>(v & 1);
@@ -415,10 +399,10 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
         }
     };
     {
-        std::vector<std::thread> pool;
+        WorkerPool pool;
         for (int t = 1; t < threads; ++t) pool.emplace_back(work, static_cast<size_t>(t));
         work(0);
-        for (std::thread& t : pool) t.join();
+        for (auto& t : pool) t.join();
     }
     std::vector<double> fragments(n, 0.0);
     std::vector<std::vector<uint32_t>> tracks;
@@ -500,8 +484,7 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
     // 4. Exact overlaps between ends no fragment links: the rate of overlaps that mean nothing.
     std::vector<std::string> tails, heads;
     for (uint64_t e : ends) {
-        const std::string s = outOf(graph, e);
-        tails.push_back(s.substr(s.size() - K1));
+        tails.push_back(lastOf(graph, e, K1));
         heads.push_back(reverseComplement(tails.back()));
     }
     const double possible = 0.5 * static_cast<double>(ends.size()) * static_cast<double>(ends.size() - 1);
@@ -510,14 +493,15 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
     if (least < K1) {
         std::unordered_map<std::string, std::vector<size_t>> byHead;
         for (size_t i = 0; i < ends.size(); ++i) byHead[heads[i].substr(0, least)].push_back(i);
-        for (size_t i = 0; i < ends.size(); ++i)
+        std::vector<std::vector<size_t>> met(ends.size());
+        shareOut(ends.size(), threads, [&](size_t i) {
             for (size_t p = 1; p + least <= K1; ++p) {
                 const auto hit = byHead.find(tails[i].substr(p, least));
                 if (hit == byHead.end()) continue;
-                for (size_t j : hit->second)
-                    if (i != j && heads[j].compare(0, K1 - p, tails[i], p, K1 - p) == 0)
-                        meeting.insert({std::min(ends[i], ends[j]), std::max(ends[i], ends[j])});
+                for (size_t j : hit->second) if (i != j && heads[j].compare(0, K1 - p, tails[i], p, K1 - p) == 0) met[i].push_back(j);
             }
+        });
+        for (size_t i = 0; i < ends.size(); ++i) for (size_t j : met[i]) meeting.insert({std::min(ends[i], ends[j]), std::max(ends[i], ends[j])});
     }
     for (const auto& m : meeting) if (!linked.count(m)) ++st.overlapsUnlinked;
     st.rho = std::min(1.0, poissonUpper95(static_cast<double>(st.overlapsUnlinked)) / possible);
@@ -552,7 +536,7 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
             }
         }
         for (const Unitig& u : graph.nodes) if (!u.deleted) sequences.push_back(u.seq);
-        copies = countCopies(sequences, words);
+        copies = countCopies(sequences, words, threads);
     }
     auto wordsIn = [](const std::string& s, const std::string& w) {
         size_t c = 0;
@@ -564,30 +548,37 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
     std::map<uint64_t, std::vector<std::pair<uint64_t, double>>> partners;
     std::set<uint64_t> withLinks;                      // a pair without links is weighed only as a rival of one that has some
     for (const auto& entry : linked) if (!entry.second.empty()) { withLinks.insert(entry.first.first); withLinks.insert(entry.first.second); }
-    for (const auto& entry : linked) {
+    // Every pair is weighed by itself, on all threads.
+    struct Weighed { bool asked = false, both = false; PairWeight w; size_t links = 0, crossing = 0; double lambda = 0; };
+    std::vector<decltype(linked)::const_iterator> pairs;
+    for (auto entry = linked.cbegin(); entry != linked.cend(); ++entry) pairs.push_back(entry);
+    std::vector<Weighed> weighed(pairs.size());
+    inserts.meanExcess(0);                             // its table is laid out here and filled now: from here on it is only read
+    shareOut(inserts.pdf.size(), threads, [&](size_t x) { inserts.meanExcess(static_cast<double>(x)); });
+    shareOut(pairs.size(), threads, [&](size_t at) {
+        const auto& entry = *pairs[at];
         const uint64_t a = entry.first.first, b = entry.first.second;
-        if (entry.second.empty() && !withLinks.count(a) && !withLinks.count(b)) continue;
+        if (entry.second.empty() && !withLinks.count(a) && !withLinks.count(b)) return;
         PairInput in;
         size_t crossing = 0;
         for (const auto& l : entry.second) { in.links.push_back({l.first.second.first, l.first.second.second}); crossing += l.first.second.first; }
-        if (!in.links.empty()) ++st.linkedPairs;
         const auto ia = endIndex.find(a), ib = endIndex.find(b);
         const bool both = ia != endIndex.end() && ib != endIndex.end();
         in.k = k;
         in.prior = 1.0 / static_cast<double>(ends.size());
         // Each link is a fragment on both ends, also where its first seed lies on another unitig.
         const double seen = static_cast<double>(in.links.size());
-        auto perBase = [&](uint64_t e) { return std::max(density[e], seen / roomOf[e]); };
+        auto perBase = [&](uint64_t e) { return std::max(density.at(e), seen / roomOf.at(e)); };
         const double da = density.count(a) ? perBase(a) : density.count(b) ? perBase(b) : 0;
         const double db = density.count(b) ? perBase(b) : da;
         in.lambdaPerBase = std::min(da, db);
-        const double fa = facing.count(a) ? facing[a] : facing[b], fb = facing.count(b) ? facing[b] : fa;
+        const double fa = facing.count(a) ? facing.at(a) : facing.count(b) ? facing.at(b) : 0, fb = facing.count(b) ? facing.at(b) : fa;
         in.nullMean = fa * falseRate(b) + fb * falseRate(a);
         // A false place somewhere, times the share of all false links that lands on these ends.
         in.structural = st.structural *
                         std::min(1.0, (falseUpper(a) + falseUpper(b)) / static_cast<double>(std::max<size_t>(1, st.falseLinks)));
         if (both) {
-            in.contrary = contraryP[a] * contraryP[b];
+            in.contrary = contraryP.at(a) * contraryP.at(b);
             in.tail = tails[ia->second];
             in.head = heads[ib->second];
             Composition ca{1, 1, 1, 1}, cb{1, 1, 1, 1};
@@ -610,10 +601,16 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
                 in.floorNull[ov] = std::max(chance, ov >= least ? st.rho : 0.0);
             }
         }
-        const PairWeight w = weighPair(in, inserts);
-        partners[a].push_back({b, w.total});
-        partners[b].push_back({a, w.total});
-        if (both) scored.push_back({a, b, w, in.links.size(), crossing, in.lambdaPerBase * inserts.meanExcess(2 * in.anchor)});
+        weighed[at] = {true, both, weighPair(in, inserts), in.links.size(), crossing, in.lambdaPerBase * inserts.meanExcess(2 * in.anchor)};
+    });
+    for (size_t at = 0; at < pairs.size(); ++at) {
+        const Weighed& x = weighed[at];
+        const uint64_t a = pairs[at]->first.first, b = pairs[at]->first.second;
+        if (!x.asked) continue;
+        if (x.links > 0) ++st.linkedPairs;
+        partners[a].push_back({b, x.w.total});
+        partners[b].push_back({a, x.w.total});
+        if (x.both) scored.push_back({a, b, x.w, x.links, x.crossing, x.lambda});
     }
     auto behind = [&](uint64_t entry) {                // ends faced by reads that lie past `entry`
         std::set<uint64_t> seen{entry};
@@ -633,7 +630,7 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
     auto rivals = [&](uint64_t e, uint64_t partner) {
         const std::set<uint64_t> same = behind(partner);
         double sum = 0;
-        for (const auto& p : partners[e]) if (!same.count(p.first)) sum += p.second;
+        for (const auto& p : partners.at(e)) if (!same.count(p.first)) sum += p.second;
         return sum;
     };
     // Fragments of `e` that lead neither to the partner, nor behind it, nor so far that the whole partner fits in
@@ -649,17 +646,19 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
         const std::set<uint64_t> same = behind(partner);
         const int64_t through = length(partner) - 2 * static_cast<int64_t>(k - 2);   // the least the partner takes up
         seen = 0;
-        for (const uint64_t o : linkedTo[e]) {
+        const auto known = linkedTo.find(e);
+        if (known == linkedTo.end()) return 1.0;
+        for (const uint64_t o : known->second) {
             if (same.count(o)) continue;
-            for (const auto& l : linked[{std::min(e, o), std::max(e, o)}]) {
+            for (const auto& l : linked.at({std::min(e, o), std::max(e, o)})) {
                 const int64_t value = l.first.second.second;
                 seen += !(l.first.second.first ? value >= through : value + through <= reach);
             }
         }
-        if (seen == 0 || !(contraryP[e] > 0)) return 1.0;
+        if (seen == 0 || !(contraryP.at(e) > 0)) return 1.0;
         const auto z = contrary.find(e);
         const uint64_t before = z == contrary.end() ? 0 : static_cast<uint64_t>(z->second);
-        return std::min(1.0, poissonTail(before + seen, contraryMean[e]) / contraryP[e]);
+        return std::min(1.0, poissonTail(before + seen, contraryMean.at(e)) / contraryP.at(e));
     };
     // Ends that the graph already connects within one fragment, by a way around the gap, are not a
     // break: joining them adds a second route (a minority copy of a tandem, the weak arm of a
@@ -690,32 +689,39 @@ Stats closeGapsByPosterior(UnitigGraph& graph, const SequenceStore& reads, int t
     struct Join { uint64_t a, b; size_t ov; double p; size_t row; };
     std::vector<Join> sure;
     std::vector<std::string> rows, sequences, verdicts;
-    for (const Scored& s : scored) {
-        if (s.w.overlap < 0 || s.w.best <= 0) continue;
-        const double rest = s.w.total - s.w.best;
-        const double ra = rivals(s.a, s.b), rb = rivals(s.b, s.a);
-        size_t awayA = 0, awayB = 0;
-        const double away = s.links ? elsewhere(s.a, s.b, awayA) * elsewhere(s.b, s.a, awayB) : 1.0;
-        const double p = matchingLowerBound(s.w.best * away, ra, rb, rest * away);
+    struct Judged { double rest = 0, ra = 0, rb = 0, away = 1, p = 0; size_t awayA = 0, awayB = 0; bool self = false, pass = false, led = false, around = false, array = false; };
+    std::vector<Judged> judged(scored.size());
+    shareOut(scored.size(), threads, [&](size_t at) {
+        const Scored& s = scored[at];
+        Judged& x = judged[at];
+        if (s.w.overlap < 0 || s.w.best <= 0) return;
+        x.rest = s.w.total - s.w.best;
+        x.ra = rivals(s.a, s.b);
+        x.rb = rivals(s.b, s.a);
+        x.away = s.links ? elsewhere(s.a, s.b, x.awayA) * elsewhere(s.b, s.a, x.awayB) : 1.0;
+        x.p = matchingLowerBound(s.w.best * x.away, x.ra, x.rb, x.rest * x.away);
         constexpr double kSure = kJoinOdds / (kJoinOdds + 1);
-        const bool self = nodeOf(s.a) == nodeOf(s.b);
-        const bool pass = !self && s.links > 0 && p >= kSure;
-        const bool led = !pass && !self && s.links > 0 && away < 1 && matchingLowerBound(s.w.best, ra, rb, rest) >= kSure;
-        st.away += led;
-        const bool around = pass && connected(s.a, s.b);
-        st.around += around;
+        x.self = nodeOf(s.a) == nodeOf(s.b);
+        x.pass = !x.self && s.links > 0 && x.p >= kSure;
+        x.led = !x.pass && !x.self && s.links > 0 && x.away < 1 && matchingLowerBound(s.w.best, x.ra, x.rb, x.rest) >= kSure;
+        x.around = x.pass && connected(s.a, s.b);
         // A path that agrees with itself at a shift across the junction is written with one unit more or less as
         // well: a crossing read whose unique words lie in the array states the distance one unit off.
-        bool array = false;
-        if (pass && !around) {
+        if (x.pass && !x.around) {
             const size_t flank = 2 * static_cast<size_t>(reads.maxReadLength());
-            const std::string l = outOf(graph, s.a), r = reverseComplement(outOf(graph, s.b));
-            const std::string left = l.substr(l.size() - std::min(l.size(), flank));
+            const std::string left = lastOf(graph, s.a, flank), r = reverseComplement(lastOf(graph, s.b, static_cast<size_t>(s.w.overlap) + flank));
             const int tipA = static_cast<int>(left.size());
-            array = !tipov::selfShifts(left + r.substr(static_cast<size_t>(s.w.overlap), flank), tipA, tipA - s.w.overlap,
-                                       static_cast<int>(reads.maxReadLength())).empty();
-            st.arrays += array;
+            x.array = !tipov::selfShifts(left + r.substr(static_cast<size_t>(s.w.overlap), flank), tipA, tipA - s.w.overlap,
+                                         static_cast<int>(reads.maxReadLength())).empty();
         }
+    });
+    for (size_t at = 0; at < scored.size(); ++at) {
+        const Scored& s = scored[at];
+        if (s.w.overlap < 0 || s.w.best <= 0) continue;
+        const auto& [rest, ra, rb, away, p, awayA, awayB, self, pass, led, around, array] = judged[at];
+        st.away += led;
+        st.around += around;
+        st.arrays += array;
         if (!(pass || led || (mode == 2 && s.links > 0) || p > 0.5)) continue;
         if (pass && !around && !array) sure.push_back({s.a, s.b, static_cast<size_t>(s.w.overlap), p, rows.size()});
         const size_t ia = endIndex[s.a], ib = endIndex[s.b], w = std::min<size_t>(80, K1);

@@ -1,5 +1,6 @@
 // Dropout bridging; see dropout_bridge.h. Default OFF (TESSERACT_DROPOUT_BRIDGE=1).
 #include "dropout_bridge.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,7 @@
 #include "tip_overlap.h"
 #include "util.h"
 #include "v18_flags.h"
+#include "word_tables.h"
 #include "steady_sort.h"
 
 namespace ts {
@@ -65,25 +67,24 @@ bool lowComplexity(const std::string& s) {
 }
 
 // Open-addressing map from a canonical A-mer to a small index, with a bit prefilter so
-// the ~all read A-mers that miss cost one cache-resident probe.
+// the ~all read A-mers that miss cost one probe. 20 bytes for an item: of a metagenome every
+// eighth base of the graph is one.
 class AmerMap {
 public:
     void build(const std::vector<std::pair<uint64_t, uint32_t>>& items) {
-        size_t cap = 1024;
-        while (cap < items.size() * 4) cap <<= 1;
+        const size_t cap = items.size() + items.size() / 2 + 16;
         keys_.assign(cap, kEmptyKey);
         vals_.assign(cap, 0);
-        mask_ = cap - 1;
         size_t bits = size_t{1} << 16;
-        while (bits < items.size() * 64) bits <<= 1;
+        while (bits < items.size() * 16) bits <<= 1;
         filter_.assign(bits / 64, 0);
         fmask_ = bits - 1;
         for (const auto& kv : items) {
             const uint64_t h = mix64(kv.first);
             const uint64_t fb = (h >> 24) & fmask_;
             filter_[fb >> 6] |= uint64_t{1} << (fb & 63);
-            size_t i = h & mask_;
-            while (keys_[i] != kEmptyKey && keys_[i] != kv.first) i = (i + 1) & mask_;
+            size_t i = first(h);
+            while (keys_[i] != kEmptyKey && keys_[i] != kv.first) i = after(i);
             keys_[i] = kv.first;
             vals_[i] = kv.second;
         }
@@ -93,17 +94,19 @@ public:
         const uint64_t h = mix64(key);
         const uint64_t fb = (h >> 24) & fmask_;
         if (!((filter_[fb >> 6] >> (fb & 63)) & 1)) return nullptr;
-        for (size_t i = h & mask_;; i = (i + 1) & mask_) {
+        for (size_t i = first(h);; i = after(i)) {
             if (keys_[i] == key) return &vals_[i];
             if (keys_[i] == kEmptyKey) return nullptr;
         }
     }
 
 private:
+    size_t first(uint64_t h) const { return static_cast<size_t>((static_cast<unsigned __int128>(h) * keys_.size()) >> 64); }
+    size_t after(size_t i) const { return i + 1 == keys_.size() ? 0 : i + 1; }
+
     std::vector<uint64_t> keys_;
     std::vector<uint32_t> vals_;
     std::vector<uint64_t> filter_;
-    size_t mask_ = 0;
     uint64_t fmask_ = 0;
 };
 
@@ -119,6 +122,18 @@ void forEachAmer(const std::string& s, Fn&& fn) {
         rev = (rev >> 2) | (static_cast<uint64_t>(3 - c) << (2 * (kA - 1)));
         if (++valid >= kA) fn(fwd, rev, p + 1 - static_cast<size_t>(kA));
     }
+}
+
+// How often the live graph holds each of the n words of `all`.
+std::vector<std::atomic<uint32_t>> timesInGraph(const UnitigGraph& g, const AmerMap& all, size_t n, int threads) {
+    std::vector<std::atomic<uint32_t>> count(n);
+    for (auto& c : count) c.store(0, std::memory_order_relaxed);
+    if (n > 0) eachUnitig(g, threads, [&](uint32_t u) {
+        forEachAmer(g.nodes[u].seq, [&](uint64_t fwd, uint64_t rev, size_t) {
+            if (const uint32_t* id = all.find(fwd < rev ? fwd : rev)) count[*id].fetch_add(1, std::memory_order_relaxed);
+        });
+    });
+    return count;
 }
 
 // One eligible dead end (u, e). OUT is the sequence running out of the end (u.seq for
@@ -231,13 +246,11 @@ struct TipRead {
 
 struct SingleLocal {
     std::vector<TipRead> tips;
-    std::vector<uint32_t> term;        // reads per (end, bin of the distance from the tip to the read's far edge)
     std::vector<EntryRec> entries;
     std::vector<uint32_t> leaving;     // control cuts: reads by (bases beyond the cut, mismatches there)
     std::vector<uint64_t> lenHist;
     uint64_t eligible = 0, exposed = 0, distant = 0, same = 0, flip = 0, indel = 0, mixed = 0;
     std::vector<uint64_t> jumpSame, jumpFlip;   // local chimeras per distance bin: same strand; fold-backs
-    std::vector<uint32_t> bins;          // reads per depth bin
     std::vector<std::pair<uint32_t, uint64_t>> win;   // (end, fragment) anchored in a terminal window
     std::vector<OverRec> over;
     std::vector<Nom> xout, ctl;          // nominations with an end outside the release band; between control ends
@@ -308,10 +321,37 @@ void linkEnds(UnitigGraph& g, uint32_t u, int ue, uint32_t v, int ve) {
     if (std::find(lv.begin(), lv.end(), b) == lv.end()) lv.push_back(b);
 }
 
+// Of the candidates (word, number) with their unitig, position and strand those whose word stands once in the graph: an index of them.
+template <class Index>
+void keepSingle(const UnitigGraph& g, int threads, std::vector<std::pair<uint64_t, uint32_t>>& items, std::vector<uint32_t>& unitig, std::vector<uint32_t>& pos,
+                std::vector<uint8_t>& canonIsFwd, Index& ix) {
+    std::vector<std::atomic<uint32_t>> count;
+    {
+        AmerMap all;
+        all.build(items);
+        count = timesInGraph(g, all, items.size(), threads);
+    }
+    size_t n = 0;                                      // moved up in place: the number of a candidate is its place
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (count[i] != 1) continue;
+        items[n] = {items[i].first, static_cast<uint32_t>(n)};
+        unitig[n] = unitig[i];
+        pos[n] = pos[i];
+        canonIsFwd[n] = canonIsFwd[i];
+        ++n;
+    }
+    std::vector<std::atomic<uint32_t>>().swap(count);
+    items.resize(n);
+    ix.map.build(items);
+    ix.unitig.assign(unitig.begin(), unitig.begin() + static_cast<long>(n));
+    ix.pos.assign(pos.begin(), pos.begin() + static_cast<long>(n));
+    ix.canonIsFwd.assign(canonIsFwd.begin(), canonIsFwd.begin() + static_cast<long>(n));
+}
+
 // OF: the interior anchors, the depth bins and the control cuts. The cuts are appended to `ends`
 // as virtual ends (left end = the unitig up to the cut, right end = the unitig from controlGap
 // bases behind it), so the scan treats them with the rule's own anchors, gap and mismatch tests.
-void buildCalIndex(const UnitigGraph& g, uint32_t maxReadLen, int gMax, std::vector<End>& ends, CalIndex& ix) {
+void buildCalIndex(const UnitigGraph& g, uint32_t maxReadLen, int gMax, int threads, std::vector<End>& ends, CalIndex& ix) {
     const int K = g.k();
     const uint32_t T = static_cast<uint32_t>(std::max(kW, K - 1));
     ix.margin = std::max(maxReadLen, T);
@@ -349,27 +389,7 @@ void buildCalIndex(const UnitigGraph& g, uint32_t maxReadLen, int gMax, std::vec
             ix.bins += nb - 1;
         }
     }
-    if (!items.empty()) {
-        AmerMap all;
-        all.build(items);
-        std::vector<uint32_t> count(items.size(), 0);
-        for (const Unitig& U : g.nodes) {
-            if (U.deleted) continue;
-            forEachAmer(U.seq, [&](uint64_t fwd, uint64_t rev, size_t) {
-                const uint32_t* id = all.find(fwd < rev ? fwd : rev);
-                if (id && count[*id] < 0xffffffffu) ++count[*id];
-            });
-        }
-        std::vector<std::pair<uint64_t, uint32_t>> kept;
-        for (const auto& kv : items) {
-            if (count[kv.second] != 1) continue;
-            kept.push_back({kv.first, static_cast<uint32_t>(ix.unitig.size())});
-            ix.unitig.push_back(cu[kv.second]);
-            ix.pos.push_back(cp[kv.second]);
-            ix.canonIsFwd.push_back(cf[kv.second]);
-        }
-        ix.map.build(kept);
-    }
+    if (!items.empty()) keepSingle(g, threads, items, cu, cp, cf, ix);
 
     // Control cuts, evenly spaced over the positions a cut may take. A cut keeps its windows
     // `margin` bases inside the unitig, and two cuts lie further apart than a read can reach.
@@ -417,7 +437,7 @@ void buildCalIndex(const UnitigGraph& g, uint32_t maxReadLen, int gMax, std::vec
 }
 
 // OF: the anchors of the terminal stretches of ends[0, nReal).
-void buildTermIndex(const UnitigGraph& g, const std::vector<End>& ends, uint32_t nReal, TermIndex& ix) {
+void buildTermIndex(const UnitigGraph& g, const std::vector<End>& ends, uint32_t nReal, int threads, TermIndex& ix) {
     for (auto& v : ix.endOf) v.assign(g.nodes.size(), -1);
     for (uint32_t i = 0; i < nReal; ++i) ix.endOf[ends[i].e][ends[i].u] = static_cast<int32_t>(i);
     ix.binsPerEnd = static_cast<uint32_t>(kStretch / kStepBin);
@@ -440,30 +460,11 @@ void buildTermIndex(const UnitigGraph& g, const std::vector<End>& ends, uint32_t
             cf.push_back(isFwd ? 1 : 0);
         }
     }
-    if (items.empty()) return;
-    AmerMap all;
-    all.build(items);
-    std::vector<uint32_t> count(items.size(), 0);
-    for (const Unitig& U : g.nodes) {
-        if (U.deleted) continue;
-        forEachAmer(U.seq, [&](uint64_t fwd, uint64_t rev, size_t) {
-            const uint32_t* id = all.find(fwd < rev ? fwd : rev);
-            if (id && count[*id] < 0xffffffffu) ++count[*id];
-        });
-    }
-    std::vector<std::pair<uint64_t, uint32_t>> kept;
-    for (const auto& kv : items) {
-        if (count[kv.second] != 1) continue;
-        kept.push_back({kv.first, static_cast<uint32_t>(ix.unitig.size())});
-        ix.unitig.push_back(cu[kv.second]);
-        ix.pos.push_back(cp[kv.second]);
-        ix.canonIsFwd.push_back(cf[kv.second]);
-    }
-    ix.map.build(kept);
+    if (!items.empty()) keepSingle(g, threads, items, cu, cp, cf, ix);
 }
 
 // Guard: anchors, unique in the graph, wherever the two other indexes have none.
-void buildRestIndex(const UnitigGraph& g, const CalIndex& cix, const TermIndex& tix, RestIndex& ix) {
+void buildRestIndex(const UnitigGraph& g, const CalIndex& cix, const TermIndex& tix, int threads, RestIndex& ix) {
     std::vector<std::pair<uint64_t, uint32_t>> items;
     std::vector<uint32_t> cu, cp;
     std::vector<uint8_t> cf;
@@ -484,26 +485,7 @@ void buildRestIndex(const UnitigGraph& g, const CalIndex& cix, const TermIndex& 
             cf.push_back(isFwd ? 1 : 0);
         }
     }
-    if (items.empty()) return;
-    AmerMap all;
-    all.build(items);
-    std::vector<uint32_t> count(items.size(), 0);
-    for (const Unitig& U : g.nodes) {
-        if (U.deleted) continue;
-        forEachAmer(U.seq, [&](uint64_t fwd, uint64_t rev, size_t) {
-            const uint32_t* id = all.find(fwd < rev ? fwd : rev);
-            if (id && count[*id] < 0xffffffffu) ++count[*id];
-        });
-    }
-    std::vector<std::pair<uint64_t, uint32_t>> kept;
-    for (const auto& kv : items) {
-        if (count[kv.second] != 1) continue;
-        kept.push_back({kv.first, static_cast<uint32_t>(ix.unitig.size())});
-        ix.unitig.push_back(cu[kv.second]);
-        ix.pos.push_back(cp[kv.second]);
-        ix.canonIsFwd.push_back(cf[kv.second]);
-    }
-    ix.map.build(kept);
+    if (!items.empty()) keepSingle(g, threads, items, cu, cp, cf, ix);
 }
 
 // A pair by place: own start, mate's unitig, end and start.
@@ -604,15 +586,15 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
     std::vector<End>().swap(extraEnds);
     const uint32_t nReal = static_cast<uint32_t>(ends.size());
     CalIndex cix;
-    if (singleMode != 0) buildCalIndex(g, static_cast<uint32_t>(reads.maxReadLength()), gMax, ends, cix);
+    if (singleMode != 0) buildCalIndex(g, static_cast<uint32_t>(reads.maxReadLength()), gMax, threads, ends, cix);
     TermIndex tix;
-    if (singleMode != 0) buildTermIndex(g, ends, nReal, tix);
+    if (singleMode != 0) buildTermIndex(g, ends, nReal, threads, tix);
     RestIndex rix;
-    if (guard) buildRestIndex(g, cix, tix, rix);
+    if (guard) buildRestIndex(g, cix, tix, threads, rix);
     // Guard: the tandems of the interiors (units up to an anchor), from the length on that a junction could need.
     std::vector<std::vector<dsingle::Tandem>> interiorTandems(guard ? g.nodes.size() : 0);
     if (guard) {
-        std::vector<std::thread> pool;
+        WorkerPool pool;
         for (int t = 0; t < threads; ++t)
             pool.emplace_back([&, t] {
                 for (size_t u = static_cast<size_t>(t); u < g.nodes.size(); u += static_cast<size_t>(threads))
@@ -628,11 +610,10 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
     std::vector<Anchor> anchors;
     std::vector<uint64_t> anchorKey;
     std::vector<uint32_t> windowCount;
-    std::vector<uint32_t> graphCount;
     std::vector<uint32_t> keptPerEnd;   // anchors each end kept
     AmerMap table;
     {
-        std::unordered_map<uint64_t, uint32_t> idx;
+        NumberOf idx(ends.size() * static_cast<size_t>(kW - kA + 1));
         for (uint32_t i = 0; i < ends.size(); ++i) {
             const End& en = ends[i];
             const std::string& t = en.tail;
@@ -641,10 +622,9 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
             const std::string win = t.substr(T - static_cast<size_t>(en.window));
             forEachAmer(win, [&](uint64_t fwd, uint64_t rev, size_t p) {
                 const uint64_t canon = fwd < rev ? fwd : rev;
-                auto it = idx.find(canon);
-                if (it != idx.end()) { ++windowCount[it->second]; return; }
-                const uint32_t id = static_cast<uint32_t>(anchors.size());
-                idx.emplace(canon, id);
+                uint32_t& id = idx[canon];
+                if (id != NumberOf::kNew) { ++windowCount[id]; return; }
+                id = static_cast<uint32_t>(anchors.size());
                 Anchor an;
                 an.end = i;
                 an.off = static_cast<uint16_t>(static_cast<size_t>(en.window) - p);
@@ -652,20 +632,16 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                 anchors.push_back(an);
                 anchorKey.push_back(canon);
                 windowCount.push_back(1);
-                graphCount.push_back(0);
             });
         }
         std::vector<std::pair<uint64_t, uint32_t>> items;
         items.reserve(anchors.size());
         for (uint32_t id = 0; id < anchors.size(); ++id) items.push_back({anchorKey[id], id});
-        AmerMap all;
-        all.build(items);
-        for (const Unitig& U : g.nodes) {
-            if (U.deleted) continue;
-            forEachAmer(U.seq, [&](uint64_t fwd, uint64_t rev, size_t) {
-                const uint32_t* id = all.find(fwd < rev ? fwd : rev);
-                if (id && graphCount[*id] < 0xffffffffu) ++graphCount[*id];
-            });
+        std::vector<std::atomic<uint32_t>> graphCount;
+        {
+            AmerMap all;
+            all.build(items);
+            graphCount = timesInGraph(g, all, anchors.size(), threads);
         }
         keptPerEnd.assign(ends.size(), 0);
         std::vector<Anchor> kept;
@@ -700,6 +676,9 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
     std::vector<uint64_t> facing;      // TIPS, per read: the dead end it runs out to, and the bases from its first one to the tip
     if (tipsMode != 0) facing.assign(reads.size(), kNoPlace);
     std::vector<uint64_t> termOf;      // guard, per read: its place on a terminal stretch (packTerm)
+    // One for all threads: reads per depth bin, and per (end, bin of the distance from the tip to the read's far edge).
+    std::vector<std::atomic<uint32_t>> bins(singleMode != 0 ? cix.bins : 0), term(singleMode != 0 ? static_cast<size_t>(nReal) * tix.binsPerEnd : 0);
+    for (auto* v : {&bins, &term}) for (auto& c : *v) c.store(0, std::memory_order_relaxed);
     if (guard) termOf.assign(reads.size(), kNoPlace);
     if (singleMode != 0) {
         placeOf.assign(reads.size(), kNoPlace);
@@ -707,8 +686,6 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
             sl.lenHist.assign(static_cast<size_t>(maxLen) + 1, 0);
             sl.jumpSame.assign(static_cast<size_t>(kJumpBins), 0);
             sl.jumpFlip.assign(static_cast<size_t>(kJumpBins), 0);
-            sl.bins.assign(cix.bins, 0);
-            sl.term.assign(static_cast<size_t>(nReal) * tix.binsPerEnd, 0);
             sl.leaving.assign((static_cast<size_t>(maxLen) + 1) * (dsingle::kLeaveCap + 1), 0);
             if (guard) sl.breakOverlap.assign(2 * dsingle::kMaxInsert + 1, 0);
             if (guard) sl.tandemReads.assign(dsingle::kTandemKinds * (dsingle::kTandemCap + 1), 0);
@@ -836,7 +813,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                         placeOf[r] = packPlace(u0, s0, lo);
                         if (cix.binBase[u0] != kNoBin && lo >= static_cast<int64_t>(cix.margin)) {
                             const uint64_t b = static_cast<uint64_t>(lo - cix.margin) / cix.block;
-                            if (b < cix.binCount[u0]) ++sl->bins[cix.binBase[u0] + b];
+                            if (b < cix.binCount[u0]) bins[cix.binBase[u0] + b].fetch_add(1, std::memory_order_relaxed);
                         }
                         if (chits.back().pos - h0.pos >= kA) {
                             ++sl->exposed;
@@ -953,7 +930,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                         const int64_t far = e == 1 ? uLen - T.lo : T.lo + rLen;   // tip to the read's far edge
                         if (far > 0 && far / kStepBin < static_cast<int64_t>(tix.binsPerEnd) &&
                             (e == 1 ? T.lo >= 0 : T.lo + rLen <= uLen))
-                            ++sl->term[static_cast<size_t>(ei) * tix.binsPerEnd + static_cast<size_t>(far / kStepBin)];
+                            term[static_cast<size_t>(ei) * tix.binsPerEnd + static_cast<size_t>(far / kStepBin)].fetch_add(1, std::memory_order_relaxed);
                         // Away from the tip, from the last anchor on: where does the read become another
                         // sequence? The stretch from there to the read's end (or the unitig's) that
                         // says so best, by the rule's own tolerance.
@@ -1144,7 +1121,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                 }
             }
         };
-        std::vector<std::thread> pool;
+        WorkerPool pool;
         pool.reserve(static_cast<size_t>(threads));
         for (int t = 0; t < threads; ++t) pool.emplace_back(worker, t);
         for (auto& th : pool) th.join();
@@ -1379,17 +1356,14 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
         cal.maxReadLen = static_cast<int>(maxLen);
         cal.sameJump.assign(static_cast<size_t>(kJumpBins), 0.0);
         cal.flipJump.assign(static_cast<size_t>(kJumpBins), 0.0);
-        std::vector<uint64_t> bins(cix.bins, 0);
         std::vector<std::pair<uint32_t, uint64_t>> win;
         std::vector<OverRec> over;
         std::vector<Nom> xnoms, cnoms;
         std::vector<TipRead> tipReads;
         uint64_t mixed = 0;
-        std::vector<uint32_t> term(static_cast<size_t>(nReal) * tix.binsPerEnd, 0);
         std::vector<EntryRec> entries;
         cal.leaving.assign(static_cast<size_t>(maxLen) + 1, std::vector<double>(dsingle::kLeaveCap + 1, 0.0));
         for (SingleLocal& sl : slocal) {
-            for (size_t x = 0; x < term.size(); ++x) term[x] += sl.term[x];
             for (size_t x = 0; x < sl.leaving.size(); ++x)
                 cal.leaving[x / (dsingle::kLeaveCap + 1)][x % (dsingle::kLeaveCap + 1)] += static_cast<double>(sl.leaving[x]);
             for (EntryRec& en : sl.entries) entries.push_back(std::move(en));
@@ -1403,7 +1377,6 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                 }
                 for (size_t x = 0; x < sl.breakOverlap.size(); ++x) cal.breakOverlap[x] += static_cast<double>(sl.breakOverlap[x]);
             }
-            std::vector<uint32_t>().swap(sl.term);
             std::vector<uint32_t>().swap(sl.leaving);
             std::vector<EntryRec>().swap(sl.entries);
             for (size_t x = 0; x < sl.lenHist.size(); ++x) cal.lenHist[x] += static_cast<double>(sl.lenHist[x]);
@@ -1418,7 +1391,6 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                 cal.sameJump[x] += static_cast<double>(sl.jumpSame[x]);
                 cal.flipJump[x] += static_cast<double>(sl.jumpFlip[x]);
             }
-            for (size_t x = 0; x < bins.size(); ++x) bins[x] += sl.bins[x];
             win.insert(win.end(), sl.win.begin(), sl.win.end());
             for (OverRec& o : sl.over) over.push_back(std::move(o));
             for (Nom& n : sl.xout) xnoms.push_back(std::move(n));
@@ -1667,10 +1639,15 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
         }
         cal.entryGroups = static_cast<double>(groups.size());
         cal.entryStretch = stretchSum;
+        std::vector<double> shares;
+        std::vector<std::vector<double>> sharesOf(nReal);
+        for (const EntryGroup& y : groups) { shares.push_back(y.share); sharesOf[y.end].push_back(y.share); }
+        ::steady::sort(shares.begin(), shares.end());
         for (const EntryGroup& x : groups) {
             if (entryFrags[x.end] > 0 && entryAt[x.end] <= static_cast<int>(dsingle::kShortRepeat)) continue;   // vetoed
-            double alike = 0;
-            for (const EntryGroup& y : groups) alike += y.end != x.end && y.share >= x.share;
+            // of the other ends, at least as deep
+            const double alike = static_cast<double>(shares.end() - std::lower_bound(shares.begin(), shares.end(), x.share)) -
+                                 static_cast<double>(std::count_if(sharesOf[x.end].begin(), sharesOf[x.end].end(), [&](double y) { return y >= x.share; }));
             const double others = stretchSum - stretchOf(x.end);
             const double rate = others > 0 ? alike / others : 0.0;
             const double expect = rate * (static_cast<double>(x.at) - dsingle::kShortRepeat);
@@ -1687,7 +1664,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
         // lengths on where that is more) against those wholly beyond the next step.
         auto stepsOf = [&](uint32_t i) {
             std::vector<dsingle::DepthStep> out;
-            const uint32_t* bin = &term[static_cast<size_t>(i) * tix.binsPerEnd];
+            const std::atomic<uint32_t>* bin = &term[static_cast<size_t>(i) * tix.binsPerEnd];
             // At a dead end the reads thin out over about a fragment: not at the far edge either.
             const long edge = g.nodes[ends[i].u].ends[1 - ends[i].e].empty() ? static_cast<long>(std::max<double>(maxLen, cal.fragMedian)) : 0;
             const long usable = std::min<long>(static_cast<long>(ends[i].len) - edge, kStretch) / kStepBin;
@@ -2530,7 +2507,8 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
             // The heads of all dead ends, and their seeds.
             constexpr int kTipSeed = 12;
             std::vector<std::string> head(nReal);
-            std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, int32_t>>> seeds;
+            using Seeds = ValuesOf<uint32_t, std::pair<uint32_t, int32_t>>;
+            std::vector<Seeds::Item> given;
             auto seedAt = [](const std::string& s, size_t p, uint32_t& code) {
                 code = 0;
                 for (int i = 0; i < kTipSeed; ++i) {
@@ -2544,8 +2522,10 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                 head[i] = inwardPrefix(g.nodes[ends[i].u].seq, ends[i].e, static_cast<size_t>(maxLen));
                 uint32_t code = 0;
                 for (size_t p = 0; p + kTipSeed <= head[i].size(); ++p)
-                    if (seedAt(head[i], p, code)) seeds[code].push_back({i, static_cast<int32_t>(p)});
+                    if (seedAt(head[i], p, code)) given.push_back({code, {i, static_cast<int32_t>(p)}});
             }
+            const Seeds seeds(given, threads);
+            std::vector<Seeds::Item>().swap(given);
             auto pairOf = [&](uint32_t r) {
                 return r < pairedReads ? static_cast<uint64_t>(r >> 1) : static_cast<uint64_t>(pairedReads / 2 + (r - pairedReads));
             };
@@ -2554,13 +2534,17 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
             struct Beyond { std::string s; std::vector<double> e; uint32_t end = 0; int32_t off = 0; double odds = 0; size_t nom = 0; };
             std::vector<Beyond> beyonds;
             std::vector<Nom> tnoms;
-            std::set<std::pair<uint32_t, uint64_t>> inWindow;
+            std::vector<std::pair<uint32_t, uint64_t>> inWindow;
             size_t leavers = 0;
-            for (const TipRead& t : tipReads) {
+            // Some hundred reads at a time on every thread; what they give is put together in their order.
+            struct Given { std::vector<Beyond> beyonds; std::vector<Nom> tnoms; std::vector<std::pair<uint32_t, uint64_t>> inWindow; size_t leavers = 0; };
+            constexpr size_t kBlock = 256;
+            std::vector<Given> givenBy((tipReads.size() + kBlock - 1) / kBlock);
+            auto enters = [&](const TipRead& t, Given& out) {
                 const int32_t len = static_cast<int32_t>(reads.length(t.read));
-                if (std::min(t.tip, len) - std::max(0, t.tip - kW) >= kA) inWindow.insert({t.end, pairOf(t.read)});
-                if (t.tip >= len) continue;
-                ++leavers;
+                if (std::min(t.tip, len) - std::max(0, t.tip - kW) >= kA) out.inWindow.push_back({t.end, pairOf(t.read)});
+                if (t.tip >= len) return;
+                ++out.leavers;
                 const Laid o = lay(t.read, t.reversed != 0);
                 // The end itself: the read lies on it, and does not turn into another sequence further up.
                 const std::string& own = head[t.end];
@@ -2576,18 +2560,16 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                         leaves = leaves || outer > sureOdds;
                     }
                 }
-                if (leaves || sum < sureOdds) continue;
+                if (leaves || sum < sureOdds) return;
                 struct Fit { uint32_t end; int32_t in; double odds; int mm; int held; };
                 std::vector<Fit> fits;
                 std::set<std::pair<uint32_t, int32_t>> tried;
                 uint32_t code = 0;
                 for (int32_t p = std::max(0, t.tip - kW); p + kTipSeed <= len; ++p) {
                     if (!seedAt(o.s, static_cast<size_t>(p), code)) continue;
-                    const auto it = seeds.find(code);
-                    if (it == seeds.end()) continue;
-                    for (const auto& kv : it->second) {
+                    seeds.each(code, [&](const std::pair<uint32_t, int32_t>& kv) {
                         const int32_t in = p - kv.second;
-                        if (in < 0 || in <= t.tip - kW || kv.first == t.end || !tried.insert({kv.first, in}).second) continue;
+                        if (in < 0 || in <= t.tip - kW || kv.first == t.end || !tried.insert({kv.first, in}).second) return;
                         const std::string& h = head[kv.first];
                         double odds = 0, top = 0;
                         int mm = 0, agreed = 0, held = 0;
@@ -2599,7 +2581,7 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                             if (odds > top) { top = odds; held = agreed; }
                         }
                         if (odds >= sureOdds) fits.push_back({kv.first, in, odds, mm, held});
-                    }
+                    });
                 }
                 double best = 0;
                 for (const Fit& f : fits) best = std::max(best, f.odds);
@@ -2624,15 +2606,27 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
                     by.end = f.end;
                     by.off = std::max(f.in, t.tip) - f.in;
                     by.odds = f.odds;
-                    by.nom = tnoms.size();
+                    by.nom = out.tnoms.size();
                     for (int32_t q = f.in + by.off; q < len && q - f.in < static_cast<int32_t>(head[f.end].size()); ++q) {
                         by.s.push_back(o.s[static_cast<size_t>(q)]);
                         by.e.push_back(o.e[static_cast<size_t>(q)]);
                     }
-                    beyonds.push_back(std::move(by));
-                    tnoms.push_back(std::move(n));
+                    out.beyonds.push_back(std::move(by));
+                    out.tnoms.push_back(std::move(n));
                 }
+            };
+            shareOut(givenBy.size(), threads, [&](size_t q) {
+                for (size_t x = q * kBlock; x < std::min(tipReads.size(), (q + 1) * kBlock); ++x) enters(tipReads[x], givenBy[q]);
+            });
+            for (Given& x : givenBy) {
+                for (Beyond& b : x.beyonds) { b.nom += tnoms.size(); beyonds.push_back(std::move(b)); }
+                for (Nom& n : x.tnoms) tnoms.push_back(std::move(n));
+                inWindow.insert(inWindow.end(), x.inWindow.begin(), x.inWindow.end());
+                leavers += x.leavers;
+                x = Given();
             }
+            ::steady::sort(inWindow.begin(), inWindow.end());
+            inWindow.erase(std::unique(inWindow.begin(), inWindow.end()), inWindow.end());
             // A short element with copies elsewhere is no neighbour: where the read's bases inside the
             // end it enters fit another place of the graph within the odds of a wrong join, or a part of
             // them at a unitig's edge does, this read does not say which place it reached. (TipRead asks
@@ -2640,42 +2634,42 @@ DropoutBridgeStats bridgeWith(UnitigGraph& g, const SequenceStore& reads, int th
             // misread base hides no copy.
             size_t repeated = 0;
             if (!beyonds.empty()) {
-                std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, int32_t>>> bseeds;
-                uint32_t code = 0;
+                std::vector<Seeds::Item> asked;
                 for (uint32_t i = 0; i < beyonds.size(); ++i) {
                     const Beyond& b = beyonds[i];
                     for (int32_t p = 0; p + kTipSeed <= static_cast<int32_t>(b.s.size()); ++p) {
-                        uint32_t own = 0;
+                        uint32_t own = 0, code = 0;
                         const bool read = seedAt(b.s, static_cast<size_t>(p), own);
-                        if (read) bseeds[own].push_back({i, p});
-                        if (seedAt(head[b.end], static_cast<size_t>(b.off + p), code) && !(read && code == own)) bseeds[code].push_back({i, p});
+                        if (read) asked.push_back({own, {i, p}});
+                        if (seedAt(head[b.end], static_cast<size_t>(b.off + p), code) && !(read && code == own)) asked.push_back({code, {i, p}});
                     }
                 }
-                std::vector<uint8_t> elsewhere(tnoms.size(), 0);
+                const Seeds bseeds(asked, threads);
+                std::vector<Seeds::Item>().swap(asked);
+                std::vector<std::atomic<uint8_t>> elsewhere(tnoms.size());
+                for (auto& x : elsewhere) x = 0;
                 const double bar = std::log(1.0 / alpha);
-                for (uint32_t u = 0; u < g.nodes.size(); ++u) {
-                    if (g.nodes[u].deleted) continue;
+                eachUnitig(g, threads, [&](uint32_t u) {
+                    uint32_t code = 0;
                     for (int back = 0; back < 2; ++back) {
                         const std::string turned = back ? reverseComplement(g.nodes[u].seq) : std::string();
                         const std::string& s = back ? turned : g.nodes[u].seq;
                         const int64_t n = static_cast<int64_t>(s.size());
                         for (size_t p = 0; p + kTipSeed <= s.size(); ++p) {
                             if (!seedAt(s, p, code)) continue;
-                            const auto it = bseeds.find(code);
-                            if (it == bseeds.end()) continue;
-                            for (const auto& kv : it->second) {
+                            bseeds.each(code, [&](const std::pair<uint32_t, int32_t>& kv) {
                                 const Beyond& b = beyonds[kv.first];
-                                if (elsewhere[b.nom]) continue;
+                                if (elsewhere[b.nom]) return;
                                 const int64_t at = static_cast<int64_t>(p) - kv.second;
-                                if (u == ends[b.end].u && back == (ends[b.end].e == 0 ? 0 : 1) && at == b.off) continue;   // the place itself
+                                if (u == ends[b.end].u && back == (ends[b.end].e == 0 ? 0 : 1) && at == b.off) return;   // the place itself
                                 double odds = 0;
                                 for (int64_t q = std::max<int64_t>(0, -at); q < static_cast<int64_t>(b.s.size()) && at + q < n; ++q)
                                     odds += oddsOf(b.s[static_cast<size_t>(q)] == s[static_cast<size_t>(at + q)], b.e[static_cast<size_t>(q)]);
                                 if (odds >= b.odds - bar) elsewhere[b.nom] = 1;
-                            }
+                            });
                         }
                     }
-                }
+                });
                 for (size_t i = 0; i < tnoms.size(); ++i) { tnoms[i].elsewhere = elsewhere[i]; repeated += elsewhere[i]; }
             }
             auto order = [](const Nom& x, const Nom& y) { return std::tie(x.a, x.b, x.read, x.g, y.elsewhere, y.held) < std::tie(y.a, y.b, y.read, y.g, x.elsewhere, x.held); };   // seen from both ends: the doubtful one stays

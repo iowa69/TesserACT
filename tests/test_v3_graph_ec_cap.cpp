@@ -13,6 +13,7 @@
 //   B: control, 15 errors in total (fully corrected).
 //   C: control, a real stall at 100/101 (masks 100..149).
 // Uses only release APIs and the environment, so the same source fails on release 1.3.0.
+#include "test_env.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -113,7 +114,7 @@ int main() {
     // 1.4.0: the umbrella is on by default (src/defaults.h); "flags unset" below means the
     // release 1.3.0 state, so the umbrella is pinned off until a check turns it on.
     setenv("TESSERACT_FIXES", "0", 1);
-    char tmpl[] = "/tmp/tess_v3_eccap.XXXXXX";
+    testenv::Scratch tmpl("tess_v3_eccap");
     const char* d = mkdtemp(tmpl);
     if (!d) return 2;
     tmpDir = d;

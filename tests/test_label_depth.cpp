@@ -32,7 +32,7 @@ std::string dna(size_t n) { std::string s(n, 'A'); for (char& c : s) c = "ACGT"[
 std::string changed(std::string s, size_t every) { for (size_t i = every / 2; i < s.size(); i += every) s[i] = s[i] == 'A' ? 'C' : 'A'; return s; }
 
 void leftOut() {
-    char templ[] = "/tmp/tesseract-label-depth-XXXXXX";
+    testenv::Scratch templ("tesseract-label-depth");
     const char* tmp = mkdtemp(templ);
     check(tmp != nullptr, "temporary directory");
     const std::string r1 = std::string(tmp) + "/r1.fa", r2 = std::string(tmp) + "/r2.fa";

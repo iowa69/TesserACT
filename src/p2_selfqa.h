@@ -72,13 +72,13 @@ public:
     // Records shorter than kSqaMinRecord are skipped (kqa -m 500). `spike` holds the spike-in
     // reference sequences (PhiX174 by default).
     void prepare(const std::vector<std::string>& records, const std::vector<std::string>& names,
-                 const std::vector<std::string>& spike);
+                 const std::vector<std::string>& spike, int threads = 1);
     // Sequence that contigs.fasta holds in records the check does not read: those under kSqaMinRecord (prepare() adds
     // them itself) and the short graph pieces behind the contigs. Their words are not missing; nothing else counts them.
     void alsoWritten(const std::vector<std::string>& pieces);
     ShardedCountTable& table() { return table_; }
     // Everything after the read pass. `reads`/`readBases` come from the pass statistics.
-    SelfQaResult finish(uint64_t reads, uint64_t readBases) const;
+    SelfQaResult finish(uint64_t reads, uint64_t readBases, int threads = 1) const;
 
 private:
     ShardedCountTable table_;

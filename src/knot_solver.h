@@ -51,6 +51,7 @@ struct Library {
     std::vector<Pair> pairs;                        // pairs drawn at random from all of the library
     double kept = 1;                                // the share of the library's pairs that was drawn
     int word = 0;                                   // k of the graph (overlap + 1)
+    int threads = 1;                                // to learn with; what is learned does not depend on it
 };
 
 class Solver {

@@ -82,7 +82,7 @@ public:
 
 // ---- JSON (the report.json om2 block, rendered at the report's indentation) ----------------
 void jesc(const std::string& in, std::string& out) {
-    for (char c : in) {
+    for (char c : util::validUtf8(in)) {
         switch (c) {
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -582,49 +582,54 @@ SurfaceStats writeSurface(const SurfaceInput& in, std::string& om2Json) {
     }
 
     // ---- scaffolds.agp: object renames at the splits, and per-gap evidence -------------------
+    // ---- gaps.tsv, one row for each of its gap rows: the same first three columns ------------
     if (in.scaffoldsFile && (anySplit || st.agpEvidence)) {
-        const std::string agpPath = in.outDir + "/scaffolds.agp";
-        std::ifstream agpIn(agpPath);
-        if (agpIn) {
-            std::unordered_map<std::string, size_t> recOf;
-            for (size_t r = 0; r < names.size(); ++r) recOf[names[r]] = r;
+        std::unordered_map<std::string, size_t> recOf;
+        for (size_t r = 0; r < names.size(); ++r) recOf[names[r]] = r;
+        // Tells a row (object, begin, end, ...) in the parts of its object. False: the gap that a split removed.
+        const auto moved = [&](std::vector<std::string>& x, bool isGap, const Junction*& j) {
+            const size_t r = recOf.at(x[0]);
+            const long long ob = std::atoll(x[1].c_str()), oe = std::atoll(x[2].c_str());
+            const Seam* seam = nullptr;
+            if (isGap)
+                for (size_t si : seamsOf[r])               // one gap may have more than one row: U, and N beside it
+                    if (static_cast<long long>(seams[si].pos) + 1 <= ob &&
+                        static_cast<long long>(seams[si].pos + seams[si].len) >= oe) seam = &seams[si];
+            if (seam && (seam->admit != Admit::Scaffold || cut[static_cast<size_t>(seam - seams.data())])) return false;
+            size_t k = 0;
+            while (k + 1 < parts[r].size() && static_cast<long long>(parts[r][k + 1].first) < ob) ++k;
+            const long long shift = static_cast<long long>(parts[r][k].first);
+            x[0] = partNames[r][k];
+            x[1] = std::to_string(ob - shift);
+            x[2] = std::to_string(oe - shift);
+            j = seam && seam->ji >= 0 ? &J[seam->ji] : nullptr;
+            return true;
+        };
+        for (const bool agp : {true, false}) {
+            const std::string path = in.outDir + (agp ? "/scaffolds.agp" : "/gaps.tsv");
+            const size_t type = agp ? 6 : 4;               // the column of the gap type
+            std::ifstream file(path);
+            if (!file) continue;
             std::string out, l;
             std::map<std::string, long long> partNo;
-            while (std::getline(agpIn, l)) {
-                if (l.empty() || l[0] == '#') { out += l + "\n"; continue; }
+            while (std::getline(file, l)) {
                 std::vector<std::string> x = splitTab(l);
-                auto rit = x.size() == 9 ? recOf.find(x[0]) : recOf.end();
-                if (rit == recOf.end()) { out += l + "\n"; continue; }
-                const size_t r = rit->second;
-                const long long ob = std::atoll(x[1].c_str()), oe = std::atoll(x[2].c_str());
-                const bool isGap = x[4] == "N" || x[4] == "U";
-                const Seam* seam = nullptr;
-                if (isGap)
-                    for (size_t si : seamsOf[r])
-                        if (static_cast<long long>(seams[si].pos) + 1 == ob &&
-                            static_cast<long long>(seams[si].len) == oe - ob + 1) seam = &seams[si];
-                if (seam && (seam->admit != Admit::Scaffold || cut[static_cast<size_t>(seam - seams.data())]))
-                    continue;   // the gap the split removed
-                size_t k = 0;
-                while (k + 1 < parts[r].size() && static_cast<long long>(parts[r][k + 1].first) < ob) ++k;
-                const long long shift = static_cast<long long>(parts[r][k].first);
-                x[0] = partNames[r][k];
-                x[1] = std::to_string(ob - shift);
-                x[2] = std::to_string(oe - shift);
-                x[3] = std::to_string(++partNo[x[0]]);
+                if (l.empty() || l[0] == '#' || x.size() < 9 || !recOf.count(x[0])) { out += l + "\n"; continue; }
+                const bool isGap = !agp || x[4] == "N" || x[4] == "U";
+                const Junction* j = nullptr;
+                if (!moved(x, isGap, j)) continue;
+                if (agp) x[3] = std::to_string(++partNo[x[0]]);
                 if (isGap && st.agpEvidence) {
-                    const Junction* j = seam && seam->ji >= 0 ? &J[seam->ji] : nullptr;
-                    x[6] = gapType(j);
-                    x[7] = "yes";
-                    x[8] = agpEvidence(j, in.modelRan);
-                    ++st.agpEvidenceGaps;
+                    if (j && x[type] == "scaffold") x[type] = gapType(j);
+                    if (j && agp) x[8] = agpEvidence(j, in.modelRan);    // of an unrecorded one the row says what whoever left the gap knows
+                    st.agpEvidenceGaps += agp;
                 }
                 std::string line;
                 for (size_t c = 0; c < x.size(); ++c) line += (c ? "\t" : "") + x[c];
                 out += line + "\n";
             }
-            agpIn.close();
-            if (!writeText(agpPath, out, st.error)) { st.ok = false; return st; }
+            file.close();
+            if (!writeText(path, out, st.error)) { st.ok = false; return st; }
         }
     }
 

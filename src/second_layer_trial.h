@@ -62,6 +62,7 @@ struct Link {                            // a molecule with one mate looking out
 struct Beyond {                          // the letters of the reads that hang over an end, read outwards
     std::vector<std::array<float, 4>> p; // by position: probability of each letter
     std::vector<std::vector<uint8_t>> reads;   // each of them as in State::reads: quality << 2 | letter, 0 = unknown
+    std::vector<std::vector<uint8_t>> mates;   // the same of reads that stand on no contig: laid here by their letters and their mate (TESSERACT_LAYER_GAP_MATES)
 };
 struct Region {                          // the last `reach` bases before an end
     float twin = 0, dirt = 0, depth = 1; // share of reads that fit elsewhere too; that do not quite belong here; depth, 1 = usual
@@ -100,6 +101,7 @@ struct Pairing {
     int x = -1, y = -1;                  // ends of contigs: out of x, into y
     int gap = 0;                         // bases between them (negative: they overlap)
     double spread = 0;                   // standard deviation of the gap; 0: the letters fix it
+    double sure = 0;                     // probability of just this gap
     int links = 0, against = 0;          // molecules for it; links that it leaves unexplained
     double letters = 0;                  // log10 odds of the hanging letters laid on top of each other
     double score = 0;                    // log10 odds against chance
@@ -109,6 +111,7 @@ struct Pairing {
     int cut = 0, trim = 0;               // letters taken off y because the ends overlap; off x, when these differ and are written anew
     int least = 0;                       // the gap is surely not smaller
     std::string open;                    // why it is not made; empty = made
+    bool torn = false;                   // only because an end has a second neighbour or the order behind it is not clear
 };
 
 // How much more often signs like these are found in the second set than in the first, learned from examples of both: a logistic curve on

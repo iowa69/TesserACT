@@ -1,5 +1,13 @@
 #include "core_wiring.h"
+#include "arm_depth.h"
+#include "dropout_single.h"
+#include "envflags.h"
+#include "rule_count.h"
+#include "lost_arms.h"
+#include "strain_letters.h"
 #include "steady_sort.h"
+#include "strain_phase.h"
+#include "word_tables.h"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +16,11 @@
 #include <map>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
+
+#include "worker_pool.h"
 
 namespace ts {
 namespace corewire {
@@ -18,6 +30,7 @@ namespace {
 constexpr int kWord = 31;          // the anchoring word of the resolver
 constexpr int kEdge = kWord - 1;   // core bases a word may borrow next to the arm
 constexpr int kMinHits = 2;        // words of a label a template must hold (as LinkageCounter)
+using Pairs2 = std::vector<std::pair<int, int>>;
 constexpr uint64_t kMask = (uint64_t{1} << (2 * kWord)) - 1;
 
 inline int code(char c) {
@@ -41,41 +54,9 @@ template <typename F> void words(const std::string& s, F f) {
         if (r.push(code(s[i]))) f(r.key(), static_cast<int>(i) + 1 - kWord);
 }
 
-// Fixed-size open-addressing map from a word to a 32-bit value.
-class WordMap {
-public:
-    explicit WordMap(size_t n) {
-        size_t cap = 1024;
-        while (cap < 2 * n) cap <<= 1;
-        keys_.assign(cap, kEmpty);
-        vals_.assign(cap, 0);
-        mask_ = cap - 1;
-    }
-    uint32_t* find(uint64_t k) {
-        for (size_t i = slot(k);; i = (i + 1) & mask_) {
-            if (keys_[i] == k) return &vals_[i];
-            if (keys_[i] == kEmpty) return nullptr;
-        }
-    }
-    const uint32_t* find(uint64_t k) const { return const_cast<WordMap*>(this)->find(k); }
-    uint32_t& at(uint64_t k, bool* fresh) {
-        size_t i = slot(k);
-        while (keys_[i] != kEmpty && keys_[i] != k) i = (i + 1) & mask_;
-        *fresh = keys_[i] == kEmpty;
-        keys_[i] = k;
-        return vals_[i];
-    }
-private:
-    static constexpr uint64_t kEmpty = ~uint64_t{0};
-    size_t slot(uint64_t k) const { k *= 0x9E3779B97F4A7C15ull; return (k ^ (k >> 29)) & mask_; }
-    std::vector<uint64_t> keys_;
-    std::vector<uint32_t> vals_;
-    size_t mask_ = 0;
-};
-
 template <typename F> void parallel(size_t n, int threads, F f) {
     const size_t nt = static_cast<size_t>(std::max(1, threads));
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (size_t t = 0; t < nt; ++t) pool.emplace_back([&, t] { f(t, n * t / nt, n * (t + 1) / nt); });
     for (auto& th : pool) th.join();
 }
@@ -99,9 +80,11 @@ struct Fragments {
     double perDepth = 0;   // template starts per base for one unit of k-mer depth
     int reach = 0;         // the longest insert worth a window (0.999 quantile)
     int maxInsert = 0;     // the longest fragment that is not explained by false pairs
+    std::vector<std::pair<int, double>> byLength;   // the share of each length
+    double readWords = 1;  // words of the graph in one read
 
     // Expected templates holding >= hits words of A and of B, one copy at unit k-mer depth. A and B
-    // are word-start positions on the copy's own axis.
+    // are word-start positions on the copy's own axis. With hitsB = 0: those of A alone.
     double expect(const std::vector<int>& A, const std::vector<int>& B, int hitsB = kMinHits) const {
         if (A.empty() || B.empty() || bins.empty()) return 0;
         const int lo = std::min(A.front(), B.front()), hi = std::max(A.back(), B.back()) + 1;
@@ -132,28 +115,12 @@ struct Fragments {
 
 constexpr size_t kLong = 3000;   // unitigs that calibrate: several inserts long
 
-Fragments fitFragments(const UnitigGraph& g, const Templates& T, int threads) {
+Fragments fitFragments(const UnitigGraph& g, const Templates& T, int threads, bool mixture) {
     Fragments F;
     size_t n = 0;
     for (const Unitig& u : g.nodes) if (!u.deleted && u.seq.size() >= kLong) n += u.seq.size();
     if (!n) return F;
-    WordMap idx(n);
-    std::vector<std::pair<uint32_t, int32_t>> where;   // unitig, +-(position + 1), sign = strand of the word
-    where.reserve(n);
-    for (uint32_t u = 0; u < g.nodes.size(); ++u) {
-        if (g.nodes[u].deleted || g.nodes[u].seq.size() < kLong) continue;
-        Roller r;
-        const std::string& s = g.nodes[u].seq;
-        for (size_t i = 0; i < s.size(); ++i) {
-            if (!r.push(code(s[i]))) continue;
-            bool fresh = false;
-            uint32_t& v = idx.at(r.key(), &fresh);
-            if (!fresh) { v = UINT32_MAX; continue; }
-            v = static_cast<uint32_t>(where.size());
-            const int32_t pos = static_cast<int32_t>(i) + 2 - kWord;
-            where.push_back({u, r.f <= r.r ? pos : -pos});
-        }
-    }
+    const UniqueWords idx(g, kWord, threads, kLong);
     // Whole pairs only, so that the sum does not depend on how the threads share the templates.
     struct Local { std::map<std::array<int, 3>, uint64_t> h, single; std::vector<uint64_t> parallel; uint64_t kmers = 0; };
     std::vector<Local> loc(static_cast<size_t>(std::max(1, threads)));
@@ -171,12 +138,11 @@ Fragments fitFragments(const UnitigGraph& g, const Templates& T, int threads) {
                 Roller r;
                 for (int p = 0; p < len[q]; ++p) {
                     if (!r.push(T.reads.baseAt(rd[q], static_cast<uint32_t>(p)))) continue;
-                    const uint32_t* v = idx.find(r.key());
-                    if (!v || *v == UINT32_MAX) continue;
-                    const auto w = where[*v];
-                    const bool same = (r.f <= r.r) == (w.second > 0);
-                    const int up = std::abs(w.second) - 1, rp = p + 1 - kWord;
-                    un[q] = w.first;
+                    const uint64_t at = idx.find(r.key());
+                    if (at == UniqueWords::kNone) continue;
+                    const bool same = (r.f <= r.r) == ((at & 1) == 0);
+                    const int up = static_cast<int>((at >> 1) & 0xffffffffu), rp = p + 1 - kWord;
+                    un[q] = static_cast<uint32_t>(at >> 33);
                     dir[q] = same ? 1 : -1;
                     left[q] = same ? up - rp : up - (len[q] - rp - kWord);
                     break;
@@ -211,7 +177,8 @@ Fragments fitFragments(const UnitigGraph& g, const Templates& T, int threads) {
         if (facing.size() <= bin) facing.resize(bin + 1, 0);
         facing[bin] += x.second;
     }
-    const size_t longest = longestFragmentBin(facing, parallelPairs);
+    size_t longest = longestFragmentBin(facing, parallelPairs);
+    if (mixture) longest = std::min(longest, lastFragmentBin(facing));
     F.maxInsert = static_cast<int>(8 * longest);
     // A fragment of length x is seen whole on a unitig of length s at s - x places, not at s.
     std::vector<double> weight(longest + 1, 0.0);
@@ -241,9 +208,11 @@ Fragments fitFragments(const UnitigGraph& g, const Templates& T, int threads) {
         for (const auto& x : h) F.bins.push_back({8 * x.first[0], 8 * x.first[1], 8 * x.first[2], x.second / w});
     }
     F.perDepth = static_cast<double>(T.total) / static_cast<double>(kmers);
+    F.readWords = static_cast<double>(kmers) / static_cast<double>(T.reads.size());
     std::map<int, double> byLen;
     for (const auto& b : F.bins) byLen[b.len] += b.p;
     double acc = 0;
+    F.byLength.assign(byLen.begin(), byLen.end());
     for (const auto& b : byLen) { acc += b.second; F.reach = b.first; if (acc >= 0.999) break; }
     return F;
 }
@@ -254,15 +223,36 @@ struct Label {
     std::vector<std::pair<uint64_t, int>> words;   // word, start on the copy's axis
     std::vector<uint32_t> local;                   // unitigs the word may legitimately sit in
     std::vector<int> at;                           // positions that survived
-    std::vector<char> dead;
 };
 struct Core {
     uint32_t u = 0;
     int first = 0;                 // label of entry 0; then the other entries, the exits, stray-exit, stray-entry
     int R = 0, K = 0;
     std::vector<double> counts, strayIn, strayOut;
+    std::vector<double> held, unit;   // per arm, entries first: templates that hold it, and what a genome of unit depth would give
+    std::vector<double> silent;    // of each cell: the chance that a copy going through it leaves no template
+    std::vector<double> tied;      // of each cell: templates that a copy of unit depth going through it would leave
 };
 struct Pseudo { int a = 0, b = 0; double depth = 0; uint32_t u = 0; int pos = 0; };
+// The arms, look after look: the words next to a core, then kWord words in a row time and again, up to the core at the other end. Only
+// neighbours can share a template, and it counts for the first of the two.
+struct Far {
+    std::unordered_map<uint32_t, std::vector<armdepth::Look>> looks;   // by unitig, from its first letter to its last
+    armdepth::Along along;
+    // The depth of a unitig over that of its templates: the contigs of the shorter words weigh in it. For an arm without a word of its own
+    // it is all there is.
+    double lift = 0, liftSpread = 0;                                   // middle of the difference, and its variance
+    bool lifted = false;
+};
+// The middle of the values, and how far they scatter about it (variance, from the middle distance: a few odd ones do not count).
+std::pair<double, double> middle(std::vector<double> x) {
+    if (x.empty()) return {0, 0};
+    auto half = [](std::vector<double>& v) { ::steady::sort(v.begin(), v.end()); return 0.5 * (v[(v.size() - 1) / 2] + v[v.size() / 2]); };
+    const double m = half(x);
+    for (double& v : x) v = std::fabs(v - m);
+    const double off = 1.4826 * half(x);
+    return {m, off * off};
+}
 
 // Sequence beyond the overlap, walking away from the core for as long as the path is the only one.
 std::string arm(const UnitigGraph& g, uint32_t core, const Link& l, size_t reach, std::vector<uint32_t>& nodes) {
@@ -286,7 +276,210 @@ std::string arm(const UnitigGraph& g, uint32_t core, const Link& l, size_t reach
     return s;
 }
 
+// The cores with two entries and two exits, put in line: a chain goes on where both arms of a core lead to the same end of
+// the next one. `turn[e]` says that arm 0 of the side is link 1 of the core's end; the chain enters by end `in`.
+struct Link2 { size_t core; int in; bool turnIn, turnOut; };
+struct Line { std::vector<Link2> sites; strainphase::Chain chain; };
+// `lostArms`: the depth of an arm is counted from the templates; without it, it is that of its unitig.
+std::vector<Line> linesOf(const UnitigGraph& g, const std::vector<Core>& cores, const std::vector<char>& asked, const Fragments& F, bool lostArms, const Far& far) {
+    constexpr size_t kLongest = 400;     // places asked together
+    std::unordered_map<uint32_t, size_t> coreOf;
+    for (size_t q = 0; q < cores.size(); ++q) if (asked[q]) coreOf[cores[q].u] = q;
+    // the core both arms of this end lead to, and the end they enter it by
+    auto next = [&](uint32_t u, int e, uint32_t& v, int& ve) {
+        const auto& L = g.nodes[u].ends[e];
+        uint32_t to[2]; int te[2];
+        for (size_t q = 0; q < 2; ++q) {
+            const auto& far = g.nodes[L[q].to].ends[1 - L[q].toEnd];
+            if (far.size() != 1) return false;
+            to[q] = far[0].to; te[q] = far[0].toEnd;
+        }
+        if (to[0] != to[1] || te[0] != te[1] || to[0] == u || !coreOf.count(to[0])) return false;
+        v = to[0]; ve = te[0];
+        return true;
+    };
+    // How deep the two arms of an end are, from the templates that hold a word no other arm has: whole reads, each counted once, and nothing
+    // but reads (the depth of a unitig has the weight of the carried contigs in it, which draws two genomes together).
+    // Where the next core sees the same arms, its count stands beside: on a long arm both see other words.
+    auto sideOf = [&](uint32_t u, int e, uint32_t first) {
+        strainphase::Side s;
+        const auto& L = g.nodes[u].ends[e];
+        uint32_t v = 0; int ve = 0;
+        const bool more = next(u, e, v, ve);
+        for (size_t q = 0; q < 2; ++q) {
+            const size_t i = L[0].to == first ? q : 1 - q;
+            const uint32_t to = L[i].to;
+            const auto ofUnitig = [&] { return strainphase::readsBehind(static_cast<double>(g.nodes[to].seq.size()) - g.k() + 1, F.readWords); };
+            if (!lostArms) {
+                s.depth[q] = g.nodes[to].coverage;
+                s.reads[q] = ofUnitig();
+                continue;
+            }
+            const auto it = far.looks.find(to);
+            armdepth::Depth d;
+            if (it != far.looks.end()) {                     // walked towards the core, and from there to the next one
+                std::vector<armdepth::Look> walk = it->second;
+                for (int way = 0; way < (more ? 2 : 1); ++way) {
+                    if (way == 1 || !L[i].toEnd) std::reverse(walk.begin(), walk.end());
+                    const armdepth::Depth one = armdepth::atEnd(walk, far.along);
+                    d = way ? armdepth::either(d, one) : one;
+                }
+            }
+            if (!(d.unit > 0) && far.lifted) {
+                const double deep = std::max(g.nodes[to].coverage - far.lift, 1 / ofUnitig());
+                d.unit = deep / (deep / ofUnitig() + far.liftSpread);
+                d.held = deep * d.unit;
+            }
+            s.depth[q] = d.unit > 0 ? d.held / d.unit : 0;
+            s.reads[q] = d.unit;
+        }
+        return s;
+    };
+    std::vector<Line> out;
+    std::vector<char> used(cores.size(), 0);
+    for (size_t start = 0; start < cores.size(); ++start) {
+        if (used[start] || !asked[start]) continue;
+        // back to the first core of the line (or once around a ring)
+        uint32_t u = cores[start].u, v = 0; int in = 0, ve = 0;
+        while (next(u, in, v, ve) && !used[coreOf[v]] && v != cores[start].u) { u = v; in = 1 - ve; }
+        Line line;
+        uint32_t first = g.nodes[u].ends[in][0].to;             // the arm that is number 0 of the current side
+        line.chain.sides.push_back(sideOf(u, in, first));
+        for (;;) {
+            const size_t q = coreOf[u];
+            used[q] = 1;
+            Link2 l{q, in, g.nodes[u].ends[in][0].to != first, false};
+            first = g.nodes[u].ends[1 - in][0].to;
+            line.sites.push_back(l);
+            line.chain.sides.push_back(sideOf(u, 1 - in, first));
+            // counts are entries (end 0) x exits (end 1): the same two sums from either direction
+            const std::vector<double>& c = cores[q].counts;
+            strainphase::Site s{c[0] + c[3], c[1] + c[2]};
+            const std::vector<double>& h = cores[q].silent;
+            s.unseen[0] = 0.5 * (h[1] + h[2]);                   // straight: a path too many goes crossed
+            s.unseen[1] = 0.5 * (h[0] + h[3]);
+            const std::vector<double>& t = cores[q].tied;
+            if (t.size() == 4) {                                 // an entry and an exit of one genome are as deep as both together say
+                const strainphase::Side &a = line.chain.sides[line.chain.sides.size() - 2], &b = line.chain.sides.back();
+                auto deep = [&](size_t i, size_t j) {            // cell of links i (end 0) and j (end 1)
+                    const size_t x = in ? j : i, y = in ? i : j;  // of the end the chain comes in by, and of the other
+                    const size_t p = l.turnIn ? 1 - x : x, r = g.nodes[u].ends[1 - in][y].to == first ? 0 : 1;
+                    const double unit = a.reads[p] + b.reads[r];
+                    return unit > 0 ? (a.depth[p] * a.reads[p] + b.depth[r] * b.reads[r]) / unit : 0.0;
+                };
+                s.expected[0] = deep(0, 0) * t[0] + deep(1, 1) * t[3];
+                s.expected[1] = deep(0, 1) * t[1] + deep(1, 0) * t[2];
+            }
+            if (l.turnIn) { std::swap(s.same, s.swapped); std::swap(s.unseen[0], s.unseen[1]); std::swap(s.expected[0], s.expected[1]); }
+            for (int e = 0; e < 2; ++e) for (const Link& a : g.nodes[u].ends[e]) s.forked += g.nodes[a.to].ends[1 - a.toEnd].size() > 1;
+            line.chain.sites.push_back(s);
+            if (line.sites.size() >= kLongest || !next(u, 1 - in, v, ve) || used[coreOf[v]]) break;
+            u = v; in = ve;
+        }
+        out.push_back(std::move(line));
+    }
+    return out;
+}
+
+// Two genomes that share k - 1 letters and no word of k leave no unitig there: their pieces meet in nothing but the overlap, every one with
+// every one. To this step it is a shared piece like any other, and many reads pass it. Returns how many are put in.
+size_t putBare(UnitigGraph& g) {
+    const size_t ov = static_cast<size_t>(g.k() - 1), n = g.nodes.size();
+    const auto same = [](std::vector<Link> a, std::vector<Link> b) {
+        const auto before = [](const Link& x, const Link& y) { return x.to != y.to ? x.to < y.to : x.toEnd < y.toEnd; };
+        ::steady::sort(a.begin(), a.end(), before);
+        ::steady::sort(b.begin(), b.end(), before);
+        return a == b;
+    };
+    size_t put = 0;
+    for (uint32_t u = 0; u < n; ++u) for (int e = 0; e < 2; ++e) {
+        if (g.nodes[u].deleted || g.nodes[u].ends[e].size() < 2) continue;
+        const std::vector<Link> out = g.nodes[u].ends[e], in = g.nodes[out[0].to].ends[out[0].toEnd];
+        if (in.size() < 2) continue;
+        bool all = true;
+        for (const Link& l : out) all = all && l.to < n && same(g.nodes[l.to].ends[l.toEnd], in);
+        for (const Link& l : in) all = all && l.to < n && same(g.nodes[l.to].ends[l.toEnd], out);
+        for (const Link& l : in) for (const Link& m : out) all = all && !(l == m);
+        if (!all) continue;
+        Unitig x;
+        const std::string s = e ? g.nodes[u].seq : flip(g.nodes[u].seq);
+        x.seq = s.substr(s.size() - ov);
+        for (const Link& l : in) x.coverage += g.nodes[l.to].coverage;
+        x.ends[0] = in;
+        x.ends[1] = out;
+        const uint32_t id = static_cast<uint32_t>(g.nodes.size());
+        g.nodes.push_back(std::move(x));
+        for (const Link& l : in) g.nodes[l.to].ends[l.toEnd] = {Link{id, 0}};
+        for (const Link& l : out) g.nodes[l.to].ends[l.toEnd] = {Link{id, 1}};
+        ++put;
+    }
+    return put;
+}
+// Those that nothing was decided about go out again. Returns how many.
+size_t takeBare(UnitigGraph& g) {
+    size_t left = 0;
+    for (uint32_t u = 0; u < g.nodes.size(); ++u) {
+        if (g.nodes[u].deleted || g.nodes[u].seq.size() >= static_cast<size_t>(g.k())) continue;
+        const std::vector<Link> in = g.nodes[u].ends[0], out = g.nodes[u].ends[1];
+        g.deleteNode(u);
+        for (const Link& a : in) for (const Link& b : out) {
+            g.nodes[a.to].ends[a.toEnd].push_back(b);
+            g.nodes[b.to].ends[b.toEnd].push_back(a);
+        }
+        ++left;
+    }
+    return left;
+}
+
+// The chain as stretches of letters that two genomes share, with the single letters between them (lost_arms.h, Stretch). False when its arms
+// differ in more than that somewhere: no misread letter makes such an arm. `sides`: the side of the chain each pair of arms stands at.
+bool singleLetters(const UnitigGraph& g, const std::vector<Core>& cores, const Line& line, lostarms::Stretch& out, std::vector<size_t>& sides) {
+    const size_t ov = static_cast<size_t>(g.k() - 1);
+    const auto lengthOf = [&](uint32_t u) { return static_cast<double>(g.nodes[u].seq.size() - ov); };
+    for (size_t j = 0; j <= line.sites.size(); ++j) {
+        const Link2& l = line.sites[j < line.sites.size() ? j : j - 1];
+        const uint32_t u = cores[l.core].u;
+        const std::vector<Link>& L = g.nodes[u].ends[j < line.sites.size() ? l.in : 1 - l.in];
+        std::string s[2];
+        for (size_t q = 0; q < 2; ++q) s[q] = g.oriented(L[q].to, UnitigGraph::enterOrient(L[q]));
+        size_t at = 0, n = 0;                                 // of an arm that ends early, as far as it goes
+        for (size_t p = ov; p < std::min(s[0].size(), s[1].size()) && n < 2; ++p) if (s[0][p] != s[1][p]) { if (!n) at = p; ++n; }
+        if (n != 1) return false;
+        lostarms::Arms a;
+        a.left = s[0].substr(at > lostarms::kAround ? at - lostarms::kAround : 0, std::min(at, lostarms::kAround));
+        size_t same = at + 1;
+        while (same < std::min({s[0].size(), s[1].size(), at + 1 + lostarms::kAround}) && s[0][same] == s[1][same]) ++same;
+        a.right = s[0].substr(at + 1, same - at - 1);
+        for (size_t q = 0; q < 2; ++q) a.letter[q] = s[q][at];
+        out.arms.push_back(std::move(a));
+        sides.push_back(j);
+        if (j < line.sites.size()) out.letters += lengthOf(u);
+        if (j > 0 && j < line.sites.size()) continue;
+        const auto &x = g.nodes[L[0].to].ends[1 - L[0].toEnd], &y = g.nodes[L[1].to].ends[1 - L[1].toEnd];      // the piece beyond the ends of the chain
+        if (x.size() == 1 && y.size() == 1 && x[0] == y[0] && x[0].to != u) out.letters += lengthOf(x[0].to);
+    }
+    return true;
+}
+
 }  // namespace
+
+bool comesBack(const UnitigGraph& g, uint32_t core, size_t reach) {
+    const size_t ov = static_cast<size_t>(g.k() - 1);
+    std::set<std::pair<size_t, uint64_t>> open;           // letters beyond the core, then node and direction: the shortest first
+    std::set<uint64_t> done;
+    for (const Link& l : g.nodes[core].ends[1]) open.insert({0, (static_cast<uint64_t>(l.to) << 1) | static_cast<uint64_t>(UnitigGraph::enterOrient(l))});
+    while (!open.empty()) {
+        const auto [far, at] = *open.begin();
+        open.erase(open.begin());
+        const uint32_t u = static_cast<uint32_t>(at >> 1);
+        if (u == core) return true;
+        if (!done.insert(at).second) continue;
+        const size_t next = far + g.nodes[u].seq.size() - ov;
+        if (next > reach) continue;
+        for (const Link& l : g.exits(u, static_cast<int>(at & 1))) open.insert({next, (static_cast<uint64_t>(l.to) << 1) | static_cast<uint64_t>(UnitigGraph::enterOrient(l))});
+    }
+    return false;
+}
 
 // Two-sided tail of a gamma-Poisson count with gamma shape r and mean m.
 static double countTail(double count, double r, double m) {
@@ -302,9 +495,35 @@ static double countTail(double count, double r, double m) {
     return std::min(1.0, 2.0 * std::min(upTo, std::max(0.0, 1.0 - below)));
 }
 
-// P(X >= n) for a Poisson mean.
-static double poissonTail(double n, double mean) {
+size_t rowReach(const std::vector<std::pair<int, double>>& lengths, double starts, double seen, double rho) {
+    if (!(seen > 0) || !(starts > 0) || lengths.empty()) return 0;
+    const double bar = 1.0 / (1.0 + wiring::Settings{}.lambda);
+    auto explains = [&](int apart) {
+        double m = 0;
+        for (const auto& l : lengths) if (l.first > apart) m += l.second * (l.first - apart);
+        m *= starts;
+        if (!(m > 0)) return false;
+        const double lq = std::log(m / (rho + m));
+        double lp = rho * std::log(rho / (rho + m)), below = 0;
+        for (long x = 0; x < std::lround(seen); ++x) {
+            below += std::exp(lp);
+            lp += std::log((static_cast<double>(x) + rho) / (static_cast<double>(x) + 1.0)) + lq;
+        }
+        return 1.0 - below >= bar;
+    };
+    if (!explains(0)) return 0;
+    int lo = 0, hi = lengths.back().first;               // it explains them at lo, never at hi
+    while (hi - lo > 1) { const int mid = lo + (hi - lo) / 2; (explains(mid) ? lo : hi) = mid; }
+    return static_cast<size_t>(lo);
+}
+
+// P(X >= n) for a Poisson mean. exp(-mean) is 0 from 745 on, and the sum then calls every count likely; `deep`: by logarithms, right for any mean.
+static double poissonTail(double n, double mean, bool deep) {
     double term = std::exp(-mean), below = 0;
+    if (deep && mean > 0) {
+        for (double i = 0; i < n; ++i) below += std::exp(i * std::log(mean) - mean - std::lgamma(i + 1));
+        return std::max(0.0, 1.0 - below);
+    }
     for (double i = 0; i < n; ++i) { below += term; term *= mean / (i + 1); }
     return std::max(0.0, 1.0 - below);
 }
@@ -332,6 +551,28 @@ size_t longestFragmentBin(const std::vector<uint64_t>& facing, const std::vector
     return 0;
 }
 
+size_t lastFragmentBin(const std::vector<uint64_t>& facing) {
+    double all = 0, sum = 0;
+    size_t top = 0, low = 0, high = 0;                          // the commonest length, and the tenth and the last tenth of all
+    for (size_t x = 0; x < facing.size(); ++x) { all += static_cast<double>(facing[x]); if (facing[x] > facing[top]) top = x; }
+    for (size_t x = 0; x < facing.size(); ++x) {
+        if (sum < 0.1 * all) low = x;
+        if (sum < 0.9 * all) high = x;
+        sum += static_cast<double>(facing[x]);
+    }
+    const size_t wide = std::max<size_t>(1, high - low);
+    double beyond = 0;
+    for (size_t x = top; x < facing.size(); ++x) beyond += static_cast<double>(facing[x]);
+    for (size_t x = top; x + wide < facing.size(); ++x) {
+        double here = 0;
+        for (size_t y = x; y < x + wide; ++y) here += static_cast<double>(facing[y]);
+        const double left = beyond;                              // from x on
+        beyond -= static_cast<double>(facing[x]);
+        if (here * static_cast<double>(facing.size() - x - wide) <= (left - here) * static_cast<double>(wide)) return x;
+    }
+    return facing.empty() ? 0 : facing.size() - 1;
+}
+
 Contrary contradictions(const Evidence& e, const std::vector<std::pair<int, int>>& pairs) {
     Contrary c;
     for (int i = 0; i < e.entries; ++i) for (int j = 0; j < e.exits; ++j) {
@@ -351,14 +592,18 @@ double strayRate(const Contrary& others, const Calibration& c) {
 }
 
 bool hidesThinPath(const Evidence& e, const std::vector<std::pair<int, int>>& pairs, double rate) {
+    const bool deep = env::on("TESSERACT_DEEP_THIN_PATH", false);
     std::vector<double> row(static_cast<size_t>(e.entries), 0.0), col(static_cast<size_t>(e.exits), 0.0);
     for (const auto& p : pairs)
         row[static_cast<size_t>(p.first)] = col[static_cast<size_t>(p.second)] = e.counts[static_cast<size_t>(p.first * e.exits + p.second)];
     for (int i = 0; i < e.entries; ++i) for (int j = 0; j < e.exits; ++j) {
         if (std::find(pairs.begin(), pairs.end(), std::make_pair(i, j)) != pairs.end()) continue;
         // a chimera of either pair can fall here
-        const double carried = row[static_cast<size_t>(i)] + col[static_cast<size_t>(j)];
-        if (carried > 0 && poissonTail(e.counts[static_cast<size_t>(i * e.exits + j)], rate * carried) < 0.05) return true;
+        const double carried = row[static_cast<size_t>(i)] + col[static_cast<size_t>(j)], seen = e.counts[static_cast<size_t>(i * e.exits + j)];
+        if (carried <= 0 || !(poissonTail(seen, rate * carried, deep) < 0.05)) continue;
+        if (deep && !(poissonTail(seen, rate * carried, false) < 0.05))
+            fired::add(fired::DeepThinPath, 1, "seen=" + std::to_string(std::lround(seen)) + " carried=" + std::to_string(std::lround(carried)) + " strays_expected=" + std::to_string(rate * carried));
+        return true;
     }
     return false;
 }
@@ -522,15 +767,28 @@ void splitCore(UnitigGraph& g, uint32_t u, const std::vector<std::pair<int, int>
     if (U.ends[0].empty() && U.ends[1].empty()) U.deleted = true;
 }
 
-Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, bool trace) {
+Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, bool trace, bool phase,
+          std::vector<dsingle::Junction>* blanks, double letterError, bool lostArms) {
     Stats st;
+    lostArms = lostArms && phase;
     const Templates T(reads);
     if (T.total == 0 || g.k() < kWord) return st;
-    const Fragments F = fitFragments(g, T, threads);
+    const Fragments F = fitFragments(g, T, threads, lostArms);
     if (F.bins.empty()) return st;
     const size_t reach = static_cast<size_t>(F.reach);
     st.maxInsert = F.maxInsert;
+    // Letters that only the thinner of two genomes has, back into the graph: a piece that holds the deeper one's is not shared.
+    lostarms::Stats lost;
+    const double proven = wiring::Settings{}.lambda / (1.0 + wiring::Settings{}.lambda);
+    if (lostArms && act) lost = lostarms::putBack(g, reads, threads, letterError, proven, trace);
+    // 1: stretches of k - 1 letters are shared pieces, too
+    const long long longer = phase && act ? env::integer("TESSERACT_STRAIN_CHAIN", 0) : 0;
+    if (longer & 1) st.bare = putBare(g);
     Contrary known;                      // over the cores of the first round and those split later
+    strainphase::Model model;            // learned while every place is still there: later only the hard ones are left
+    Far far;
+    std::unordered_set<std::string> unproven;                // thin arms of chains that may be one genome with misread letters
+    const auto oneWay = [](const std::string& s) { std::string t = flip(s); return std::min(s, t); };
 
     for (;;) {
         ++st.rounds;
@@ -549,7 +807,13 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
             c.u = u;
             c.R = static_cast<int>(U.ends[0].size());
             c.K = static_cast<int>(U.ends[1].size());
-            c.first = static_cast<int>(labels.size());
+            cores.push_back(std::move(c));
+        }
+        std::vector<std::vector<Label>> labelsOf(cores.size());
+        shareOut(cores.size(), threads, [&](size_t at) {
+            const uint32_t u = cores[at].u;
+            const Unitig& U = g.nodes[u];
+            std::vector<Label>& mine = labelsOf[at];
             const int Lc = static_cast<int>(U.seq.size());
             std::set<uint64_t> own;
             words(U.seq, [&](uint64_t w, int) { own.insert(w); });
@@ -558,9 +822,9 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
                 const std::string core = e == 1 ? U.seq : flip(U.seq);
                 const std::string edge = core.substr(core.size() - kEdge);
                 for (const Link& l : U.ends[e]) {
-                    const int id = static_cast<int>(labels.size());
-                    labels.emplace_back();
-                    Label& L = labels.back();
+                    const int id = static_cast<int>(mine.size());
+                    mine.emplace_back();
+                    Label& L = mine.back();
                     std::vector<uint32_t> nodes;
                     const std::string s = edge + arm(g, u, l, reach, nodes);
                     std::set<uint32_t> loc(nodes.begin(), nodes.end());
@@ -574,24 +838,27 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
                     });
                 }
             }
-            for (int q = c.first; q < static_cast<int>(labels.size()); ++q) {
-                auto& w = labels[static_cast<size_t>(q)].words;
+            for (Label& L : mine) {
+                auto& w = L.words;
                 w.erase(std::remove_if(w.begin(), w.end(), [&](const auto& x) { return holder[x.first] < 0; }), w.end());
             }
             // The words of a copy the graph has no arm for: the core's last 30 bases and another base.
             for (int e = 1; e >= 0; --e) {
                 const std::string core = e == 1 ? U.seq : flip(U.seq);
-                labels.emplace_back();
+                mine.emplace_back();
                 for (const char b : {'A', 'C', 'G', 'T'}) {
                     bool known = false;
                     for (const Link& l : U.ends[e])
                         known = known || g.oriented(l.to, UnitigGraph::enterOrient(l))[static_cast<size_t>(g.k() - 1)] == b;
                     if (!known) words(core.substr(core.size() - kEdge) + b, [&](uint64_t w, int) {
-                        if (!own.count(w)) labels.back().words.push_back({w, e == 1 ? Lc - kEdge : -1});
+                        if (!own.count(w)) mine.back().words.push_back({w, e == 1 ? Lc - kEdge : -1});
                     });
                 }
             }
-            cores.push_back(std::move(c));
+        });
+        for (size_t q = 0; q < cores.size(); ++q) {
+            cores[q].first = static_cast<int>(labels.size());
+            for (Label& L : labelsOf[q]) labels.push_back(std::move(L));
         }
         if (st.rounds == 1) { st.cores = cores.size(); st.loops = loops; }
         if (cores.empty()) break;
@@ -615,6 +882,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
             const size_t want = std::max<size_t>(400, 4 * shapes.size());
             const size_t stride = std::max<size_t>(2 * reach + kLong / 2, bases / want);
             size_t next = 0;
+            std::vector<std::pair<int, int>> window;   // of each new label: first word, words
             for (uint32_t u = 0; !shapes.empty() && u < g.nodes.size(); ++u) {
                 const Unitig& U = g.nodes[u];
                 if (U.deleted || U.seq.size() < kLong) continue;
@@ -626,50 +894,100 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
                     Pseudo p;
                     p.u = u; p.pos = a1; p.depth = U.coverage;
                     for (int side = 0; side < 2; ++side) {
-                        const int from = side ? b0 : a1 - s.na, cnt = side ? s.nb : s.na;
-                        (side ? p.b : p.a) = static_cast<int>(labels.size());
-                        labels.emplace_back();
-                        labels.back().local = {u};
-                        words(U.seq.substr(static_cast<size_t>(from), static_cast<size_t>(cnt + kWord - 1)),
-                              [&](uint64_t w, int q) { labels.back().words.push_back({w, from + q}); });
+                        (side ? p.b : p.a) = static_cast<int>(realLabels + window.size());
+                        window.push_back(side ? std::make_pair(b0, s.nb) : std::make_pair(a1 - s.na, s.na));
                     }
                     pseudo.push_back(p);
                 }
             }
-        }
-
-        // word -> the labels that hold it
-        size_t total = 0;
-        for (const Label& L : labels) total += L.words.size();
-        WordMap table(total + 1);
-        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> held;   // (label, index in its words)
-        for (uint32_t q = 0; q < labels.size(); ++q) {
-            labels[q].dead.assign(labels[q].words.size(), 0);
-            for (uint32_t w = 0; w < labels[q].words.size(); ++w) {
-                bool fresh = false;
-                uint32_t& v = table.at(labels[q].words[w].first, &fresh);
-                if (fresh) { v = static_cast<uint32_t>(held.size()); held.emplace_back(); }
-                held[v].push_back({q, w});
-            }
-        }
-        // A word that also occurs away from its label's own place in the graph proves nothing.
-        for (uint32_t u = 0; u < g.nodes.size(); ++u) {
-            if (g.nodes[u].deleted) continue;
-            words(g.nodes[u].seq, [&](uint64_t w, int) {
-                const uint32_t* v = table.find(w);
-                if (!v) return;
-                for (const auto& h : held[*v]) {
-                    Label& L = labels[h.first];
-                    if (!std::binary_search(L.local.begin(), L.local.end(), u)) L.dead[h.second] = 1;
-                }
+            labels.resize(realLabels + window.size());
+            shareOut(window.size(), threads, [&](size_t q) {
+                const auto [from, count] = window[q];
+                const uint32_t u = pseudo[q / 2].u;
+                Label& L = labels[realLabels + q];
+                L.local = {u};
+                words(g.nodes[u].seq.substr(static_cast<size_t>(from), static_cast<size_t>(count + kWord - 1)),
+                      [&, from = from](uint64_t w, int at) { L.words.push_back({w, from + at}); });
             });
         }
-        for (auto& h : held)
-            h.erase(std::remove_if(h.begin(), h.end(), [&](const auto& x) { return labels[x.first].dead[x.second] != 0; }), h.end());
-        for (Label& L : labels) {
-            for (size_t w = 0; w < L.words.size(); ++w) if (!L.dead[w]) L.at.push_back(L.words[w].second);
-            ::steady::sort(L.at.begin(), L.at.end());
+
+        // The arms from one end to the other: how deep the genome is further out says what the ends are, too.
+        struct Near { uint32_t core = 0; int end = 0; uint8_t toEnd = 0; };
+        const uint32_t none = UINT32_MAX;
+        std::map<uint32_t, std::array<uint32_t, 2>> nearOf;            // arm -> the labels at its first and at its last letter
+        std::vector<Near> nearAt(lostArms ? realLabels : 0);
+        std::vector<std::pair<uint32_t, std::vector<uint32_t>>> rows;  // arm, its labels from the first letter to the last
+        std::vector<uint32_t> after(labels.size(), none);              // the next label on the same arm
+        const size_t farFirst = labels.size();
+        std::vector<std::pair<uint32_t, int>> looksAt;                 // unitig, first word
+        if (lostArms) {
+            for (size_t q = 0; q < cores.size(); ++q) for (int e = 0; e < 2; ++e) {
+                const auto& L = g.nodes[cores[q].u].ends[e];
+                for (size_t i = 0; i < L.size(); ++i) {
+                    const uint32_t id = static_cast<uint32_t>(cores[q].first + (e ? cores[q].R : 0)) + static_cast<uint32_t>(i);
+                    nearAt[id] = {static_cast<uint32_t>(q), e, static_cast<uint8_t>(L[i].toEnd)};
+                    auto& ends = nearOf.emplace(L[i].to, std::array<uint32_t, 2>{none, none}).first->second;
+                    if (ends[L[i].toEnd] == none) ends[L[i].toEnd] = id;
+                }
+            }
+            const int far = static_cast<int>(reach), label = g.k() - 1 + far;    // no template sees places further apart; letters under a label at a core
+            for (const auto& [v, ends] : nearOf) {
+                const int size = static_cast<int>(g.nodes[v].seq.size());
+                rows.push_back({v, {}});
+                std::vector<uint32_t>& row = rows.back().second;
+                if (ends[0] != none) row.push_back(ends[0]);
+                int before = -2 * far, last = ends[0] != none ? std::min(size, label) - kWord : -far;   // last words of the two labels before
+                const int stop = ends[1] != none ? std::max(0, size - label) : size + far;              // first word of the label at the other core
+                for (;;) {
+                    const int x = std::max({0, before + far, last + 1}), end = x + kWord - 1;
+                    if (end + kWord > size || end >= stop || stop < last + far) break;
+                    row.push_back(static_cast<uint32_t>(farFirst + looksAt.size()));
+                    looksAt.push_back({v, x});
+                    before = last;
+                    last = end;
+                }
+                if (ends[1] != none) row.push_back(ends[1]);
+            }
+            labels.resize(farFirst + looksAt.size());
+            after.resize(labels.size(), none);
+            for (const auto& r : rows) for (size_t j = 1; j < r.second.size(); ++j) after[r.second[j - 1]] = r.second[j];
+            shareOut(looksAt.size(), threads, [&](size_t q) {
+                const auto [v, x] = looksAt[q];
+                Label& L = labels[farFirst + q];
+                L.local = {v};
+                words(g.nodes[v].seq.substr(static_cast<size_t>(x), 2 * kWord - 1), [&, x = x](uint64_t w, int p) { L.words.push_back({w, x + p}); });
+            });
         }
+
+        // word -> the labels that hold it, and which of their words it is
+        using Holders = ValuesOf<uint64_t, std::pair<uint32_t, uint32_t>>;
+        std::vector<size_t> firstWord(labels.size() + 1, 0);
+        for (size_t q = 0; q < labels.size(); ++q) firstWord[q + 1] = firstWord[q] + labels[q].words.size();
+        const size_t total = firstWord.back();
+        std::vector<std::atomic<uint8_t>> dead(total);
+        for (auto& x : dead) x.store(0, std::memory_order_relaxed);
+        auto living = [&](auto&& give) {
+            for (size_t q = 0; q < labels.size(); ++q)
+                for (size_t w = 0; w < labels[q].words.size(); ++w)
+                    if (!dead[firstWord[q] + w]) give(labels[q].words[w].first, {static_cast<uint32_t>(q), static_cast<uint32_t>(w)});
+        };
+        Holders held(total, threads, living);
+        // A word that also occurs away from its label's own place in the graph proves nothing.
+        eachUnitig(g, threads, [&](uint32_t u) {
+            words(g.nodes[u].seq, [&](uint64_t w, int) {
+                held.each(w, [&](const std::pair<uint32_t, uint32_t>& h) {
+                    const Label& L = labels[h.first];
+                    if (!std::binary_search(L.local.begin(), L.local.end(), u)) dead[firstWord[h.first] + h.second].store(1, std::memory_order_relaxed);
+                });
+            });
+        });
+        held = Holders();
+        held = Holders(total, threads, living);
+        shareOut(labels.size(), threads, [&](size_t q) {
+            Label& L = labels[q];
+            for (size_t w = 0; w < L.words.size(); ++w) if (!dead[firstWord[q] + w]) L.at.push_back(L.words[w].second);
+            ::steady::sort(L.at.begin(), L.at.end());
+        });
 
         // One pass over the templates.
         std::vector<int> groupOf(labels.size(), -1);   // core, or cores.size() + pseudo-core
@@ -683,28 +1001,36 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
         for (size_t p = 0; p < pseudo.size(); ++p)
             groupOf[static_cast<size_t>(pseudo[p].a)] = groupOf[static_cast<size_t>(pseudo[p].b)] = static_cast<int>(cores.size() + p);
         std::vector<Control> controls(pseudo.size());
-        struct Local { std::unordered_map<uint64_t, uint32_t> pair; std::vector<uint32_t> stray; };
+        struct Local { std::unordered_map<uint64_t, uint32_t> pair; std::vector<uint32_t> stray, held, shared; };   // shared: with the label after it
         std::vector<Local> loc(static_cast<size_t>(std::max(1, threads)));
         parallel(T.total, threads, [&](size_t tid, size_t lo, size_t hi) {
             Local& L = loc[tid];
             L.stray.assign(pseudo.size(), 0);
+            if (lostArms) { L.held.assign(labels.size(), 0); L.shared.assign(labels.size(), 0); }
             std::vector<std::pair<uint32_t, int>> hits;
+            std::vector<uint64_t> keys;
             for (size_t t = lo; t < hi; ++t) {
                 hits.clear();
+                keys.clear();
                 size_t rd[2];
                 const int np = T.parts(t, rd);
                 for (int q = 0; q < np; ++q) {
                     Roller r;
                     const uint32_t len = reads.length(rd[q]);
                     for (uint32_t p = 0; p < len; ++p) {
-                        if (!r.push(reads.baseAt(rd[q], p))) continue;
-                        const uint32_t* v = table.find(r.key());
-                        if (!v) continue;
-                        for (const auto& h : held[*v]) {
-                            auto it = std::find_if(hits.begin(), hits.end(), [&](const auto& x) { return x.first == h.first; });
-                            if (it == hits.end()) hits.push_back({h.first, 1}); else ++it->second;
-                        }
+                        if (r.push(reads.baseAt(rd[q], p))) keys.push_back(r.key());
                     }
+                }
+                held.eachOf(keys, [&](const std::pair<uint32_t, uint32_t>& h) {
+                    auto it = std::find_if(hits.begin(), hits.end(), [&](const auto& x) { return x.first == h.first; });
+                    if (it == hits.end()) hits.push_back({h.first, 1}); else ++it->second;
+                });
+                if (lostArms) {
+                    for (const auto& h : hits) if (h.second >= kMinHits) {
+                        ++L.held[h.first];
+                        if (after[h.first] != none) for (const auto& n : hits) L.shared[h.first] += n.first == after[h.first] && n.second >= kMinHits;
+                    }
+                    hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const auto& h) { return h.first >= farFirst; }), hits.end());
                 }
                 if (hits.size() < 2) continue;
                 ::steady::sort(hits.begin(), hits.end());
@@ -732,6 +1058,71 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
             for (const auto& x : L.pair) pair[x.first] += x.second;
             for (size_t p = 0; p < pseudo.size(); ++p) controls[p].stray += L.stray[p];
         }
+        if (lostArms) shareOut(cores.size(), threads, [&](size_t q) {
+            Core& C = cores[q];
+            for (int i = 0; i < C.R + C.K; ++i) {
+                const size_t l = static_cast<size_t>(C.first + i);
+                double n = 0;
+                for (const Local& L : loc) n += L.held.empty() ? 0 : L.held[l];
+                C.held.push_back(n);
+                C.unit.push_back(F.expect(labels[l].at, labels[l].at, 0));
+            }
+        });
+        far.looks.clear();
+        if (lostArms) {
+            auto sum = [&](const std::vector<uint32_t> Local::*of, uint32_t l) { double n = 0; for (const Local& L : loc) n += (L.*of).empty() ? 0 : (L.*of)[l]; return n; };
+            std::vector<std::vector<armdepth::Look>> arms(rows.size());
+            shareOut(rows.size(), threads, [&](size_t r) {
+                const auto& [v, row] = rows[r];
+                const int size = static_cast<int>(g.nodes[v].seq.size());
+                std::vector<int> at, old;                              // places of the words on the arm
+                for (size_t j = 0; j < row.size(); ++j) {
+                    old.swap(at);
+                    at = labels[row[j]].at;
+                    if (row[j] < farFirst) {
+                        const Near& N = nearAt[row[j]];
+                        const int Lc = static_cast<int>(g.nodes[cores[N.core].u].seq.size());
+                        for (int& x : at) {
+                            const int o = g.k() - 1 - kEdge + (N.end ? x - Lc + kEdge : -x - 1);     // away from the core
+                            x = N.toEnd ? size - kWord - o : o;
+                        }
+                        ::steady::sort(at.begin(), at.end());
+                    }
+                    if (at.empty()) continue;
+                    armdepth::Look l{0.5 * (at.front() + at.back()), sum(&Local::held, row[j]), F.expect(at, at, 0)};
+                    if (j > 0 && !old.empty()) {
+                        l.held -= sum(&Local::shared, row[j - 1]);
+                        l.unit -= F.expect(old, at);
+                        if (at.front() <= old.back() && !arms[r].empty()) {                              // the labels of two cores over one short arm
+                            arms[r].back().held += l.held;
+                            arms[r].back().unit += std::max(0.0, l.unit);
+                            continue;
+                        }
+                    }
+                    if (l.unit > 0) arms[r].push_back(l);
+                }
+            });
+            if (st.rounds == 1) {
+                far.along = armdepth::learn(arms, threads);
+                std::fprintf(stderr, "[arm-depth] arms=%zu looks=%zu learned: spread=%.2e drift=%.2e breaks=%.2e\n", arms.size(), far.along.looks, far.along.spread, far.along.drift, far.along.breaks);
+            }
+            for (size_t r = 0; r < rows.size(); ++r) {
+                if (trace && st.rounds == 1) for (const armdepth::Look& l : arms[r])
+                    std::fprintf(stderr, "[arm-look] unitig=%u len=%zu depth=%.2f at=%.0f held=%.0f unit=%.4f\n", rows[r].first, g.nodes[rows[r].first].seq.size(), g.nodes[rows[r].first].coverage, l.at, l.held, l.unit);
+                far.looks.emplace(rows[r].first, std::move(arms[r]));
+            }
+        }
+        if (lostArms && st.rounds == 1) {
+            std::vector<double> over;
+            for (const Core& C : cores) for (int i = 0; i < C.R + C.K; ++i) {
+                const size_t a = static_cast<size_t>(i);
+                const uint32_t to = i < C.R ? g.nodes[C.u].ends[0][a].to : g.nodes[C.u].ends[1][a - static_cast<size_t>(C.R)].to;
+                if (C.unit[a] > 0) over.push_back(g.nodes[to].coverage - C.held[a] / C.unit[a]);
+            }
+            far.lifted = !over.empty();
+            std::tie(far.lift, far.liftSpread) = middle(std::move(over));
+            std::fprintf(stderr, "[arm-depth] unitigs over templates: %.2f, variance %.2f reach=%zu\n", far.lift, far.liftSpread, reach);
+        }
         auto both = [&](int a, int b) {
             const auto it = pair.find((static_cast<uint64_t>(std::min(a, b)) << 32) | static_cast<uint64_t>(std::max(a, b)));
             return it == pair.end() ? 0.0 : static_cast<double>(it->second);
@@ -742,6 +1133,21 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
                 controls[p].expected = pseudo[p].depth * F.expect(labels[static_cast<size_t>(pseudo[p].a)].at, labels[static_cast<size_t>(pseudo[p].b)].at);
             }
         });
+        // The same rate for depths that are counted in templates.
+        double tieRate = 0;
+        if (lostArms) {
+            std::vector<double> want(pseudo.size(), 0);
+            shareOut(pseudo.size(), threads, [&](size_t p) {
+                const size_t a = static_cast<size_t>(pseudo[p].a), b = static_cast<size_t>(pseudo[p].b);
+                const double unit = F.expect(labels[a].at, labels[a].at, 0) + F.expect(labels[b].at, labels[b].at, 0);
+                double n = 0;
+                for (const Local& L : loc) n += L.held.empty() ? 0 : L.held[a] + L.held[b];
+                if (unit > 0) want[p] = n / unit * F.expect(labels[a].at, labels[b].at);
+            });
+            double seen = 0, all = 0;
+            for (size_t p = 0; p < pseudo.size(); ++p) if (want[p] > 0) { seen += controls[p].observed; all += want[p]; }
+            if (all > 0) tieRate = seen / all;
+        }
         // windows that expect less than one template say nothing about the spread of the rate
         controls.erase(std::remove_if(controls.begin(), controls.end(), [](const Control& c) { return c.expected < 1.0; }), controls.end());
         const Calibration cal = calibrate(controls);
@@ -753,7 +1159,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
         std::vector<Evidence> ev(cores.size());
         parallel(cores.size(), threads, [&](size_t, size_t lo, size_t hi) {
             for (size_t q = lo; q < hi; ++q) {
-                const Core& C = cores[q];
+                Core& C = cores[q];
                 const Unitig& U = g.nodes[C.u];
                 Evidence& E = ev[q];
                 E.entries = C.R; E.exits = C.K;
@@ -763,7 +1169,9 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
                 const std::vector<int> pastExit{static_cast<int>(U.seq.size()) - kEdge}, beforeEntry{-1};
                 for (int i = 0; i < C.R; ++i) for (int j = 0; j < C.K; ++j) {
                     E.counts.push_back(both(C.first + i, C.first + C.R + j));
-                    E.expected.push_back(std::min(depth(0, i), depth(1, j)) * F.expect(at(C.first + i), at(C.first + C.R + j)));
+                    const double unit = F.expect(at(C.first + i), at(C.first + C.R + j));
+                    E.expected.push_back(std::min(depth(0, i), depth(1, j)) * unit);
+                    if (tieRate > 0) C.tied.push_back(tieRate * unit);
                 }
                 for (int i = 0; i < C.R; ++i) {
                     E.strayEntry.push_back(both(C.first + i, outStray));
@@ -804,6 +1212,127 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
         }
         st.thin = std::max(st.thin, thin);
 
+        // What one core's templates leave open, its whole chain may settle: every place with the depths of both genomes.
+        std::vector<char> byChain(cores.size(), 0);
+        std::vector<Line> lines;
+        std::vector<strainphase::Chain> chains;
+        std::vector<char> oneGenome;                         // chains that nothing may be said about
+        std::set<uint32_t> misread;                          // arms that are no genome's
+        const double sureEnough = wiring::Settings{}.lambda / (1.0 + wiring::Settings{}.lambda);
+        // From where on two genomes are led through a place. That a chain is one misread genome stays at `sureEnough`: arms are taken away there.
+        const double bar = static_cast<double>(env::integer("TESSERACT_STRAIN_BAR", static_cast<long long>(wiring::Settings{}.lambda)));
+        const double pairedFrom = bar / (1.0 + bar);
+        auto pairsOf = [](const Link2& l, bool swapped) { return swapped != l.turnIn ? Pairs2{{0, 1}, {1, 0}} : Pairs2{{0, 0}, {1, 1}}; };
+        // the places `from` .. `to` of a chain as one line of the log, `len` letters from the first shared piece to the last
+        auto tell = [&](const char* round, size_t c, size_t from, size_t to, size_t len, const strainphase::Verdict& v, const std::string& note) {
+            const Link2 &l = lines[c].sites[from], &e = lines[c].sites[to];
+            const Unitig &U = g.nodes[cores[l.core].u], &V = g.nodes[cores[e.core].u];
+            const auto &a = chains[c].sides[from], &b = chains[c].sides[to + 1];
+            const Link x[2] = {U.ends[l.in][l.turnIn ? 1 : 0], U.ends[l.in][l.turnIn ? 0 : 1]}, y[2] = {V.ends[1 - e.in][0], V.ends[1 - e.in][1]};
+            auto word = [&](const Link& w) { return g.oriented(w.to, UnitigGraph::enterOrient(w)).substr(0, static_cast<size_t>(g.k())); };
+            auto far = [&](const Link& w) { return g.nodes[w.to].ends[1 - w.toEnd].size(); };
+            std::fprintf(stderr, "[strain-phase] round=%s chain=%zu/%zu place=%zu unitig=%u len=%zu depth=%.1f arms=%.1f/%.1f:%.1f/%.1f reads=%.1f/%.1f:%.1f/%.1f "
+                                 "far=%zu/%zu:%zu/%zu ids=%u/%u:%u/%u unseen=%.2f/%.2f ties=%.0f:%.0f same=%.4f swapped=%.4f mixed=%.4f was=%s a0=%s a1=%s b0=%s b1=%s\n",
+                         round, c, lines[c].sites.size(), from, cores[l.core].u, len, U.coverage, a.depth[0], a.depth[1], b.depth[0], b.depth[1],
+                         a.reads[0], a.reads[1], b.reads[0], b.reads[1], far(x[0]), far(x[1]), far(y[0]), far(y[1]),
+                         x[0].to, x[1].to, y[0].to, y[1].to, chains[c].sites[from].unseen[0], chains[c].sites[from].unseen[1],
+                         chains[c].sites[from].same, chains[c].sites[from].swapped, v.same, v.swapped, v.mixed, note.c_str(),
+                         flip(word(x[0])).c_str(), flip(word(x[1])).c_str(), word(y[0]).c_str(), word(y[1]).c_str());
+        };
+        if (phase) {
+            for (size_t q = 0; q < cores.size(); ++q) {
+                cores[q].counts = ev[q].counts;
+                cores[q].silent.clear();
+                for (double x : ev[q].expected) cores[q].silent.push_back(std::pow(1 + cal.rate.value() * x / cal.rho.value(), -cal.rho.value()));
+            }
+            std::vector<char> asked(cores.size(), 0);
+            shareOut(cores.size(), threads, [&](size_t q) {
+                if (cores[q].R != 2 || cores[q].K != 2) return;
+                const auto& n = ev[q].counts;
+                const Unitig& U = g.nodes[cores[q].u];
+                double depth = 0;
+                for (int e = 0; e < 2; ++e) for (const Link& l : U.ends[e]) depth = std::max(depth, g.nodes[l.to].coverage);
+                // the templates that would decide: could fragments over two copies in a row have left them?
+                const double seen = n[0] + n[3] >= n[1] + n[2] ? std::max(n[0], n[3]) : std::max(n[1], n[2]);
+                const size_t apart = rowReach(F.byLength, cal.rate.value() * depth * F.perDepth, seen, cal.rho.value());
+                const size_t both = 2 * U.seq.size() - static_cast<size_t>(g.k() - 1);   // the two copies themselves
+                asked[q] = apart < both || !comesBack(g, cores[q].u, apart - both);
+            });
+            lines = linesOf(g, cores, asked, F, lostArms, far);
+            size_t inRow = 0;
+            for (size_t q = 0; q < cores.size(); ++q) inRow += cores[q].R == 2 && cores[q].K == 2 && !asked[q];
+            if (st.rounds == 1) st.inRow = inRow;
+            for (const Line& l : lines) chains.push_back(l.chain);
+            oneGenome.assign(lines.size(), 0);
+            const auto armOf = [&](const Line& l, size_t j, size_t q) {
+                const Link2& s = l.sites[j < l.sites.size() ? j : j - 1];
+                return g.nodes[cores[s.core].u].ends[j < l.sites.size() ? s.in : 1 - s.in][q].to;
+            };
+            if (lostArms && act && st.rounds == 1) {
+                std::vector<lostarms::Stretch> stretches;
+                std::vector<std::pair<size_t, std::vector<size_t>>> where;       // line, and the sides of its arms
+                for (size_t c = 0; c < lines.size(); ++c) {
+                    lostarms::Stretch x;
+                    std::vector<size_t> sides;
+                    if (!singleLetters(g, cores, lines[c], x, sides)) continue;
+                    stretches.push_back(std::move(x));
+                    where.push_back({c, std::move(sides)});
+                }
+                lostarms::listen(stretches, reads, threads);
+                lostarms::Rates learned = lost.rates;               // learned further here; the letters are judged by their own
+                lostarms::weigh(stretches, learned);
+                size_t open = 0;
+                for (size_t x = 0; x < stretches.size(); ++x) {
+                    const lostarms::Stretch& S = stretches[x];
+                    const bool gone = S.second <= 1 - sureEnough;
+                    oneGenome[where[x].first] = S.second < sureEnough;
+                    if (oneGenome[where[x].first]) ++(gone ? st.oneGenome : open);
+                    for (size_t i = 0; i < S.arms.size(); ++i) {
+                        const auto& n = S.arms[i].said;
+                        const size_t q = n[0][0] + n[0][1] < n[1][0] + n[1][1] ? 0 : 1;
+                        const uint32_t thin = armOf(lines[where[x].first], where[x].second[i], q), deep = armOf(lines[where[x].first], where[x].second[i], 1 - q);
+                        if (trace) std::fprintf(stderr, "[one-genome] chain=%zu places=%zu letters=%.0f second=%.5f arm=%u len=%zu depth=%.1f letter=%s[%c/%c]%s templates=%u+%u:%u+%u\n", where[x].first, S.arms.size(), S.letters, S.second, thin,
+                                                g.nodes[thin].seq.size(), g.nodes[thin].coverage, S.arms[i].left.c_str(), S.arms[i].letter[q], S.arms[i].letter[1 - q], S.arms[i].right.c_str(), n[q][0], n[q][1], n[1 - q][0], n[1 - q][1]);
+                        if (S.second >= sureEnough) continue;
+                        // a misread arm goes nowhere that the other one does not go
+                        bool alike = g.nodes[thin].seq.size() <= g.nodes[deep].seq.size();
+                        for (int e = 0; e < 2; ++e) for (const Link& l : g.nodes[thin].ends[e]) {
+                            bool there = false;
+                            for (int d = 0; d < 2; ++d) for (const Link& m : g.nodes[deep].ends[d]) there = there || m == l;
+                            alike = alike && there;
+                        }
+                        if (gone && alike) misread.insert(thin); else unproven.insert(oneWay(g.nodes[thin].seq));
+                    }
+                }
+                std::fprintf(stderr, "[one-genome] chains of single letters=%zu misread=%zu unproven=%zu learned: strand=%.2e between=%.2e held=%.3f\n", stretches.size(), st.oneGenome, open,
+                             learned.strand, learned.between, learned.held);
+            } else if (!unproven.empty()) {
+                for (size_t c = 0; c < lines.size(); ++c) for (size_t j = 0; j <= lines[c].sites.size(); ++j) for (size_t q = 0; q < 2; ++q)
+                    if (unproven.count(oneWay(g.nodes[armOf(lines[c], j, q)].seq))) oneGenome[c] = 1;
+            }
+            if (st.rounds == 1) model = strainphase::learn(chains, threads, cal.rho.value(), env::on("TESSERACT_STRAIN_UNEQUAL", false));
+            const strainphase::Model& m = model;
+            const auto said = strainphase::solve(chains, m, threads);
+            if (st.rounds == 1) st.chains = chains.size();
+            std::fprintf(stderr, "[strain-phase] round=%d chains=%zu places=%zu learned: spread=%.4f noise=%.4f odd=%.4f drift=%.4f mixed=%.3f/%.3f/%.3f uneven=%.2f tie_rate=%.3f\n",
+                         st.rounds, chains.size(), m.sites, m.spread, m.noise, m.odd, m.drift, m.mixed[0], m.mixed[1], m.mixed[2], m.uneven, tieRate);
+            for (size_t c = 0; c < lines.size(); ++c) for (size_t i = 0; i < lines[c].sites.size(); ++i) {
+                const Link2& l = lines[c].sites[i];
+                const size_t q = l.core;
+                const strainphase::Verdict& v = said[c][i];
+                const bool sure = std::max(v.same, v.swapped) >= pairedFrom;
+                const Pairs2 pairs = pairsOf(l, v.swapped > v.same);
+                const bool thinPath = sure && dec[q].pairs.empty() && hidesThinPath(ev[q], pairs, rates[q] > 0 ? rates[q] : cal.eta.value());
+                if (trace) tell(std::to_string(st.rounds).c_str(), c, i, i, g.nodes[cores[q].u].seq.size(), v, std::string(dec[q].reason) + (thinPath ? " thin" : ""));
+                if (!sure || thinPath || oneGenome[c] || !dec[q].pairs.empty()) continue;
+                dec[q].pairs = pairs;
+                dec[q].joint = std::max(v.same, v.swapped);
+                dec[q].reason = "chain";
+                against[q] = contradictions(ev[q], pairs);
+                byChain[q] = 1;
+            }
+        }
+
         // Apply, one core at a time; a core next to one already split waits for the next round.
         std::set<uint32_t> touched;
         size_t split = 0;
@@ -812,6 +1341,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
             const Decision& D = dec[q];
             bool wait = touched.count(C.u) != 0;
             for (int e = 0; e < 2; ++e) for (const Link& l : g.nodes[C.u].ends[e]) wait = wait || touched.count(l.to) != 0;
+            if (byChain[q]) wait = false;              // judged together with its neighbours
             if (trace || !act) {
                 std::string s;
                 char buf[96];
@@ -842,6 +1372,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
                 }
             }
             ++split;
+            st.phased += byChain[q] != 0;
             st.copies += D.pairs.size();
             st.carried += against[q].carried;
             st.contrary += against[q].contrary;
@@ -864,9 +1395,100 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, bool act, boo
             splitCore(g, C.u, D.pairs);
         }
         st.split += split;
-        if (!act || split == 0) break;
+        size_t gone = 0;
+        for (const uint32_t u : misread) {
+            if (touched.count(u)) unproven.insert(oneWay(g.nodes[u].seq)); else { g.deleteNode(u); ++gone; }
+        }
+        st.misread += gone;
+        if (act && split + gone == 0 && phase && blanks) {
+            // Nothing more is sure place by place. Across an unsure place the pairing may still be sure.
+            const size_t ov = static_cast<size_t>(g.k() - 1);
+            // the two arms after place i, as they are read along the chain
+            auto armsAfter = [&](const Link2& l, std::string out[2]) {
+                const auto& e = g.nodes[cores[l.core].u].ends[1 - l.in];
+                for (size_t q = 0; q < 2; ++q) out[q] = g.oriented(e[q].to, UnitigGraph::enterOrient(e[q]));
+            };
+            std::vector<std::vector<double>> open(lines.size());
+            for (size_t c = 0; c < lines.size(); ++c) {
+                open[c].assign(lines[c].sites.size() + 1, -1.0);
+                for (size_t j = 1; j < lines[c].sites.size(); ++j) {
+                    std::string arm[2];
+                    armsAfter(lines[c].sites[j - 1], arm);
+                    if (arm[0].size() != arm[1].size()) continue;       // letters can stay open, a length cannot
+                    double n = 0;
+                    for (size_t p = 0; p < arm[0].size(); ++p) n += arm[0][p] != arm[1][p];
+                    // the rule of the engine, one lost against a hundred gained
+                    const double gained = static_cast<double>(arm[0].size() - ov + g.nodes[cores[lines[c].sites[j - 1].core].u].seq.size() - ov);
+                    if (n * wiring::Settings{}.lambda <= gained) open[c][j] = n;
+                }
+            }
+            const auto found = strainphase::bridges(chains, model, open, pairedFrom, threads);
+            struct Cut { uint32_t u; Pairs2 pairs; };
+            std::vector<Cut> cuts;
+            for (size_t c = 0; c < found.size(); ++c) for (const strainphase::Bridge& b : oneGenome[c] ? std::vector<strainphase::Bridge>() : found[c]) {
+                ++st.bridges;
+                size_t len = 0;
+                for (size_t i = b.from; i < b.to; ++i) {
+                    const Link2& l = lines[c].sites[i];
+                    cuts.push_back({cores[l.core].u, pairsOf(l, b.swapped[i - b.from] != 0)});
+                    len += g.nodes[cores[l.core].u].seq.size() - (i > b.from ? ov : 0);
+                    if (i + 1 == b.to) break;
+                    std::string arm[2];
+                    armsAfter(l, arm);
+                    len += arm[0].size() - ov;
+                    for (size_t p = 0; p < arm[0].size(); ++p) {
+                        if (arm[0][p] == arm[1][p]) continue;
+                        ++st.blanks;
+                        for (size_t q = 0; q < 2; ++q) {
+                            const std::string& s = arm[q];
+                            dsingle::Junction j;
+                            const size_t from = p > dsingle::kMarkFlank ? p - dsingle::kMarkFlank : 0;
+                            j.left = s.substr(from, p - from);
+                            j.gap = s.substr(p, 1);
+                            j.right = s.substr(p + 1, dsingle::kMarkFlank);
+                            j.weak = {1};
+                            j.blank = true;
+                            j.other = arm[1 - q][p];
+                            j.wrong = b.wrong[i - b.from];
+                            const strainphase::Side& side = chains[c].sides[i + 1];         // its arm 0 is link 0 of this end, as in `arm`
+                            const std::vector<double>& held = cores[l.core].held;                   // counted at this very place
+                            const auto behind = [&](size_t a) {
+                                const double n = held.empty() ? side.depth[a] * side.reads[a] : held[(l.in ? 0u : 2u) + a];
+                                return static_cast<uint32_t>(std::lround(std::max(0.0, n)));
+                            };
+                            j.reads = behind(q);
+                            j.otherReads = behind(1 - q);
+                            j.stage = "strain_phase";
+                            j.row = "either_letter";
+                            blanks->push_back(std::move(j));
+                        }
+                    }
+                }
+                if (trace) {
+                    bool turned = false;
+                    for (char x : b.swapped) turned = turned != (x != 0);
+                    tell("bridge", c, b.from, b.to - 1, len, turned ? strainphase::Verdict{0, b.sure, 1 - b.sure} : strainphase::Verdict{b.sure, 0, 1 - b.sure}, "bridge");
+                }
+            }
+            for (const Cut& x : cuts) splitCore(g, x.u, x.pairs);
+            st.bridged = cuts.size();
+            st.split += cuts.size();
+            st.copies += 2 * cuts.size();
+            if (!cuts.empty()) { g.removeDeleted(); st.merged += g.compact(); }
+        }
+        if (!act || split + gone == 0) break;
         g.removeDeleted();
         st.merged += g.compact();
+    }
+    if (longer & 1) {
+        st.bareLeft = takeBare(g);
+        g.removeDeleted();
+        std::fprintf(stderr, "[strain-chain] stretches of k - 1 letters=%zu undecided=%zu\n", st.bare, st.bareLeft);
+    }
+    if (lostarms::takeAway(g, lost.arms) > 0) { g.removeDeleted(); st.merged += g.compact(); }   // nothing was decided there
+    if (blanks && !lost.doubts.empty()) {                    // letters that only one of two copies may have
+        const strainletters::Stats sl = strainletters::settle(g, reads, threads, lost.doubts, lost.rates, model.spread + far.along.spread, proven, *blanks, trace);
+        std::fprintf(stderr, "[strain-letters] doubts=%zu copies=%zu settled=%zu changed=%zu open=%zu learned: through=%.4f\n", sl.doubts, sl.copies, sl.settled, sl.changed, sl.open, sl.through);
     }
     return st;
 }

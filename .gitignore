@@ -3,3 +3,8 @@
 /tesseract-model
 /second-layer
 /late-steps
+/own-copy
+/shared-flow
+/evidence-stage
+/evidence-check
+__pycache__/

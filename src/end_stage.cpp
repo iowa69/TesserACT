@@ -12,6 +12,7 @@
 #include "copy_bases.h"
 #include "end_solver.h"
 #include "envflags.h"
+#include "evidence_stage.h"
 #include "util.h"
 
 namespace ts {
@@ -30,7 +31,7 @@ namespace {
 constexpr int kNear = 150;              // two estimates of one distance may differ by so much
 constexpr double kOther = 0.02;         // share of other letters in a contig that still is the same sequence (copies of a repeat)
 
-// Contigs by their number before joining, as contigs.fasta would have named them, read along the join as in the lines of one_place.
+// Contigs by their number before joining, in the order of the scaffolds, read along the join as in the lines of one_place.
 string name(int o) { return std::to_string((o >> 1) + 1) + ((o & 1) ? "-" : "+"); }
 string read(const string& s, int o) { return (o & 1) ? endstate::rc(s) : s; }
 
@@ -84,9 +85,10 @@ Walk follow(const vector<Hop>& hops, const vector<string>& letters, int x, int y
 class Text {
 public:
     Text(const Join& j, const vector<string>& letters) : j_(j), x_(read(letters[j.x >> 1], j.x)), y_(read(letters[j.y >> 1], j.y)) {}
+    long inJoin(long p) const { return p < -j_.fromX() || p >= j_.gap + j_.fromY() ? -1 : j_.cut + p + j_.fromX(); }      // its place in Join::plain
     char at(long p) const {
         if (p < -j_.fromX()) { const long i = static_cast<long>(x_.size()) + p; return i < 0 ? 'N' : x_[i]; }
-        if (p < j_.gap + j_.fromY()) return j_.plain[j_.cut + p + j_.fromX()];
+        if (const long i = inJoin(p); i >= 0) return j_.plain[static_cast<size_t>(i)];
         const size_t i = static_cast<size_t>(p - j_.gap);
         return i < y_.size() ? y_[i] : 'N';
     }
@@ -103,24 +105,47 @@ private:
 };
 
 bool said(const Join& j) { return j.made() || j.link; }
-bool claimed(const Join& j) { return (j.x >> 1) != (j.y >> 1) && (said(j) || j.odds >= oneplace::kLossRatio); }
+bool claimed(const Join& j) { return !j.bare && (j.x >> 1) != (j.y >> 1) && (said(j) || j.odds >= oneplace::kLossRatio); }
 void drop(Join& j, const string& why) { j.open = why; j.link = false; }
 bool plainOverlap(const Join& j) { return j.gap < 0 && j.fromX() == -j.gap && j.fromY() == -j.gap; }
 
 }  // namespace
 
+// TESSERACT_ENDS_LETTERS: who reads the letters that one molecule alone shows and none contradicts, however often such a letter is wrong
+// (certainty::kForEnds). 0: nobody, 1: the solver and the stage behind it, 2: that stage alone, whose model pays for them.
+namespace {
+int endsLetters() { return certainty::smallLetters() ? static_cast<int>(env::integer("TESSERACT_ENDS_LETTERS", 0)) : 0; }
+}  // namespace
+
 Asked ask(const oneplace::Records& r, const vector<certainty::Library>& libraries, int threads) {
     util::Timer time;
     Asked q;
-    q.contigs = oneplace::written(r);
+    const int letters = endsLetters();
+    q.contigs = oneplace::written(r, letters == 1 ? certainty::kForEnds : certainty::kForSteps);
     if (!oneplace::readPairs(libraries)) q.idle = "no read pairs";
     else if (!r.graph) q.idle = "no graph";
     else {
         try {
             const auto open = [&] { return oneplace::readPairs(libraries); };
-            const endstate::State s = endstate::makeState(q.contigs.texts, q.contigs.finished, oneplace::fromUnitigs(*r.graph), open, threads);
+            const int evidence = evidencestage::mode();
+            const oneplace::Graph graph = oneplace::fromUnitigs(*r.graph);
+            endstate::State s = endstate::makeState(q.contigs.texts, q.contigs.finished, graph, open, threads);
+            // TESSERACT_EVIDENCE: a sample without a contig long enough to teach the library learns it from the longest contigs it has
+            if (evidence && evidencestage::blind(s)) {
+                endstate::Learning way;
+                way.shortContigs = true;
+                s = endstate::makeState(q.contigs.texts, q.contigs.finished, graph, open, threads, way);
+                std::fprintf(stderr, "[evidence] no contig long enough to teach the library: learned from the longest contigs, reach=%d\n", s.lib.reach);
+            }
             q.reach = s.lib.reach;
-            q.answer = endsolver::solve(s, threads);
+            endsolver::Params params;
+            if (env::on("TESSERACT_END_RELATIVES", false)) params.relatives = evidencestage::price();
+            q.answer = endsolver::solve(s, threads, params);
+            // TESSERACT_EVIDENCE: the ends that are still open, asked once more with all that stands at them (evidence_stage.h)
+            if (evidence) {
+                const vector<string> shown = letters == 2 ? oneplace::written(r, certainty::kForEnds).texts : vector<string>();
+                evidencestage::ask(s, q.answer, evidence, {}, threads, letters == 2 ? &shown : nullptr);
+            }
         } catch (const std::bad_alloc&) {
             q.answer = Answer();
             q.idle = "not enough memory";
@@ -128,6 +153,7 @@ Asked ask(const oneplace::Records& r, const vector<certainty::Library>& librarie
             q.answer = Answer();
             q.idle = e.what();
         }
+        if (!q.idle.empty()) util::leftOut("end-solver", q.idle);
     }
     q.seconds = time.elapsed();
     return q;
@@ -170,7 +196,7 @@ vector<Join> asJoins(const Answer& a, const vector<string>& letters, const vecto
             j.junction = d.text;
             j.plain = d.guess.empty() ? d.text : d.guess;
         }
-        for (size_t i = 0; i < j.plain.size(); ++i) if (j.plain[i] == 'N') { j.plain[i] = 'A'; j.junction[i] = 'N'; }   // records hold no N
+        for (size_t i = 0; i < j.plain.size(); ++i) if (j.plain[i] == 'N') { j.plain[i] = 'A'; j.junction[i] = 'N'; j.unknown.push_back(i); }   // records hold no N
         out.push_back(std::move(j));
     }
     return out;
@@ -241,15 +267,30 @@ Settled settle(vector<Join>& ends, vector<Join>& place, const vector<string>& le
         const long from = there.at, to = gap - back.at;
         if (c.link) { c.x = x; c.y = y; c.distance = c.gap = static_cast<int>(to - from); return true; }
         const Text text(c, letters);
-        string t;
-        for (long p = std::min(from, to); p < std::max(from, to); ++p) t += text.at(p);
+        string t, shown;                                      // what the join leaves open stays open
+        vector<size_t> unknown;
+        for (long p = std::min(from, to); p < std::max(from, to); ++p) {
+            const long i = text.inJoin(p);
+            t += text.at(p);
+            shown += i < 0 ? t.back() : c.junction[static_cast<size_t>(i)];
+            if (shown.back() == 'N' && to < from) {           // the two contigs overlap here, and they have the letter
+                const string s = read(letters[x >> 1], x);
+                if (const long at = static_cast<long>(s.size()) - (from - p); at >= 0 && s[static_cast<size_t>(at)] != 'N') { t.back() = shown.back() = s[static_cast<size_t>(at)]; continue; }
+            }
+            if (t.back() == 'N' || (i >= 0 && std::find(c.unknown.begin(), c.unknown.end(), static_cast<size_t>(i)) != c.unknown.end())) {
+                if (t.back() == 'N') t.back() = 'A';          // records hold no N
+                shown.back() = 'N';
+                unknown.push_back(t.size() - 1);
+            }
+        }
         c.x = x;
         c.y = y;
         c.gap = static_cast<int>(to - from);
         c.lostX = c.lostY = -1;
         c.cut = 0;
-        c.junction = c.plain = t;
-        for (char& b : c.plain) if (b == 'N') b = 'A';
+        c.junction = shown;
+        c.plain = t;
+        c.unknown = unknown;
         return true;
     };
     vector<char> claim(place.size(), 0);

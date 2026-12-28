@@ -16,9 +16,12 @@
 #include <unordered_map>
 
 #include "copy_test.h"
+#include "envflags.h"
 #include "join_odds.h"
 #include "resolve.h"
+#include "rule_count.h"
 #include "steady_sort.h"
+#include "word_tables.h"
 
 namespace ts {
 
@@ -176,10 +179,15 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
     std::set<std::pair<size_t, size_t>> linked;
     for (const auto& kv : between) if (kv.first.first != kv.first.second) linked.insert(kv.first);
     const double accident = joinodds::overlapRate(tails, linked);
-    struct Rated { uint32_t a, b; double ratio; int gap, n; double posterior; int overlap; };
-    std::vector<Rated> rated;
-    std::vector<double> total(nPorts, 0.0);   // summed ratios of all places an end is linked to
-    for (const auto& kv : between) {
+    struct Rated { uint32_t a, b; double ratio; int gap, n; double posterior; int overlap; size_t atA = 0, atB = 0; };
+    std::vector<std::vector<double>> ratiosAt(nPorts);   // the ratios of all places an end is linked to; atA, atB: which of them is the join's own
+    std::vector<decltype(between)::const_iterator> ofEnds;
+    std::vector<decltype(inside)::const_iterator> ofStretches;
+    for (auto it = between.cbegin(); it != between.cend(); ++it) ofEnds.push_back(it);
+    for (auto it = inside.cbegin(); it != inside.cend(); ++it) ofStretches.push_back(it);
+    std::vector<Rated> rated(ofEnds.size());
+    shareOut(ofEnds.size(), threads_, [&](size_t at) {
+        const auto& kv = *ofEnds[at];
         joinodds::Evidence e;
         for (const PairLink* l : kv.second) e.spans.push_back(static_cast<int>(l->x + l->y));
         e.reachI = nearReads[kv.first.first];
@@ -193,21 +201,45 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
         if (joinodds::accept(ratio / static_cast<double>(liveEnds)))   // the rest is not joined whatever its rivals
             overlap = joinodds::provenOverlap(e, cal, tails[kv.first.first], reverseComplement(tails[kv.first.second]), accident);
         if (overlap > 0) gap = -overlap;
-        rated.push_back({kv.first.first, kv.first.second, ratio, gap, static_cast<int>(kv.second.size()), 0, overlap});
-        total[kv.first.first] += ratio;
-        if (kv.first.second != kv.first.first) total[kv.first.second] += ratio;
+        rated[at] = {kv.first.first, kv.first.second, ratio, gap, static_cast<int>(kv.second.size()), 0, overlap};
+    });
+    for (Rated& r : rated) {
+        r.atA = r.atB = ratiosAt[r.a].size();
+        ratiosAt[r.a].push_back(r.ratio);
+        if (r.b != r.a) { r.atB = ratiosAt[r.b].size(); ratiosAt[r.b].push_back(r.ratio); }
     }
-    for (const auto& kv : inside) {
+    std::vector<double> ratioInside(ofStretches.size(), 0.0);
+    shareOut(ofStretches.size(), threads_, [&](size_t at) {
+        const auto& kv = *ofStretches[at];
         joinodds::Evidence e;
         for (const int x : kv.second) e.spans.push_back(x + kMap_);
         e.reachI = nearReads[kv.first.first];
         e.minGap = -static_cast<int>(ov);
         e.minAnchor = kMap_;
-        total[kv.first.first] += joinodds::likelihoodRatio(e, cal);
+        ratioInside[at] = joinodds::likelihoodRatio(e, cal);
+    });
+    for (size_t i = 0; i < ofStretches.size(); ++i) ratiosAt[ofStretches[i]->first.first].push_back(ratioInside[i]);
+    // The sum less the own ratio is 0 as soon as that ratio is 1e16 times the others, however many they are against the ends: with
+    // TESSERACT_ODDS_RIVAL_SUM the others are added up.
+    const bool addUp = env::on("TESSERACT_ODDS_RIVAL_SUM", false);
+    const auto rivals = [&](uint32_t port, size_t own, bool addUp) {
+        const std::vector<double>& all = ratiosAt[port];
+        double sum = 0;
+        for (size_t i = 0; i < all.size(); ++i) if (!addUp || i != own) sum += all[i];
+        return addUp ? sum : std::max(0.0, sum - all[own]);
+    };
+    const auto odds = [&](const Rated& r, bool addUp) {
+        return joinodds::posteriorOdds(r.ratio, rivals(r.a, r.atA, addUp), rivals(r.b, r.atB, addUp), static_cast<double>(liveEnds));
+    };
+    for (Rated& r : rated) {
+        r.posterior = odds(r, addUp);
+        if (!addUp) continue;
+        const double before = odds(r, false);
+        if (joinodds::accept(before) == joinodds::accept(r.posterior)) continue;
+        char where[160];
+        std::snprintf(where, sizeof where, "ends=%u,%u links=%d gap=%d odds_before=%.3g odds=%.3g", r.a, r.b, r.n, r.gap, before, r.posterior);
+        fired::add(fired::OddsRivalSum, 1, where);
     }
-    for (Rated& r : rated)
-        r.posterior = joinodds::posteriorOdds(r.ratio, std::max(0.0, total[r.a] - r.ratio), std::max(0.0, total[r.b] - r.ratio),
-                                              static_cast<double>(liveEnds));
     ::steady::sort(rated.begin(), rated.end(), [](const Rated& p, const Rated& q) {
         return p.posterior != q.posterior ? p.posterior > q.posterior : std::make_pair(p.a, p.b) < std::make_pair(q.a, q.b);
     });

@@ -361,7 +361,7 @@ struct Candidate {
 
 // Every pair of dead ends whose tips overlap inexactly, eligible or refused (with the reason), in
 // ascending order of (ua, ea, ub, eb). `maxOverlap` bounds the overlap searched (0 = 2(k - 1)).
-std::vector<Candidate> findCandidates(const UnitigGraph& graph, int maxOverlap = 0);
+std::vector<Candidate> findCandidates(const UnitigGraph& graph, int maxOverlap = 0, int threads = 1);
 
 struct Stats {
     int mode = 0;

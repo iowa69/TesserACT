@@ -1,5 +1,6 @@
 // Organism Model 2.0, component C3: organism detection. See organism_detect.h.
 #include "organism_detect.h"
+#include "worker_pool.h"
 
 #include <zlib.h>
 
@@ -157,6 +158,7 @@ void scanFile(const std::string& path, const std::vector<uint64_t>& denoms,
             format = line[0] == '>' ? 2 : 1;
         }
         if (format == 1) {
+            if (line.empty() && (lineNo & 3) == 0) continue;   // a blank line between records, skipped as SequenceStore::load skips it
             if ((lineNo & 3) == 1) {
                 ++out.reads;
                 out.bases += line.size();
@@ -335,10 +337,10 @@ bool scoreReadFiles(const DetectSketch& s, const std::vector<std::string>& files
     std::vector<uint64_t> denoms;
     buildSlots(s, slot, denoms);
     std::vector<FileScan> scans(files.size());
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (size_t i = 0; i < files.size(); ++i)
         pool.emplace_back([&, i]() { scanFile(files[i], denoms, slot, scans[i]); });
-    for (std::thread& t : pool) t.join();
+    for (auto& t : pool) t.join();
     std::vector<uint32_t> counts(slot.size(), 0);
     out.reads = out.bases = 0;
     for (const FileScan& fs : scans) {

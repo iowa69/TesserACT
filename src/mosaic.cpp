@@ -6,11 +6,13 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <future>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "envflags.h"
+#include "rule_count.h"
 #include "second_layer_parallel.h"
 #include "util.h"
 
@@ -58,30 +60,38 @@ struct Index {
     vector<uint8_t> text;                                   // all contigs, 5 behind each
     vector<uint32_t> start, block, head, at, tag;
 
-    explicit Index(const vector<string>& contigs) {
-        for (const string& s : contigs) {
-            start.push_back(static_cast<uint32_t>(text.size()));
-            for (char x : s) text.push_back(static_cast<uint8_t>(code(x)));
-            text.push_back(5);
-        }
-        start.push_back(static_cast<uint32_t>(text.size()));
+    Index(const vector<string>& contigs, int threads) {
+        start.push_back(0);
+        for (const string& s : contigs) start.push_back(static_cast<uint32_t>(start.back() + s.size() + 1));
+        text.resize(start.back());
+        parallel(contigs.size(), threads, [&](size_t c) {
+            uint8_t* t = text.data() + start[c];
+            for (char x : contigs[c]) *t++ = static_cast<uint8_t>(code(x));
+            *t = 5;
+        });
         block.resize(text.size() / 256 + 2);
         uint32_t j = 0;
         for (size_t b = 0; b < block.size(); ++b) { while (j + 2 < start.size() && start[j + 1] <= b * 256) ++j; block[b] = j; }
-        head.assign((1u << 22) + 1, 0);
-        for (int turn = 0; turn < 2; ++turn) {
-            uint64_t k = 0;
-            int good = 0;
-            for (size_t i = 0; i < text.size(); ++i) {
-                if (text[i] > 3) { good = 0; continue; }
-                k = (k << 2 | text[i]) & ((1ULL << 2 * kWord) - 1);
-                if (++good < kWord) continue;
-                const uint64_t h = mix(k);
-                const uint32_t b = static_cast<uint32_t>(h >> 42);
-                if (!turn) { ++head[b + 1]; continue; }
-                at[head[b]] = static_cast<uint32_t>(i + 1 - kWord);
-                tag[head[b]++] = static_cast<uint32_t>(h);
-            }
+        constexpr uint32_t kHeads = 1u << 22;
+        head.assign(kHeads + 1, 0);
+        const uint32_t parts = static_cast<uint32_t>(std::max(1, threads));
+        for (int turn = 0; turn < 2; ++turn) {              // every thread goes along the whole text for its own share of the words
+            parallel(parts, threads, [&](size_t part) {
+                const uint32_t from = static_cast<uint32_t>(kHeads * uint64_t{part} / parts), to = static_cast<uint32_t>(kHeads * uint64_t{part + 1} / parts);
+                uint64_t k = 0;
+                int good = 0;
+                for (size_t i = 0; i < text.size(); ++i) {
+                    if (text[i] > 3) { good = 0; continue; }
+                    k = (k << 2 | text[i]) & ((1ULL << 2 * kWord) - 1);
+                    if (++good < kWord) continue;
+                    const uint64_t h = mix(k);
+                    const uint32_t b = static_cast<uint32_t>(h >> 42);
+                    if (b < from || b >= to) continue;
+                    if (!turn) { ++head[b + 1]; continue; }
+                    at[head[b]] = static_cast<uint32_t>(i + 1 - kWord);
+                    tag[head[b]++] = static_cast<uint32_t>(h);
+                }
+            });
             if (!turn) {
                 for (size_t b = 0; b + 1 < head.size(); ++b) head[b + 1] += head[b];
                 at.resize(head.back());
@@ -276,7 +286,7 @@ void settle(const Index& X, const Bits& B, const Read* r, const vector<Hit>* h, 
 struct Laid { vector<vector<Molecule>> molecules; vector<vector<Diff>> diffs; };   // by contig
 
 bool layAll(const vector<string>& contigs, const std::function<oneplace::PairSource()>& open, int threads, Library& L, Laid& out) {
-    const Index X(contigs);
+    const Index X(contigs, threads);
     Bits B;
     L.wrong.resize(64);
     for (int q = 0; q < 64; ++q) L.wrong[q] = std::pow(10, -q / 10.0);
@@ -292,17 +302,18 @@ bool layAll(const vector<string>& contigs, const std::function<oneplace::PairSou
     out.molecules.resize(contigs.size());
     out.diffs.resize(contigs.size());
     constexpr size_t kBatch = 1 << 15, kPart = 256;
-    vector<oneplace::Pair> batch(kBatch);
+    vector<oneplace::Pair> batch(kBatch), later(kBatch);
     for (int round = 0; round < 2; ++round) {               // the first pairs teach, then all are laid
         const oneplace::PairSource next = open();
         if (!next) return false;
         vector<Found> got(kBatch / kPart);
         vector<std::array<Tally, kRims>> taught(got.size());
+        const auto fill = [&](vector<oneplace::Pair>& to) { size_t n = 0; while (n < kBatch && next(to[n])) ++n; return n; };
         size_t total = 0;
-        for (;;) {
-            size_t n = 0;
-            while (n < kBatch && next(batch[n])) ++n;
-            if (!n) break;
+        for (size_t n = fill(batch); n > 0;) {
+            total += n;
+            std::future<size_t> ahead;                      // the next pairs are read while these are laid
+            if (n == kBatch && (round || total < (1u << 18))) ahead = std::async(std::launch::async | std::launch::deferred, [&] { return fill(later); });
             parallel((n + kPart - 1) / kPart, threads, [&](size_t w) {
                 Read r[2];
                 vector<Hit> h[2];
@@ -325,11 +336,16 @@ bool layAll(const vector<string>& contigs, const std::function<oneplace::PairSou
                         D.insert(D.end(), from, from + x.second.n);
                         out.molecules[x.first].push_back(x.second);
                     }
-            total += n;
-            if (n < kBatch || (!round && total >= (1u << 18))) break;
+            n = ahead.valid() ? ahead.get() : 0;
+            batch.swap(later);
         }
         if (round) { L.pairs = total; break; }
         // As far from the ends as the contigs allow: nearer to them long pairs are missed.
+        // TESSERACT_MOSAIC_RIM: where the longest contig has between three and four rims pairs show their length there, but none is asked whether
+        // it ties strangers: `strange` keeps its start value of one half, and no molecule says more than one bit. Nearer to the ends there are
+        // more pairs to ask, and what can go wrong there, a mate beyond the end, only adds strangers. So a share that is lower nearer to the
+        // ends, by more than chance (upper 95 % limit), is nearer to the truth.
+        const bool everyRim = env::on("TESSERACT_MOSAIC_RIM", false);
         bool learned = false;
         for (int e = 0; e < kRims && !learned; ++e) {
             double pairs = 0, sum = 0, asked = 2, strange = 1;
@@ -344,6 +360,13 @@ bool layAll(const vector<string>& contigs, const std::function<oneplace::PairSou
             }
             if (L.reach > kFar >> e) break;
             L.strange = strange / asked;
+            for (int i = e + 1; everyRim && i < kRims; ++i) {
+                double n = 0, s = 0;
+                for (const auto& t : taught) { n += t[i].asked; s += t[i].strange; }
+                if ((s + 1.645 * std::sqrt(s + 1) + 1.355) / n < L.strange) L.strange = (s + 1) / (n + 2);
+            }
+            if (L.strange < strange / asked)
+                fired::add(fired::MosaicRim, 1, "rim=" + std::to_string((kFar / 2) >> e) + " asked_there=" + std::to_string(std::lround(asked - 2)) + " share_before=" + std::to_string(strange / asked) + " share=" + std::to_string(L.strange));
             for (int q = 0; q < 64; ++q) {
                 double seen = 10, wrong = 10 * L.wrong[q];
                 for (const auto& t : taught) { seen += t[e].seen[q]; wrong += t[e].wrong[q]; }
@@ -613,6 +636,7 @@ void askContig(int c, int length, const vector<Molecule>& M, const vector<Diff>&
     const int nS = static_cast<int>(S.size());
     if (nS < 2) return;
     const Before upTo = before(S, length);
+    const int beyond = env::on("TESSERACT_MOSAIC_MIRROR", false) ? L.reach : 0;
     const double asked = 3.0 * std::min(length, 2 * L.reach);   // letters that are not the contig's, where molecules at one place reach
     vector<vector<Call>> calls(M.size());
     vector<char> leaves(nS + 1, 0), comes(nS + 1, 0);       // a molecule of that kind crosses the cut before this site
@@ -629,50 +653,61 @@ void askContig(int c, int length, const vector<Molecule>& M, const vector<Diff>&
     }
     for (int x = 1; x < nS; ++x) {
         if (!leaves[x] || !comes[x] || S[x].pos == S[x - 1].pos) continue;
+        // TESSERACT_MOSAIC_MIRROR: a molecule that comes, with only the mate behind the cut on this contig, may start behind it: heard as far as
+        // the first letter of a molecule can lie from there, as those that leave are, whose other mate is not here either.
         const size_t w0 = std::lower_bound(M.begin(), M.end(), S[x - 1].pos - 2 * L.reach, [](const Molecule& m, int p) { return m.start() < p; }) - M.begin();
         // Sites tell the two texts apart when the molecules that come show the other letter there (before the cut), or those that leave (behind it):
         // more of them than show the contig's, or more than false letters explain (of several other copies one alone may have it).
-        vector<char> tells(nS, 1);
-        int n[4], q = -1, p = -1;                            // 0 tie, 1 leave, 2 come, 3 the other text on both sides
-        double bits[4];
-        bool alive = true;
-        for (int turn = 0; turn < 4 && alive; ++turn) {
-            vector<char> next(nS, 0);
-            vector<std::array<int, 2>> shows(nS, {0, 0});   // molecules with the contig's letter, with the other one
-            std::unordered_map<uint64_t, std::pair<int, double>> vote;
-            for (size_t w = w0; w < M.size() && M[w].start() <= S[x].pos; ++w) {
-                double l = 0, r = 0;
-                for (const Call& k : calls[w]) if (tells[k.site]) (k.site < x ? l : r) += k.v;
-                if (std::fabs(l) < kSpeaks || std::fabs(r) < kSpeaks) continue;
-                const int kind = l > 0 ? (r > 0 ? 0 : 1) : (r > 0 ? 2 : 3);
-                const auto it = vote.find(M[w].name);
-                if (it != vote.end()) { if (it->second.first != kind) it->second.first = -1; continue; }   // it stands twice near here and says two things: nothing
-                vote[M[w].name] = {kind, -std::log2(std::min(1.0, std::exp2(-std::fabs(l)) + std::exp2(-std::fabs(r)) + L.strange))};
-                if (kind == 1 || kind == 2)
-                    for (const Call& k : calls[w]) if ((k.site >= x) == (kind == 1) && std::fabs(k.v) >= kSpeaks) ++shows[k.site][k.v < 0];
+        const auto look = [&](int behind, bool& farther, Place& k) {   // farther: a molecule was heard only because of the switch
+            vector<char> tells(nS, 1);
+            int n[4], q = -1, p = -1;                            // 0 tie, 1 leave, 2 come, 3 the other text on both sides
+            double bits[4];
+            bool alive = true;
+            for (int turn = 0; turn < 4 && alive; ++turn) {
+                vector<char> next(nS, 0);
+                vector<std::array<int, 2>> shows(nS, {0, 0});   // molecules with the contig's letter, with the other one
+                std::unordered_map<uint64_t, std::pair<int, double>> vote;
+                for (size_t w = w0; w < M.size() && M[w].start() <= S[x].pos + behind; ++w) {
+                    double l = 0, r = 0;
+                    for (const Call& k : calls[w]) if (tells[k.site]) (k.site < x ? l : r) += k.v;
+                    if (std::fabs(l) < kSpeaks || std::fabs(r) < kSpeaks) continue;
+                    const int kind = l > 0 ? (r > 0 ? 0 : 1) : (r > 0 ? 2 : 3);
+                    const auto it = vote.find(M[w].name);
+                    if (it != vote.end()) { if (it->second.first != kind) it->second.first = -1; continue; }   // it stands twice near here and says two things: nothing
+                    vote[M[w].name] = {kind, -std::log2(std::min(1.0, std::exp2(-std::fabs(l)) + std::exp2(-std::fabs(r)) + L.strange))};
+                    farther = farther || M[w].start() > S[x].pos;
+                    if (kind == 1 || kind == 2)
+                        for (const Call& k : calls[w]) if ((k.site >= x) == (kind == 1) && std::fabs(k.v) >= kSpeaks) ++shows[k.site][k.v < 0];
+                }
+                for (int i = 0; i < nS; ++i) next[i] = shows[i][1] > shows[i][0] || (shows[i][1] && chance(shows[i][1], (shows[i][0] + shows[i][1]) * L.slip) * asked < 0.01);
+                for (int i = 0; i < 4; ++i) { n[i] = 0; bits[i] = 0; }
+                for (const auto& y : vote) if (y.second.first >= 0) { ++n[y.second.first]; bits[y.second.first] += y.second.second; }
+                q = p = -1;
+                for (int i = x - 1; i >= 0 && q < 0; --i) if (next[i]) q = i;
+                for (int i = x; i < nS && p < 0; ++i) if (next[i]) p = i;
+                alive = n[1] && n[2] && q >= 0 && p >= 0;
+                if (next == tells) break;
+                tells.swap(next);
             }
-            for (int i = 0; i < nS; ++i) next[i] = shows[i][1] > shows[i][0] || (shows[i][1] && chance(shows[i][1], (shows[i][0] + shows[i][1]) * L.slip) * asked < 0.01);
-            for (int i = 0; i < 4; ++i) { n[i] = 0; bits[i] = 0; }
-            for (const auto& y : vote) if (y.second.first >= 0) { ++n[y.second.first]; bits[y.second.first] += y.second.second; }
-            q = p = -1;
-            for (int i = x - 1; i >= 0 && q < 0; --i) if (next[i]) q = i;
-            for (int i = x; i < nS && p < 0; ++i) if (next[i]) p = i;
-            alive = n[1] && n[2] && q >= 0 && p >= 0;
-            if (next == tells) break;
-            tells.swap(next);
-        }
-        if (!alive) continue;
-        Place k;
-        k.contig = c; k.q = S[q].pos; k.p = S[p].pos;
-        k.tie = n[0]; k.leave = n[1]; k.come = n[2]; k.other = n[3];
-        k.tieBits = bits[0]; k.leaveBits = bits[1]; k.comeBits = bits[2];
-        for (int i = 0; i < nS; ++i) {
-            if (!tells[i]) continue;
-            int& most = i < x ? k.seenBefore : k.seenBehind;
-            most = std::max(most, S[i].n);
-            (i < x ? k.before : k.behind).push_back({S[i].pos, "ACGT"[S[i].letter], S[i].kind != kLetter});
-        }
-        k.odds = weigh(k, L);
+            if (!alive) return false;
+            k.contig = c; k.q = S[q].pos; k.p = S[p].pos;
+            k.tie = n[0]; k.leave = n[1]; k.come = n[2]; k.other = n[3];
+            k.tieBits = bits[0]; k.leaveBits = bits[1]; k.comeBits = bits[2];
+            for (int i = 0; i < nS; ++i) {
+                if (!tells[i]) continue;
+                int& most = i < x ? k.seenBefore : k.seenBehind;
+                most = std::max(most, S[i].n);
+                (i < x ? k.before : k.behind).push_back({S[i].pos, "ACGT"[S[i].letter], S[i].kind != kLetter});
+            }
+            k.odds = weigh(k, L);
+            return true;
+        };
+        bool farther = false, none = false;
+        Place k, narrow;
+        const bool there = look(beyond, farther, k);
+        if (farther && (there && k.odds >= kSure) != (look(0, none, narrow) && narrow.odds >= kSure))
+            fired::add(fired::MosaicMirror, 1, "contig=" + std::to_string(c + 1) + " length=" + std::to_string(length) + " cut=" + std::to_string(S[x].pos) + " odds_before=" + std::to_string(narrow.odds) + " odds=" + std::to_string(k.odds));
+        if (!there) continue;
         if (!out.empty() && out.back().contig == c && out.back().q == k.q && out.back().p == k.p) { if (k.odds > out.back().odds) out.back() = std::move(k); }
         else out.push_back(std::move(k));
     }
@@ -775,6 +810,8 @@ Done run(vector<string>& contigs, size_t least, const vector<certainty::Library>
     d.reach = A.lib.reach;
     d.idle = A.idle;
     if (!A.idle.empty()) { std::fprintf(stderr, "[mosaic] mode=%d idle=%s\n", mode, A.idle.c_str()); return d; }
+    const auto loose = [](const Place& k) { return !k.tie && k.leave && k.come && k.odds > 0 && k.odds < kSure; };
+    for (const Place& k : A.places) if (loose(k)) d.untied.push_back(k);
     vector<Place> M = shown(A.places);
     d.places = M.size();
     auto say = [&](const Place& k, const char* what) {
@@ -796,17 +833,25 @@ Done run(vector<string>& contigs, size_t least, const vector<certainty::Library>
         if (!trials.empty()) {
             const Answer again = ask(now, open, threads, mode == 3);   // the new text has to stand on its own molecules
             const vector<Place> rest = shown(again.places);
+            vector<char> changed(contigs.size(), 0);
+            vector<Trial> refused;
             for (const Trial& t : trials) {
                 bool clean = again.idle.empty();
                 for (const Place& k : rest) if (k.contig == t.contig && k.q < t.to && t.from < k.p) clean = false;
                 std::fprintf(stderr, "[mosaic] %s contig=%d from=%d to=%d letters=%d\n", clean ? "rewrite" : "no_rewrite", t.contig + 1, t.from + 1, t.to + 1, t.letters);
-                if (!clean) continue;
+                if (!clean) { refused.push_back(t); continue; }
+                changed[static_cast<size_t>(t.contig)] = 1;
                 for (int i = t.from; i <= t.to; ++i) contigs[t.contig][i] = now[t.contig][i];
                 ++d.rewritten;
                 d.letters += static_cast<size_t>(t.letters);
                 d.rewrites.push_back({static_cast<size_t>(t.contig), static_cast<size_t>(t.from), static_cast<size_t>(t.to), static_cast<size_t>(t.letters)});
                 M.erase(std::remove_if(M.begin(), M.end(), [&](const Place& k) { return k.contig == t.contig && k.q >= t.from && k.p <= t.to; }), M.end());
             }
+            // The loose places of a contig with new letters are those of its new text; where a trial was refused, the old letters stand and the
+            // first answer holds.
+            const auto old = [&](const Place& k) { return std::any_of(refused.begin(), refused.end(), [&](const Trial& t) { return k.contig == t.contig && k.q < t.to && t.from < k.p; }); };
+            d.untied.erase(std::remove_if(d.untied.begin(), d.untied.end(), [&](const Place& k) { return changed[static_cast<size_t>(k.contig)] && !old(k); }), d.untied.end());
+            for (const Place& k : again.places) if (changed[static_cast<size_t>(k.contig)] && loose(k) && !old(k)) d.untied.push_back(k);
         }
         for (size_t i = M.size(); i-- > 0;) {               // from the back, so that places keep their numbers
             string& s = contigs[M[i].contig];

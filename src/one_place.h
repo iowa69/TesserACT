@@ -74,6 +74,7 @@ struct Join {
     int gap = 0;                            // bases between them; negative: they overlap by that much
     std::string junction;                   // the bases around the join; N where the reads do not settle a base
     std::string plain;                      // the same with the better guess instead of N
+    std::vector<size_t> unknown;            // places of `plain` where no letter is known at all: an A holds the place, because records hold no N
     int cut = 0;                            // junction[cut, cut + bases()) stands between (or in place of) the two ends
     int lostX = -1, lostY = -1;             // bases of each end that it stands in place of; -1: their overlap
     Road road = Road::Read;
@@ -88,7 +89,9 @@ struct Join {
     std::string open;                       // why it is not made; empty = made
     bool link = false;                      // not made, but the neighbour is proven and molecules cross
     bool first = false;                     // a link that goes before the gaps that the scaffolds have already
+    bool bare = false;                      // TESSERACT_BARE_OVERLAP_OPEN: nothing but shared letters speaks for this text; it is not written and claims nothing
     int bridges = 0, distance = 0;          // pairs with a mate fixed on each side; how far apart the ends are by their lengths
+    GapNote apart;                          // a link: what scaffolds.agp says of its gap; not `measured`: `distance` is all that is known
     Proof proof;
     double copyX = 1, copyY = 1;            // depth of the two contigs, in units of the usual
     double p = 0;                           // Road::Ends: how sure
@@ -134,6 +137,7 @@ struct Records {
     std::vector<certainty::Site>* uncertain = nullptr;  // bases written as N, by scaffold
     std::vector<std::string>* judged = nullptr;         // the scaffolds those refer to
     const UnitigGraph* graph = nullptr;
+    bool links = true;                      // false (--no-scaffold): no two contigs are tied with N, only joins are written
 };
 
 // The contigs as they would be written now, by their number; bases in doubt are N.
@@ -142,7 +146,11 @@ struct Written {
     std::vector<char> finished;             // whole molecules: a circle, the spike-in
     std::vector<double> depths;
 };
-Written written(const Records& r);
+Written written(const Records& r, int letters = certainty::kForSteps);      // letters: as certainty::applyMask() takes it
+// The written pieces in the order of contigs.fasta: block by block as the scaffolds, the longest first; contigs laid out along a genome keep
+// its order. A scaffold can hold a short contig before a long one, so this is not the order of the pieces. The rows of `stage` (may be null)
+// are put into the same order. For the very end: every step before counts the contigs by their pieces.
+std::vector<size_t> fileOrder(const std::vector<EmitPiece>& pieces, const std::vector<size_t>& blocks, const std::vector<int>& phases, p2::RecordStageResult* stage);
 std::string withGroup(const std::string& tag, size_t group);   // "_plas_3..." with another number, any other tag as it is
 
 struct Applied {
@@ -153,7 +161,7 @@ struct Applied {
     std::vector<std::string> editRows;      // for p2_edits.tsv, without the record name
     std::vector<size_t> editPieces;         // the piece each row belongs to
     size_t links = 0, linksLeft = 0;        // ends tied with N in a scaffold; those a scaffold or a join speaks for already
-    struct Spot { size_t piece, at, length, join; bool weighed; };   // weighed: Road::Ends, its text has a probability of its own
+    struct Spot { size_t piece, at, length, join; bool weighed, turned; };   // weighed: Road::Ends, its text has a probability of its own; turned: written as its other strand
     std::vector<Spot> spots;                // where the bases of each join stand in its contig
     struct Letter { size_t piece, at; };
     std::vector<Letter> changed;            // letters written anew after joining
@@ -177,11 +185,21 @@ void follow(Applied& before, const std::vector<std::vector<Applied::Moved>>& mov
 // where the usual share of doubt near contig ends gives as many less than once in kLossRatio. Then nothing is changed.
 // The solver for ends has weighed its text with the number of its molecules, and says itself which letters are open: against its joins
 // count the letters alone that the reads contradict (Action::Mask) or that no read covers.
-struct Review { int rounds = 0; size_t refused = 0, sites = 0, masked = 0; std::string idle; };
+struct Review { int rounds = 0; size_t refused = 0, sites = 0, masked = 0; std::string idle; size_t asked = 0, open = 0, agreed = 0, kept = 0; };
 // In the zones `fresh` replaces what was known of the bases. One that the reads across a join did not settle (best == 'N') stays open.
 struct Zone { size_t from, to; };
 using Zones = std::map<size_t, std::vector<Zone>>;            // by scaffold
-void renew(const Zones& zones, const std::vector<certainty::Site>& fresh, std::vector<certainty::Site>& uncertain, Review& v);
+// `ask` (TESSERACT_JOIN_LETTERS): such a letter is asked of all reads like every other one. A join has it from the two texts that lead through
+// the gap, or from the few reads that cross it; on the joined text all reads of the place lie over it. It stays open where they leave it in
+// doubt, or where none covers it (Review::open, of Review::asked). With small letters 2 a placeholder is asked in any case, and stays known as one:
+// a letter that nobody read must not come to be shown because the record holds an A there.
+bool joinLetters();
+// TESSERACT_LAYER_AGREED: of the letters that a join leaves open, those on which two molecules or more agree are written, whatever letter it is (without
+// it only one that the join had guessed right); one molecule alone does not close a place that no letter was known for. Writes them into the
+// records and returns `fresh` without them.
+bool agreedLetters();
+std::vector<certainty::Site> answered(const Zones& zones, std::vector<certainty::Site> fresh, Records& r, Review& v);
+void renew(const Zones& zones, const std::vector<certainty::Site>& fresh, std::vector<certainty::Site>& uncertain, Review& v, bool ask = false);
 std::vector<size_t> review(const Applied& done, Records& r, const std::vector<certainty::Site>& fresh, int near, double usual, Review& v);
 
 // The parts of the stage. ask: the pairs of `libraries` as sequenced, and what they say about the contigs. carry: writes the joins,

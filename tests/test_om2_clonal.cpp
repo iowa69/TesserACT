@@ -646,7 +646,7 @@ void testPlasmidSidecar() {
     o.enabled = true;
     ClonalEngine eng(m, o);
     eng.selectNearestFromSeqs({iso});
-    char tmpl[] = "/tmp/om2clnrpXXXXXX";
+    testenv::Scratch tmpl("om2clnrp");
     const int fd = mkstemp(tmpl);
     check(fd >= 0, "temp file");
     close(fd);
@@ -658,12 +658,12 @@ void testPlasmidSidecar() {
     };
     std::string err;
     write("0123456789abcdef0123456789abcdef", kDenom);
-    check(!eng.loadPlasmids(tmpl, "ffffffffffffffffffffffffffffffff", err) && eng.plasmidTracks() == 0,
+    check(!eng.loadPlasmids(tmpl.path(), "ffffffffffffffffffffffffffffffff", err) && eng.plasmidTracks() == 0,
           "sidecar pinned to another model: refused");
     write("0123456789abcdef0123456789abcdef", 512);
-    check(!eng.loadPlasmids(tmpl, "0123456789abcdef0123456789abcdef", err), "sidecar at another marker density: refused");
+    check(!eng.loadPlasmids(tmpl.path(), "0123456789abcdef0123456789abcdef", err), "sidecar at another marker density: refused");
     write("0123456789abcdef0123456789abcdef", kDenom);
-    check(eng.loadPlasmids(tmpl, "0123456789abcdef0123456789abcdef", err), "sidecar loads (" + err + ")");
+    check(eng.loadPlasmids(tmpl.path(), "0123456789abcdef0123456789abcdef", err), "sidecar loads (" + err + ")");
     check(eng.plasmidTracks() == 5, "only the k = 5 nearest relatives' plasmids are kept");
     eng.setAssembly({iso, isoPl});
     // a plasmid junction cut out of the isolate's plasmid is placed on the relatives' plasmids at its true gap,
@@ -718,7 +718,7 @@ void testConfidence() {
     two.nrPlaced = 2; two.nrAgree = 1; two.wPlaced = 1.05; two.wAgree = 1; two.wContra = 0;
     check(two.nrBin() == "all", "weighted: nearest agrees, a far one placed silent: 'all'");
     // a dev table replaces the prior (n >= 20 only)
-    char tmpl[] = "/tmp/om2clcalXXXXXX";
+    testenv::Scratch tmpl("om2clcal");
     const int fd = mkstemp(tmpl);
     check(fd >= 0, "temp file");
     close(fd);
@@ -728,7 +728,7 @@ void testConfidence() {
           << ClonalCalibration::key(far, 'E') << "\t0.5\t3\n";
     }
     std::string err;
-    check(cal.load(tmpl, err), "calibration table loads");
+    check(cal.load(tmpl.path(), err), "calibration table loads");
     check(std::fabs(cal.confidence(a, 'E', true) - 0.9123) < 1e-9, "table value used (n >= 20)");
     check(cal.confidence(far, 'E', true) != 0.5, "table row with n < 20 ignored");
     std::remove(tmpl);

@@ -1,7 +1,8 @@
 #include "p2_kmer.h"
-#include "steady_sort.h"
 
 #include <algorithm>
+
+#include "second_layer_parallel.h"
 
 namespace ts {
 namespace p2 {
@@ -47,27 +48,32 @@ size_t FixedCountTable::slotOfH(uint64_t canon, uint64_t h) const {
     return i;
 }
 
-void FixedCountTable::freeze(bool filter) {
-    ::steady::sort(pending_.begin(), pending_.end());
-    pending_.erase(std::unique(pending_.begin(), pending_.end()), pending_.end());
+void FixedCountTable::freeze(bool filter, int threads) {
     size_t cap = 16;
     while (cap < pending_.size() * 2 + 16) cap <<= 1;
     keys_.assign(cap, 0);
     counts_.reset(new std::atomic<uint32_t>[cap]);
     for (size_t i = 0; i < cap; ++i) counts_[i].store(0, std::memory_order_relaxed);
     mask_ = cap - 1;
-    n_ = 0;
     if (filter) filter_.assign((size_t(1) << 24) / 64, 0);
     else filter_.clear();
-    for (uint64_t k : pending_) {
-        const uint64_t h = mix64(k);
-        const size_t i = slotOfH(k, h);
-        if (!keys_[i]) { keys_[i] = k + 1; ++n_; }
-        if (filter) {
-            const uint64_t top = h >> 40;
-            filter_[top >> 6] |= 1ULL << (top & 63);
+    // Which slot a key gets depends on the threads; what the table answers does not.
+    constexpr size_t kPart = size_t(1) << 16;
+    std::atomic<size_t> distinct{0};
+    secondlayer::parallel((pending_.size() + kPart - 1) / kPart, threads, [&](size_t part) {
+        size_t fresh = 0;
+        for (size_t j = part * kPart; j < std::min(pending_.size(), (part + 1) * kPart); ++j) {
+            const uint64_t key = pending_[j] + 1, h = mix64(pending_[j]);
+            for (size_t i = static_cast<size_t>(h) & mask_;; i = (i + 1) & mask_) {
+                uint64_t there = __atomic_load_n(&keys_[i], __ATOMIC_RELAXED);
+                if (!there && __atomic_compare_exchange_n(&keys_[i], &there, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { ++fresh; break; }
+                if (there == key) break;
+            }
+            if (filter) __atomic_fetch_or(&filter_[h >> 46], 1ULL << ((h >> 40) & 63), __ATOMIC_RELAXED);
         }
-    }
+        distinct += fresh;
+    });
+    n_ = distinct;
     pending_.clear();
     pending_.shrink_to_fit();
     frozen_ = true;
@@ -140,9 +146,13 @@ ShardedCountTable::Slot& ShardedCountTable::insert(Shard& s, uint64_t canon) {
     return s.slots[i];
 }
 
-void ShardedCountTable::addAssembly(uint64_t canon) {
-    Slot& x = insert(shards_[shardOf(canon)], canon);
-    if (x.ac < 65535) ++x.ac;
+void ShardedCountTable::addAssemblyBatch(size_t shard, const uint64_t* keys, size_t n) {
+    Shard& s = shards_[shard];
+    std::lock_guard<std::mutex> lock(s.m);
+    for (size_t j = 0; j < n; ++j) {
+        Slot& x = insert(s, keys[j]);
+        if (x.ac < 65535) ++x.ac;
+    }
 }
 
 void ShardedCountTable::addReadBatch(size_t shard, const uint64_t* keys, size_t n) {

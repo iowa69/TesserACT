@@ -113,13 +113,13 @@ std::string programPath() {
 }  // namespace
 
 ProvenanceJob::~ProvenanceJob() {
-    if (t_.joinable()) t_.join();
+    thread_.wait();
 }
 
 void ProvenanceJob::start(const ProvenanceInput& in) {
     in_ = in;
     started_ = true;
-    t_ = std::thread([this]() { work(); });
+    thread_.emplace_back([this]() { work(); });
 }
 
 void ProvenanceJob::work() {
@@ -150,7 +150,7 @@ void ProvenanceJob::work() {
 }
 
 std::string ProvenanceJob::finishJson(int threadsResolved, const std::vector<int>& kLadder) {
-    if (t_.joinable()) t_.join();
+    thread_.join();
     JsonObj o;
     o.str("hash_method", "sha256 = SHA-256 of every byte of the file; md5_head1m = MD5 of its first 1 MiB "
                          "(the armx manifest key); md5 = MD5 of every byte");

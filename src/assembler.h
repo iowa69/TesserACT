@@ -10,6 +10,7 @@
 #include "label_depth.h"
 #include "libqc.h"
 #include "mappolish.h"
+#include "mate_words.h"
 #include "organism_join.h"
 #include "organism_layout.h"
 #include "organism.h"
@@ -21,7 +22,7 @@ namespace ts {
 
 // Presets trading speed against contiguity and caution. A mode only fills in
 // knobs the user left alone; an explicit flag always wins.
-enum class RunMode { Fast, Standard, Careful, Aggressive };
+enum class RunMode { Fast, Standard, Careful, Aggressive, Conservative, Bold };   // the last two: tables of rules.cpp
 
 const char* runModeName(RunMode m);
 bool parseRunMode(const std::string& s, RunMode& out);
@@ -57,6 +58,7 @@ struct AssemblyOptions {
     bool emitUnitigs = false;
 
     RunMode mode = RunMode::Standard;
+    bool metagenome = false;         // --meta, and nothing else, sets it (rules.h)
     int minLinkSupport = 2;          // floor on paired reads needed to trust a join
     // Paired support required per unit of median unitig coverage before a
     // contested join is taken. A flat count cannot mean the same thing at every
@@ -193,6 +195,9 @@ private:
     std::vector<int> trimLadderToCoverage(std::vector<int> ladder) const;
 
     // One de Bruijn iteration: count, filter, build, simplify.
+    // The memory limit stops a run only while k-mers are counted. Once the run was above it elsewhere, this says so.
+    void noteMemory(const char* step);
+    bool memoryNoted_ = false;
     bool iterate(int k, const std::vector<std::string>& carryOver, UnitigGraph& graph,
                  double& meanCoverage, KIteration& it, std::string& error,
                  double prevPeak = 0.0);
@@ -200,10 +205,17 @@ private:
     // Coverage peak of the first k (no carry-over) and that k, used to project how
     // thin the later rungs will be without letting the boost feed back on itself.
     double basePeak_ = 0.0;
+    bool memoryAsked_ = false;           // --max-memory was given
+    double lettersOfOne_ = 0;            // of the result, about: those that one molecule alone shows, where they are listed (for the memory)
+    // The forecast of memory_plan.h, once the words of the reads are counted. False: far more than --max-memory allows.
+    bool foretellMemory_(const CountingStats& counted, std::string& error);
+    MateWords mateWords_;               // TESSERACT_MATE_JOIN
+    int onceWords_ = 0;                  // rungs up to this k keep words seen once (TESSERACT_ONCE_WORDS, TESSERACT_DEPTH_FLOW)
     weakk::ErrorRates weakErrorRates_;   // per base, from the uncorrected reads (weak_kmer.h)
     int baseK_ = 0;
     int finalK_ = 0;   // largest k in the ladder, set before the loop
     LabelDepth labelDepth_;   // the depth to print beside a sequence (label_depth.h); no step of the assembly reads it, but the launcher reads the log
+    LabelDepth ownDepth_;     // the same for the molecules TESSERACT_DEEP_FLOW thinned, alone: the plasmid call asks it
     std::vector<knots::Road> roads_;     // TESSERACT_ROUTE_LADDER: walks agreed on at earlier steps (route_knots.h)
     knots::Result askKnots(const UnitigGraph& graph) const;
     // ---- v1.8 WP-G ----

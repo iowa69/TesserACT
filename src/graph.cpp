@@ -6,12 +6,14 @@
 #include "v18_flags.h"
 
 #include "util.h"
+#include "second_layer_parallel.h"
 #include "steady_sort.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
-#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -86,305 +88,365 @@ double sequenceIdentity(const std::string& a, const std::string& b, int maxBand)
     return id < 0 ? 0 : id;
 }
 
+namespace {
+
+// sequenceIdentity(a, b, maxBand) >= least, without measuring how far apart two different sequences are: after d edits
+// only the furthest place on every diagonal counts, and it ends where d is more than `least` allows.
+bool identityAtLeast(const std::string& a, const std::string& b, int maxBand, double least) {
+    const int n = static_cast<int>(a.size()), m = static_cast<int>(b.size()), longer = std::max(n, m);
+    auto enough = [&](int d) { return 1.0 - static_cast<double>(d) / static_cast<double>(longer) >= least; };
+    int limit = std::max(0, static_cast<int>((1.0 - least) * longer)) + 2;
+    while (limit > 0 && !enough(limit)) --limit;
+    if (n == 0 || m == 0 || !(least > 0) || limit > maxBand || !enough(limit)) return sequenceIdentity(a, b, maxBand) >= least;
+    if (std::abs(n - m) > limit) return false;
+    // at[limit + 1 + x]: letters of `a` read on the diagonal x, letters of `a` less letters of `b`
+    constexpr int kNone = -(1 << 29);
+    std::vector<int> at(static_cast<size_t>(2 * limit + 3), kNone), next(at);
+    for (int d = 0; d <= limit; ++d) {
+        for (int x = -d; x <= d; ++x) {
+            const size_t i = static_cast<size_t>(limit + 1 + x);
+            int p = d == 0 ? 0 : std::max(at[i] + 1, std::max(at[i - 1] + 1, at[i + 1]));   // another letter, one more in a, one more in b
+            p = std::min(p, std::min(n, m + x));
+            if (p < 0 || p < x) { next[i] = kNone; continue; }
+            while (p < n && p - x < m && a[static_cast<size_t>(p)] == b[static_cast<size_t>(p - x)]) ++p;
+            if (p == n && p - x == m) return true;
+            next[i] = p;
+        }
+        at.swap(next);
+    }
+    return false;
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // Construction
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// Sorts different items on all threads: parts on their own, then neighbours merged. With no two items equal there is one right order.
+template <class T>
+void sortShared(std::vector<T>& v, int threads) {
+    size_t parts = 1;
+    while (parts < static_cast<size_t>(std::max(1, threads)) && v.size() / parts > 4096) parts *= 2;
+    auto at = [&](size_t p) { return v.begin() + static_cast<std::ptrdiff_t>(v.size() * p / parts); };
+    secondlayer::parallel(parts, threads, [&](size_t p) { ::steady::sort(at(p), at(p + 1)); });
+    for (size_t step = 1; step < parts; step *= 2)
+        secondlayer::parallel(parts / (2 * step), threads, [&](size_t p) { std::inplace_merge(at(2 * p * step), at((2 * p + 1) * step), at((2 * p + 2) * step)); });
+}
+
+}  // namespace
+
 UnitigGraph UnitigGraph::build(const KmerTable& solid, int k, int threads) {
     UnitigGraph g;
     g.k_ = k;
+    g.threads_ = threads;
     if (solid.size() == 0) return g;
-
-    auto isSolid = [&](Kmer x) { return solid.contains(canonical(x, k)); };
-    auto covOf = [&](Kmer x) { return static_cast<double>(solid.get(canonical(x, k))); };
-
-    auto outNbrs = [&](Kmer x, Kmer* dst) {
-        int n = 0;
-        for (int b = 0; b < 4; ++b) {
-            Kmer y = pushBack(x, b, k);
-            if (isSolid(y)) dst[n++] = y;
-        }
-        return n;
-    };
-    auto inNbrs = [&](Kmer x, Kmer* dst) {
-        int n = 0;
-        for (int b = 0; b < 4; ++b) {
-            Kmer y = pushFront(x, b, k);
-            if (isSolid(y)) dst[n++] = y;
-        }
-        return n;
-    };
-
-    std::vector<Kmer> keys;
-    keys.reserve(solid.size());
-    solid.forEach([&](Kmer key, uint32_t) { keys.push_back(key); });
-    // forEach yields open-addressing slot order, and which of two colliding keys
-    // takes the earlier slot depends on insertion order, which the sharded
-    // counter does not fix. Every later decision -- node ids, which orientation
-    // of a unitig is stored, the sweep order of the greedy simplifications --
-    // follows from this order, so it is sorted rather than left to chance.
-    ::steady::sort(keys.begin(), keys.end());
-
-    KmerTable visited;
-    size_t placedKmers = 0;
-
-    Kmer nb[4], nb2[4];
-
-    // Walks right from `start`, consuming k-mers into a new unitig.
-    auto extend = [&](Kmer start) {
-        std::string seq = kmerToString(start, k);
-        Kmer cur = start;
-        visited.put(canonical(cur, k), 1);
-        double covSum = covOf(cur);
-        size_t nk = 1;
-
-        while (true) {
-            if (outNbrs(cur, nb) != 1) break;
-            Kmer nxt = nb[0];
-            if (inNbrs(nxt, nb2) != 1) break;
-            if (visited.contains(canonical(nxt, k))) break;   // closed a cycle
-            seq += codeBase(lowBase(nxt));
-            cur = nxt;
-            visited.put(canonical(cur, k), 1);
-            covSum += covOf(cur);
-            ++nk;
-        }
-        Unitig u;
-        u.seq = std::move(seq);
-        u.coverage = nk ? covSum / static_cast<double>(nk) : 0;
-        g.nodes.push_back(std::move(u));
-    };
-
-    // Deciding which k-mers start a unitig is a pure function of `solid`: it
-    // touches no shared state, and at eight table probes per k-mer per
-    // orientation it is the bulk of construction. Doing it up front across
-    // threads leaves the walk itself sequential, so unitigs come out in exactly
-    // the same order and the assembly stays byte-identical.
+    using secondlayer::parallel;
     util::Timer phaseTimer;
-    const bool phaseDebug = env::present("TESSERACT_GRAPH_PHASES");
-    const double tKeys = phaseTimer.elapsed();
 
-    std::vector<uint8_t> startFlag(keys.size() * 2, 0);
+    // Work on the table is shared out in stretches of its places. What is collected from them is sorted by the word:
+    // where two colliding words stand depends on which was put in first, which the counter does not fix, and every
+    // later decision -- node ids, which orientation of a unitig is stored, the sweep order of the greedy
+    // simplifications -- follows from the order of the unitigs.
+    const size_t capacity = solid.capacity();
+    constexpr size_t kPart = size_t{1} << 14;
+    const size_t parts = (capacity + kPart - 1) / kPart;
+    auto eachWord = [&](size_t part, auto&& give) {
+        for (size_t i = part * kPart, end = std::min(capacity, i + kPart); i < end; ++i) {
+            solid.prefetchAt(i + 16);
+            if (solid.countAt(i) != 0) give(i, solid.keyAt(i));
+        }
+    };
+
+    // The neighbours of every word, one byte per place: bit b, base b can follow the word; bit 4 + b, base b can stand
+    // before it. For the reverse complement the same byte is read crosswise.
+    std::vector<uint8_t> around(capacity, 0);
+    parallel(parts, threads, [&](size_t part) {
+        constexpr size_t kAhead = 16;   // words whose neighbours are fetched together
+        size_t place[kAhead], n = 0;
+        Kmer near[kAhead][8];
+        auto settle = [&]() {
+            for (size_t j = 0; j < n; ++j) for (int b = 0; b < 8; ++b) solid.prefetchWord(near[j][b]);
+            for (size_t j = 0; j < n; ++j) {
+                uint8_t bits = 0;
+                for (int b = 0; b < 8; ++b) if (solid.contains(near[j][b])) bits = static_cast<uint8_t>(bits | 1u << b);
+                around[place[j]] = bits;
+            }
+            n = 0;
+        };
+        eachWord(part, [&](size_t i, const Kmer& fwd) {
+            const Kmer rev = reverseComplement(fwd, k);
+            place[n] = i;
+            for (int b = 0; b < 4; ++b) {
+                const Kmer after = pushBack(fwd, b, k), afterRc = pushFrontRc(rev, b, k);
+                const Kmer before = pushFront(fwd, b, k), beforeRc = pushBack(rev, 3 - b, k);
+                near[n][b] = after < afterRc ? after : afterRc;
+                near[n][4 + b] = before < beforeRc ? before : beforeRc;
+                solid.prefetch(near[n][b]);
+                solid.prefetch(near[n][4 + b]);
+            }
+            if (++n == kAhead) settle();
+        });
+        settle();
+    });
+    const double tNeighbours = phaseTimer.elapsed();
+
+    // A word read in one direction, with its place in the table.
+    struct Step {
+        Kmer x, rc;
+        size_t place = 0;
+        bool forward = true;   // x is the canonical word
+        const Kmer& key() const { return forward ? x : rc; }
+    };
+    auto unplaced = [](const Kmer& x, const Kmer& rc) {
+        Step s;
+        s.x = x;
+        s.rc = rc;
+        s.forward = !(rc < x);
+        return s;
+    };
+    auto stepOf = [&](const Kmer& x, const Kmer& rc) {
+        Step s = unplaced(x, rc);
+        s.place = solid.slotOf(s.key());
+        return s;
+    };
+    static constexpr uint8_t kCrosswise[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};   // bit b to bit 3 - b
+    static constexpr int8_t kOnly[16] = {-1, 0, 1, -1, 2, -1, -1, -1, 3, -1, -1, -1, -1, -1, -1, -1};      // the only bit set, or -1
+    auto after = [&](const Step& s) { const uint8_t a = around[s.place]; return s.forward ? a & 15 : kCrosswise[a >> 4]; };
+    auto before = [&](const Step& s) { const uint8_t a = around[s.place]; return s.forward ? a >> 4 : kCrosswise[a & 15]; };
+    auto pushed = [&](const Step& s, int b) { return stepOf(pushBack(s.x, b, k), pushFrontRc(s.rc, b, k)); };
+    // The word that alone follows s and that s alone precedes: a unitig goes on there.
+    auto goesOn = [&](const Step& s, Step& next) {
+        const int b = kOnly[after(s)];
+        if (b < 0) return false;
+        next = pushed(s, b);
+        return kOnly[before(next)] >= 0;
+    };
+
+    // A word starts a unitig unless it is entered from a unique predecessor that itself continues uniquely into it.
+    struct Start {
+        Kmer word;        // canonical
+        uint8_t orient;   // 1: the unitig starts with its reverse complement
+        bool operator<(const Start& o) const { return word == o.word ? orient < o.orient : word < o.word; }
+    };
+    std::vector<Start> starts;
     {
-        int nt = threads > 0 ? threads : 1;
-        if (nt > static_cast<int>(keys.size())) nt = static_cast<int>(keys.size());
-        if (nt < 1) nt = 1;
-        std::vector<std::thread> pool;
-        pool.reserve(static_cast<size_t>(nt));
-        for (int t = 0; t < nt; ++t) {
-            pool.emplace_back([&, t]() {
-                // Counts solid successors; only the count is needed here.
-                auto outDegree = [&](Kmer x) {
-                    int n = 0;
-                    for (int b = 0; b < 4; ++b) {
-                        if (solid.contains(canonical(pushBack(x, b, k), k))) ++n;
-                    }
-                    return n;
-                };
-                for (size_t i = static_cast<size_t>(t); i < keys.size();
-                     i += static_cast<size_t>(nt)) {
-                    // keys are canonical, so one reverseComplement per key
-                    // serves both orientations.
-                    const Kmer fwd = keys[i];
-                    const Kmer rev = reverseComplement(fwd, k);
-                    for (int orient = 0; orient < 2; ++orient) {
-                        const Kmer x = orient == 0 ? fwd : rev;
-                        // A k-mer starts a unitig unless it is entered from a
-                        // unique predecessor that itself continues uniquely
-                        // into it.
-                        Kmer pred = 0;
-                        int nIn = 0;
-                        for (int b = 0; b < 4; ++b) {
-                            const Kmer y = pushFront(x, b, k);
-                            if (solid.contains(canonical(y, k))) { pred = y; ++nIn; }
-                        }
-                        const bool start = (nIn != 1) || (outDegree(pred) != 1);
-                        startFlag[i * 2 + static_cast<size_t>(orient)] = start ? 1 : 0;
-                    }
+        std::vector<std::vector<Start>> found(parts);
+        parallel(parts, threads, [&](size_t part) {
+            struct Asked { Start start; Step before; };      // the only word that can stand before it
+            std::array<Asked, 32> asked;
+            size_t n = 0;
+            auto settle = [&]() {
+                for (size_t j = 0; j < n; ++j) solid.prefetchWord(asked[j].before.key());
+                for (size_t j = 0; j < n; ++j) { Step& s = asked[j].before; s.place = solid.slotOf(s.key()); __builtin_prefetch(&around[s.place]); }
+                for (size_t j = 0; j < n; ++j) if (kOnly[after(asked[j].before)] < 0) found[part].push_back(asked[j].start);
+                n = 0;
+            };
+            eachWord(part, [&](size_t i, const Kmer& fwd) {
+                const Kmer rev = reverseComplement(fwd, k);
+                for (uint8_t orient = 0; orient < 2; ++orient) {
+                    Step s;
+                    s.x = orient == 0 ? fwd : rev;
+                    s.rc = orient == 0 ? rev : fwd;
+                    s.forward = orient == 0;
+                    s.place = i;
+                    const int b = kOnly[before(s)];
+                    if (b < 0) { found[part].push_back({fwd, orient}); continue; }
+                    asked[n] = {{fwd, orient}, unplaced(pushFront(s.x, b, k), pushBack(s.rc, 3 - b, k))};
+                    solid.prefetch(asked[n].before.key());
+                    if (++n == asked.size()) settle();
                 }
             });
-        }
-        for (auto& th : pool) th.join();
+            settle();
+        });
+        size_t n = 0;
+        for (const auto& f : found) n += f.size();
+        starts.reserve(n);
+        for (auto& f : found) starts.insert(starts.end(), f.begin(), f.end());
     }
+    sortShared(starts, threads);
+    const double tStarts = phaseTimer.elapsed();
 
-    const double tFlags = phaseTimer.elapsed();
-
-    // The walk is the bulk of construction -- 78-84% of build time once the
-    // start classification above was threaded -- and it parallelises exactly,
-    // because the walks are disjoint by construction. A step is only taken from
-    // `cur` to `nxt` when `cur` has one successor and `nxt` one predecessor,
-    // which makes `nxt` not a start; so no other walk begins there, and any walk
-    // reaching it must have come through `cur` and is therefore this one. The
-    // shared `visited` table was never arbitrating between walks. It was doing
-    // two other jobs, and each is handled separately below.
+    // The walk parallelises exactly, because the walks are disjoint by construction. A step is only taken from
+    // `cur` to `nxt` when `cur` has one successor and `nxt` one predecessor, which makes `nxt` not a start; so no
+    // other walk begins there, and any walk reaching it must have come through `cur` and is therefore this one.
     //
-    // Job one: stopping a walk that closes on itself. That collision can only
-    // be with the current walk, so a per-walk set does it.
-    // Job two: skipping a unitig's second discovery, from its other end. Both
-    // orientations are walked here and one is dropped afterwards -- the second
-    // walk retraces the first's nodes backwards and so yields exactly its
-    // reverse complement.
-    struct StartRef { uint32_t key; uint8_t orient; };
-    std::vector<StartRef> starts;
-    starts.reserve(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-        for (int orient = 0; orient < 2; ++orient) {
-            if (startFlag[i * 2 + static_cast<size_t>(orient)]) {
-                starts.push_back({static_cast<uint32_t>(i), static_cast<uint8_t>(orient)});
-            }
-        }
-    }
-
+    // A walk can only close on itself by turning round. It cannot come back to a word in the direction it was read:
+    // that word has one predecessor, so the walk would have come back to that one before, and so on down to the start,
+    // which has no such predecessor. And if it comes to the reverse of a word it has read, the word after that one is the
+    // reverse of the last word: so it is the last word itself, or the one before it (when the last is its own reverse).
+    //
+    // Every unitig is walked from both ends, and the walk that stands second in the order of the starts is dropped. The
+    // other end is a start unless the walk ended by turning round, and the walk from there reads the same words backwards.
+    // A word that is its own reverse starts the same walk twice.
     std::vector<Unitig> walked(starts.size());
-    std::vector<uint32_t> walkedKmers(starts.size(), 0);
-    {
-        int nt = threads > 0 ? threads : 1;
-        if (nt > static_cast<int>(starts.size())) nt = static_cast<int>(starts.size());
-        if (nt < 1) nt = 1;
-        std::vector<std::thread> pool;
-        pool.reserve(static_cast<size_t>(nt));
-        for (int t = 0; t < nt; ++t) {
-            pool.emplace_back([&, t]() {
-                std::unordered_set<Kmer, KmerHasher> seen;
-                Kmer lnb[4], lnb2[4];
-                auto lOut = [&](Kmer x, Kmer* dst) {
-                    int n = 0;
-                    for (int b = 0; b < 4; ++b) {
-                        Kmer y = pushBack(x, b, k);
-                        if (solid.contains(canonical(y, k))) dst[n++] = y;
-                    }
-                    return n;
-                };
-                auto lIn = [&](Kmer x, Kmer* dst) {
-                    int n = 0;
-                    for (int b = 0; b < 4; ++b) {
-                        Kmer y = pushFront(x, b, k);
-                        if (solid.contains(canonical(y, k))) dst[n++] = y;
-                    }
-                    return n;
-                };
-                for (size_t s = static_cast<size_t>(t); s < starts.size();
-                     s += static_cast<size_t>(nt)) {
-                    Kmer cur = starts[s].orient == 0
-                                   ? keys[starts[s].key]
-                                   : reverseComplement(keys[starts[s].key], k);
-                    seen.clear();
-                    std::string seq = kmerToString(cur, k);
-                    seen.insert(canonical(cur, k));
-                    double covSum = static_cast<double>(solid.get(canonical(cur, k)));
-                    uint32_t nk = 1;
-                    while (true) {
-                        if (lOut(cur, lnb) != 1) break;
-                        const Kmer nxt = lnb[0];
-                        if (lIn(nxt, lnb2) != 1) break;
-                        const Kmer cn = canonical(nxt, k);
-                        if (seen.count(cn)) break;   // closed a cycle
-                        seq += codeBase(lowBase(nxt));
-                        cur = nxt;
-                        seen.insert(cn);
-                        covSum += static_cast<double>(solid.get(cn));
-                        ++nk;
-                    }
-                    walked[s].seq = std::move(seq);
-                    walked[s].coverage = covSum / static_cast<double>(nk);
-                    walkedKmers[s] = nk;
-                }
-            });
-        }
-        for (auto& th : pool) th.join();
-    }
-
-    // Keep the first orientation of each unitig, in the order the sequential
-    // walk would have reached it.
-    {
-        std::unordered_set<std::string> emitted;
-        emitted.reserve(starts.size());
-        std::string rc;
-        for (size_t s = 0; s < starts.size(); ++s) {
-            const std::string& seq = walked[s].seq;
-            rc.assign(seq.rbegin(), seq.rend());
-            for (char& c : rc) {
-                switch (c) {
-                    case 'A': c = 'T'; break;
-                    case 'C': c = 'G'; break;
-                    case 'G': c = 'C'; break;
-                    case 'T': c = 'A'; break;
-                    default: break;
-                }
+    std::vector<uint32_t> walkedKmers(starts.size(), 0);   // 0: dropped
+    std::atomic<size_t> nextStart{0};
+    parallel(static_cast<size_t>(std::max(1, threads)), threads, [&](size_t) {
+        // Every step looks up a word in a table that is larger than any cache. A thread takes several walks at a time and turns to the next one
+        // while the memory for the step of this one is on its way.
+        struct Walk {
+            size_t s = 0, last = 0;      // its start; the place of the word before cur
+            Step cur, nxt;
+            std::string seq;
+            double covSum = 0;
+            uint32_t nk = 0;
+            int stage = 0;               // of the step to nxt: 0 its slot is asked for, 1 its letters too, 2 what stands around it
+        };
+        // Starts the step from w.cur; false if the walk ends there.
+        auto step = [&](Walk& w) {
+            const int b = kOnly[after(w.cur)];
+            if (b < 0) return false;
+            w.nxt = unplaced(pushBack(w.cur.x, b, k), pushFrontRc(w.cur.rc, b, k));
+            solid.prefetch(w.nxt.key());
+            w.stage = 0;
+            return true;
+        };
+        auto finish = [&](Walk& w, bool turned) {
+            const Step& cur = w.cur;
+            if (!turned) {
+                const Start other = cur.rc < cur.x ? Start{cur.rc, 0} : Start{cur.x, static_cast<uint8_t>(cur.x == cur.rc ? 0 : 1)};
+                if (other < starts[w.s]) return;
             }
-            if (emitted.count(seq < rc ? seq : rc)) continue;
-            emitted.insert(seq < rc ? seq : rc);
-            placedKmers += walkedKmers[s];
-            g.nodes.push_back(std::move(walked[s]));
+            walked[w.s].seq.assign(w.seq.data(), w.seq.size());
+            walked[w.s].coverage = w.covSum / static_cast<double>(w.nk);
+            walkedKmers[w.s] = w.nk;
+        };
+        // The next walk that takes a step; false when there is none left.
+        auto begin = [&](Walk& w) {
+            for (;;) {
+                w.s = nextStart.fetch_add(1, std::memory_order_relaxed);
+                if (w.s >= starts.size()) return false;
+                const Start& from = starts[w.s];
+                const Kmer rev = reverseComplement(from.word, k);
+                if (from.orient == 1 && rev == from.word) continue;
+                w.cur = from.orient == 0 ? stepOf(from.word, rev) : stepOf(rev, from.word);
+                w.last = w.cur.place;
+                w.seq = kmerToString(w.cur.x, k);
+                w.covSum = static_cast<double>(solid.countAt(w.cur.place));
+                w.nk = 1;
+                if (step(w)) return true;
+                finish(w, false);
+            }
+        };
+        std::vector<Walk> walks(16);
+        size_t n = 0;
+        while (n < walks.size() && begin(walks[n])) ++n;
+        while (n > 0) {
+            for (size_t i = 0; i < n;) {
+                Walk& w = walks[i];
+                if (w.stage == 0) { solid.prefetchWord(w.nxt.key()); w.stage = 1; ++i; continue; }
+                if (w.stage == 1) { w.nxt.place = solid.slotOf(w.nxt.key()); __builtin_prefetch(&around[w.nxt.place]); w.stage = 2; ++i; continue; }
+                bool goes = kOnly[before(w.nxt)] >= 0;
+                const bool turned = goes && (w.nxt.place == w.cur.place || w.nxt.place == w.last);
+                if (goes && !turned) {
+                    w.seq += codeBase(lowBase(w.nxt.x));
+                    w.last = w.cur.place;
+                    w.cur = w.nxt;
+                    w.covSum += static_cast<double>(solid.countAt(w.cur.place));
+                    ++w.nk;
+                    goes = step(w);
+                }
+                if (goes && !turned) { ++i; continue; }
+                finish(w, turned);
+                if (begin(w)) { ++i; continue; }
+                if (--n > i) std::swap(walks[i], walks[n]);
+            }
         }
-    }
+    });
+    size_t placedKmers = 0, kept = 0;
+    for (const uint32_t n : walkedKmers) { placedKmers += n; kept += n != 0; }
+    g.nodes.reserve(kept);
+    for (size_t s = 0; s < walked.size(); ++s) if (walkedKmers[s] != 0) g.nodes.push_back(std::move(walked[s]));
+    std::vector<Unitig>().swap(walked);
 
     // Whatever remains lies on a cycle where every k-mer has in-degree and
     // out-degree 1, so no start exists; break each such cycle arbitrarily.
     // Emitted unitigs partition the solid set, so anything left over shows up
     // as a shortfall in the k-mer count -- and when there is none, which is the
-    // usual case, the marking pass this needs is skipped entirely.
+    // usual case for a single genome, the marking pass this needs is skipped entirely.
     if (placedKmers < solid.size()) {
-        for (const Unitig& u : g.nodes) {
-            Kmer fwd = 0;
-            int valid = 0;
-            for (size_t p = 0; p < u.seq.size(); ++p) {
-                const int b = baseCode(u.seq[p]);
-                if (b < 0) { valid = 0; continue; }
+        std::vector<std::atomic<uint64_t>> visited(capacity / 64 + 1);   // one bit per place
+        auto visit = [&](size_t place) { visited[place >> 6].fetch_or(uint64_t{1} << (place & 63), std::memory_order_relaxed); };
+        auto wasVisited = [&](size_t place) { return ((visited[place >> 6].load(std::memory_order_relaxed) >> (place & 63)) & 1) != 0; };
+        parallel(g.nodes.size(), threads, [&](size_t u) {
+            Kmer fwd = 0, rc = 0;
+            const std::string& seq = g.nodes[u].seq;
+            for (size_t p = 0; p < seq.size(); ++p) {
+                const int b = baseCode(seq[p]);
                 fwd = pushBack(fwd, b, k);
-                if (++valid >= k) visited.put(canonical(fwd, k), 1);
+                rc = pushFrontRc(rc, b, k);
+                if (p + 1 >= static_cast<size_t>(k)) visit(solid.slotOf(fwd < rc ? fwd : rc));
             }
-        }
-        for (Kmer key : keys) {
-            if (visited.contains(key)) continue;
-            extend(key);
+        });
+        std::vector<std::vector<Kmer>> found(parts);
+        parallel(parts, threads, [&](size_t part) { eachWord(part, [&](size_t i, const Kmer& x) { if (!wasVisited(i)) found[part].push_back(x); }); });
+        std::vector<Kmer> left;
+        for (const auto& f : found) left.insert(left.end(), f.begin(), f.end());
+        sortShared(left, threads);
+        for (const Kmer& start : left) {
+            Step cur = stepOf(start, reverseComplement(start, k)), nxt;
+            if (wasVisited(cur.place)) continue;
+            Unitig u;
+            u.seq = kmerToString(start, k);
+            visit(cur.place);
+            double covSum = static_cast<double>(solid.countAt(cur.place));
+            size_t nk = 1;
+            while (goesOn(cur, nxt) && !wasVisited(nxt.place)) {
+                u.seq += codeBase(lowBase(nxt.x));
+                cur = nxt;
+                visit(cur.place);
+                covSum += static_cast<double>(solid.countAt(cur.place));
+                ++nk;
+            }
+            u.coverage = covSum / static_cast<double>(nk);
+            g.nodes.push_back(std::move(u));
         }
     }
 
     const double tWalk = phaseTimer.elapsed();
 
     // ---- link the unitigs ----
-    // (timing for this phase is reported at the end of build)
     std::unordered_map<Kmer, std::pair<uint32_t, uint8_t>, KmerHasher> entry;
     entry.reserve(g.nodes.size() * 2);
-    for (uint32_t i = 0; i < g.nodes.size(); ++i) {
+    std::vector<std::array<Step, 2>> leaving(g.nodes.size());   // the word that runs out of either end
+    parallel(g.nodes.size(), threads, [&](size_t i) {
         const std::string& s = g.nodes[i].seq;
         bool ok = false;
-        Kmer first = stringToKmer(s, k, ok);
-        if (ok) entry.emplace(first, std::make_pair(i, static_cast<uint8_t>(0)));
-        Kmer last = stringToKmer(s.substr(s.size() - static_cast<size_t>(k)), k, ok);
-        if (ok) entry.emplace(reverseComplement(last, k), std::make_pair(i, static_cast<uint8_t>(1)));
+        const Kmer first = stringToKmer(s, k, ok), last = stringToKmer(s.substr(s.size() - static_cast<size_t>(k)), k, ok);
+        leaving[i] = {stepOf(reverseComplement(first, k), first), stepOf(last, reverseComplement(last, k))};
+    });
+    for (uint32_t i = 0; i < g.nodes.size(); ++i) {
+        entry.emplace(leaving[i][0].rc, std::make_pair(i, static_cast<uint8_t>(0)));
+        entry.emplace(leaving[i][1].rc, std::make_pair(i, static_cast<uint8_t>(1)));
     }
+    std::vector<std::array<Link, 8>> met(g.nodes.size());       // four per end, by the base that follows
+    std::vector<uint8_t> meets(g.nodes.size(), 0);
+    parallel(g.nodes.size(), threads, [&](size_t i) {
+        for (size_t e = 0; e < 2; ++e) {
+            const int out = after(leaving[i][e]);
+            for (int b = 0; b < 4; ++b) {
+                if (!((out >> b) & 1)) continue;
+                const auto it = entry.find(pushBack(leaving[i][e].x, b, k));
+                if (it == entry.end()) continue;
+                const size_t at = e * 4 + static_cast<size_t>(b);
+                met[i][at] = Link{it->second.first, it->second.second};
+                meets[i] = static_cast<uint8_t>(meets[i] | 1u << at);
+            }
+        }
+    });
+    for (uint32_t i = 0; i < g.nodes.size(); ++i)
+        for (const int e : {1, 0})
+            for (size_t at = static_cast<size_t>(e) * 4, b = 0; b < 4; ++b, ++at)
+                if ((meets[i] >> at) & 1) g.addLink(i, e, met[i][at].to, met[i][at].toEnd);
 
-    for (uint32_t i = 0; i < g.nodes.size(); ++i) {
-        const std::string& s = g.nodes[i].seq;
-        bool ok = false;
-        Kmer last = stringToKmer(s.substr(s.size() - static_cast<size_t>(k)), k, ok);
-        if (ok) {
-            for (int b = 0; b < 4; ++b) {
-                Kmer y = pushBack(last, b, k);
-                if (!isSolid(y)) continue;
-                auto it = entry.find(y);
-                if (it != entry.end()) g.addLink(i, 1, it->second.first, it->second.second);
-            }
-        }
-        Kmer firstRc = 0;
-        Kmer first = stringToKmer(s, k, ok);
-        if (ok) {
-            firstRc = reverseComplement(first, k);
-            for (int b = 0; b < 4; ++b) {
-                Kmer y = pushBack(firstRc, b, k);
-                if (!isSolid(y)) continue;
-                auto it = entry.find(y);
-                if (it != entry.end()) g.addLink(i, 0, it->second.first, it->second.second);
-            }
-        }
-    }
-    if (phaseDebug) {
+    if (env::present("TESSERACT_GRAPH_PHASES")) {
         const double tLink = phaseTimer.elapsed();
         std::fprintf(stderr,
-                     "      [graph k=%d] keys %.2fs  startFlags %.2fs  walk %.2fs  link %.2fs\n",
-                     k, tKeys, tFlags - tKeys, tWalk - tFlags, tLink - tWalk);
+                     "      [graph k=%d] neighbours %.2fs  starts %.2fs  walk %.2fs  link %.2fs\n",
+                     k, tNeighbours, tStarts - tNeighbours, tWalk - tStarts, tLink - tWalk);
     }
     return g;
 }
@@ -646,7 +708,7 @@ namespace {
 struct SimplePath {
     uint32_t endNode = 0;
     int endEnd = 0;
-    std::string seq;
+    size_t length = 0;          // letters of the path
     double minCov = 0;
     std::vector<uint32_t> nodes;
     std::vector<int> entries;   // v1.8 SC: the end each node is entered through (0 = traversed forward)
@@ -679,8 +741,7 @@ size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLose
     size_t popped = 0;
     const size_t ov = static_cast<size_t>(k_ - 1);
 
-    // Follows a link through unbranching nodes, collecting the traversed
-    // sequence until a branch point or the length budget is reached.
+    // Follows a link through unbranching nodes until a branch point or the length budget is reached.
     auto walk = [&](const Link& start, size_t budget) {
         SimplePath p;
         uint32_t cur = start.to;
@@ -688,14 +749,12 @@ size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLose
         for (int step = 0; step < 12; ++step) {
             if (nodes[cur].deleted) return p;
             const int exit = 1 - entry;
-            std::string s = (entry == 0) ? nodes[cur].seq : reverseComplement(nodes[cur].seq);
-            if (p.seq.empty()) p.seq = s;
-            else p.seq += s.substr(ov);
+            p.length += p.length == 0 ? nodes[cur].seq.size() : nodes[cur].seq.size() - ov;
             p.nodes.push_back(cur);
             p.entries.push_back(entry);
             p.minCov = p.nodes.size() == 1 ? nodes[cur].coverage
                                            : std::min(p.minCov, nodes[cur].coverage);
-            if (p.seq.size() > budget) return p;
+            if (p.length > budget) return p;
 
             if (nodes[cur].ends[entry].size() != 1) return p;   // re-entrant branch
             if (nodes[cur].ends[exit].size() != 1) return p;    // diverges again
@@ -714,6 +773,15 @@ size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLose
             entry = nxt.toEnd;
         }
         return p;
+    };
+    auto textOf = [&](const SimplePath& p) {
+        std::string s;
+        for (size_t q = 0; q < p.nodes.size(); ++q) {
+            const std::string t = oriented(p.nodes[q], p.entries[q]);
+            if (q == 0) s = t;
+            else s += t.substr(ov);
+        }
+        return s;
     };
 
     for (uint32_t u = 0; u < nodes.size(); ++u) {
@@ -734,7 +802,8 @@ size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLose
                     if (a.nodes.front() == b.nodes.front()) continue;
 
                     const int band = static_cast<int>(std::max<size_t>(8, maxLen / 10));
-                    if (sequenceIdentity(a.seq, b.seq, band) < minIdentity) continue;
+                    const std::string aText = textOf(a), bText = textOf(b);
+                    if (!identityAtLeast(aText, bText, band, minIdentity)) continue;
 
                     const SimplePath& loser = (a.minCov <= b.minCov) ? a : b;
                     const SimplePath& winner = (a.minCov <= b.minCov) ? b : a;
@@ -818,7 +887,7 @@ size_t UnitigGraph::popBubbles(size_t maxLen, double minIdentity, double maxLose
                         gi.relativeOnly = (relativeLoser || strandPop) && overCap;
                         gi.ratio = strandPop && winner.minCov > 0 ? loser.minCov / winner.minCov : rel;
                         gi.needSingleEdit = true;
-                        gi.singleEdit = withinOneEdit(a.seq, b.seq);
+                        gi.singleEdit = withinOneEdit(aText, bText);
                         const BubbleGuardVerdict gv = bubbleGuard(gi);
                         bool block = gv.block;
                         if (block && sc && strandBypass && std::string(gv.reason) == "R7_copy_difference") {
@@ -1216,31 +1285,58 @@ namespace {
 // nothing. On a graph from build() it is always 0: build() links every exact (k-1)
 // overlap between solid k-mers, and links only disappear with the node they touch.
 // Costs O(dead ends * k), against joinDeadEnds' copy of every dead-end unitig.
-size_t countExactK1DeadEndPairs(const UnitigGraph& g) {
+size_t countExactK1DeadEndPairs(const UnitigGraph& g, int threads) {
     if (g.k() < 2) return 0;
     const size_t K1 = static_cast<size_t>(g.k() - 1);
-    std::unordered_map<std::string, std::vector<uint32_t>> heads;
-    std::vector<std::pair<uint32_t, std::string>> tails;
+    struct End { uint32_t u; int e; uint64_t leaves, arrives; };   // a number each for the two texts, the same for the same text
+    std::vector<End> ends;
     for (uint32_t u = 0; u < g.nodes.size(); ++u) {
         const Unitig& U = g.nodes[u];
         if (U.deleted || U.seq.size() < K1) continue;
-        const size_t L = U.seq.size();
-        for (int e = 0; e < 2; ++e) {
-            if (!U.ends[e].empty()) continue;
-            // Leaving end e: the sequence runs out of end 1 forward, out of end 0 reversed.
-            std::string tail = e == 1 ? U.seq.substr(L - K1) : reverseComplement(U.seq.substr(0, K1));
-            heads[reverseComplement(tail)].push_back(u);   // what arrives at this end
-            tails.emplace_back(u, std::move(tail));
-        }
+        for (int e = 0; e < 2; ++e) if (U.ends[e].empty()) ends.push_back({u, e, 0, 0});
     }
-    size_t pairs = 0;
-    for (const auto& t : tails) {
-        auto it = heads.find(t.second);
-        if (it == heads.end()) continue;
-        for (uint32_t h : it->second) {
-            if (h != t.first) ++pairs;
+    // Leaving end e: the sequence runs out of end 1 forward, out of end 0 reversed.
+    auto leaving = [&](const End& x) {
+        const std::string& seq = g.nodes[x.u].seq;
+        return x.e == 1 ? seq.substr(seq.size() - K1) : reverseComplement(seq.substr(0, K1));
+    };
+    constexpr size_t kBlock = 256;
+    secondlayer::parallel((ends.size() + kBlock - 1) / kBlock, threads, [&](size_t block) {
+        for (size_t i = block * kBlock, end = std::min(ends.size(), i + kBlock); i < end; ++i) {
+            End& x = ends[i];
+            const std::string& seq = g.nodes[x.u].seq;
+            const char* at = seq.data() + (x.e == 1 ? seq.size() - K1 : 0);
+            Kmer word;
+            bool plain = g.k() <= kMaxK;   // and A, C, G and T only
+            for (size_t p = 0; p < K1 && plain; ++p) {
+                plain = at[p] == 'A' || at[p] == 'C' || at[p] == 'G' || at[p] == 'T';
+                word = shiftLeft2(word);
+                word.w[0] |= static_cast<uint64_t>(baseCode(at[p]) & 3);
+            }
+            if (plain) {
+                x.leaves = kmerHash(word);
+                x.arrives = kmerHash(reverseComplement(word, static_cast<int>(K1)));   // what arrives at this end
+                if (x.e == 0) std::swap(x.leaves, x.arrives);
+            } else {
+                const std::string tail = leaving(x);
+                x.leaves = std::hash<std::string>()(tail);
+                x.arrives = std::hash<std::string>()(reverseComplement(tail));
+            }
         }
-    }
+    });
+    std::vector<std::pair<uint64_t, uint32_t>> heads(ends.size());
+    for (size_t i = 0; i < ends.size(); ++i) heads[i] = {ends[i].arrives, static_cast<uint32_t>(i)};
+    sortShared(heads, threads);
+    std::atomic<size_t> pairs{0};
+    secondlayer::parallel((ends.size() + kBlock - 1) / kBlock, threads, [&](size_t block) {
+        size_t here = 0;
+        for (size_t i = block * kBlock, end = std::min(ends.size(), i + kBlock); i < end; ++i) {
+            const End& t = ends[i];
+            for (auto h = std::lower_bound(heads.begin(), heads.end(), std::make_pair(t.leaves, uint32_t{0})); h != heads.end() && h->first == t.leaves; ++h)
+                here += ends[h->second].u != t.u && leaving(t) == reverseComplement(leaving(ends[h->second]));
+        }
+        pairs += here;
+    });
     return pairs;
 }
 
@@ -1335,11 +1431,10 @@ size_t UnitigGraph::closeGapsByOverlap(size_t minIntersection,
         if (nodes[u].seq.size() < K1) continue;
         for (int e = 0; e < 2; ++e) {
             if (!nodes[u].ends[e].empty()) continue;
-            const std::string out = e == 1 ? nodes[u].seq : reverseComplement(nodes[u].seq);
-            ends.push_back({u, e, out.substr(out.size() - K1), std::string()});
-            // What arrives at this end, read in the direction a joiner would traverse.
-            const std::string in = e == 0 ? nodes[u].seq : reverseComplement(nodes[u].seq);
-            ends.back().head = in.substr(0, K1);
+            // The letters at this end as a joiner leaves it, and as one who arrives reads them.
+            const std::string& seq = nodes[u].seq;
+            const std::string last = e == 1 ? seq.substr(seq.size() - K1) : seq.substr(0, K1);
+            ends.push_back({u, e, e == 1 ? last : reverseComplement(last), e == 0 ? last : reverseComplement(last)});
         }
     }
     if (ends.size() < 2) return 0;
@@ -1465,29 +1560,40 @@ size_t UnitigGraph::closeGapsByOverlap(size_t minIntersection,
     } else {
     size_t added = 0, tested = 0;
     std::vector<char> used(ends.size(), 0);
-    for (size_t i = 0; i < ends.size(); ++i) {
-        if (used[i] || nodes[ends[i].u].deleted) continue;
-        bool joined = false;
-        // Largest overlap first -- the smallest gap that matches exactly, as SPAdes does.
-        // Stop one short of K1: an overlap of exactly k-1 is the zero gap, which is
-        // joinDeadEnds' territory and which SPAdes refuses outright.
-        for (size_t ov = K1 - 1; ov >= minIntersection && !joined; --ov) {
-            const std::string suffix = ends[i].tail.substr(K1 - ov);
-            auto it = byPrefix.find(suffix.substr(0, minIntersection));
-            if (it == byPrefix.end()) continue;
-            for (size_t j : it->second) {
-                if (j == i || used[j]) continue;
-                if (ends[j].u == ends[i].u) continue;           // never join a unitig to itself
-                if (nodes[ends[j].u].deleted) continue;
+    // What stands against an end is looked up on all threads, a stretch of ends at a time; who gets whom is decided in
+    // the order of the ends.
+    struct Against { size_t j, ov; bool fits; };
+    constexpr size_t kStretch = 4096, kBlock = 64;
+    std::vector<std::vector<Against>> against(std::min(kStretch, ends.size()));
+    for (size_t from = 0; from < ends.size(); from += kStretch) {
+        const size_t to = std::min(ends.size(), from + kStretch);
+        secondlayer::parallel((to - from + kBlock - 1) / kBlock, threads_, [&](size_t block) {
+            for (size_t i = from + block * kBlock, end = std::min(to, i + kBlock); i < end; ++i) {
+                std::vector<Against>& found = against[i - from];
+                found.clear();
+                if (used[i]) continue;
+                // Largest overlap first -- the smallest gap that matches exactly, as SPAdes does.
+                // Stop one short of K1: an overlap of exactly k-1 is the zero gap, which is
+                // joinDeadEnds' territory and which SPAdes refuses outright.
+                for (size_t ov = K1 - 1; ov >= minIntersection; --ov) {
+                    const auto it = byPrefix.find(ends[i].tail.substr(K1 - ov, minIntersection));
+                    if (it == byPrefix.end()) continue;
+                    const std::string suffix = ends[i].tail.substr(K1 - ov);
+                    for (size_t j : it->second)
+                        if (j != i && ends[j].u != ends[i].u) found.push_back({j, ov, eligible(i, j, ov, suffix)});   // never join a unitig to itself
+                }
+            }
+        });
+        for (size_t i = from; i < to; ++i) {
+            if (used[i] || nodes[ends[i].u].deleted) continue;
+            for (const Against& x : against[i - from]) {
+                if (used[x.j] || nodes[ends[x.j].u].deleted) continue;
                 ++tested;
-                if (!eligible(i, j, ov, suffix)) continue;
-                if (!insertBridge(i, j, ov)) continue;
-                used[i] = used[j] = 1;
+                if (!x.fits || !insertBridge(i, x.j, x.ov)) continue;
+                used[i] = used[x.j] = 1;
                 ++added;
-                joined = true;
                 break;
             }
-            if (ov == minIntersection) break;
         }
     }
     if (pairsTested) *pairsTested = tested;
@@ -1668,6 +1774,10 @@ void UnitigGraph::simplifyRun(double meanCoverage, int readLength, bool verbose,
     // keep going at the ramp reached (1.0) until a round changes nothing, 64 rounds at most. The SPAdes schedule has its
     // own convergence rule and takes precedence.
     const bool converge = v18g.simplifyConverge && !cleanupPass && !spadesLoop;
+    // TESSERACT_ROUNDS_TO_FULL (default off, on for --meta): the bounds rise from round to round, and without it the first
+    // quiet round ends them. In a mixture the bound for loose pieces reaches the depth of one word only near the end, so
+    // whether some 8,000 of them go or stay hung on one last tip in round 7 (a simulated mixture, k=77 against k=87).
+    const bool toFullRamp = env::on("TESSERACT_ROUNDS_TO_FULL", false) && !cleanupPass;
     constexpr int kConvergeCap = 64;
     const int roundLimit = cleanupPass ? 10 : (spadesLoop ? 20 : (converge ? std::max(maxRounds, kConvergeCap) : maxRounds));
     for (int round = 0; round < roundLimit; ++round) {
@@ -1871,7 +1981,7 @@ void UnitigGraph::simplifyRun(double meanCoverage, int readLength, bool verbose,
         // the graph and st.merged are unchanged.
         joinSetting = joinOverlap;
         if (joinOverlap > 0 && !cleanupPass) {
-            const size_t pairs = countExactK1DeadEndPairs(*this);
+            const size_t pairs = countExactK1DeadEndPairs(*this, threads_);
             jdePairs += pairs;
             if (pairs > 0) {
                 st.deadEndsJoined = joinDeadEnds(joinOverlap);
@@ -1917,6 +2027,8 @@ void UnitigGraph::simplifyRun(double meanCoverage, int readLength, bool verbose,
             if (round >= 1 && changes == 0) break;    // two passes always, then until quiet
         } else if (spadesLoop) {
             if (round >= 10 && changes == 0) break;   // the ten ramped iterations always run
+        } else if (toFullRamp && ramp < 1.0) {
+            continue;   // a quiet round below full strength says nothing about the stronger ones
         } else if (converge) {
             if (changes == 0) break;   // quiet where 1.7 would stop; never forced up to ramp 1.0 (S1)
         } else if (changes == 0) {

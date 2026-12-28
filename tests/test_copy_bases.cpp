@@ -125,6 +125,61 @@ void testRun() {
     expect(audit == planted && listed.size() == changes.size(), "audit lists and does not write");
     run(one, files, 1, true, listed);
     expect(one == records, "one thread = three threads");
+    for (const size_t room : {size_t(1), size_t(20000)}) {   // a turn for each piece, and for some of them
+        std::vector<std::string> parts = planted;
+        copybases::holdPlacements(room);
+        const Stats turns = run(parts, files, 3, true, listed);
+        copybases::holdPlacements(0);
+        bool same = parts == records && listed.size() == changes.size() && turns.stands == s.stands && turns.open == s.open && turns.refuted == s.refuted && turns.clashes == s.clashes;
+        for (size_t i = 0; same && i < listed.size(); ++i) same = listed[i].position == changes[i].position && listed[i].why.odds == changes[i].why.odds && listed[i].why.home == changes[i].why.home && listed[i].why.away == changes[i].why.away;
+        expect(same, "the placements held in parts = held at once");
+    }
+
+    // The same reads in every form the loader takes: a blank line between records, FASTA on one line and on lines of
+    // different lengths, lower case.
+    std::vector<std::string> pair[2];
+    for (int m = 0; m < 2; ++m) {
+        gzFile in = gzopen((m ? f2 : f1).c_str(), "rb");
+        char line[4096];
+        for (size_t i = 0; gzgets(in, line, sizeof(line)); ++i) if (i % 4 == 1) pair[m].push_back(std::string(line, 120));
+        gzclose(in);
+    }
+    for (const char* form : {"blank line", "FASTA", "FASTA in lines", "lower case"}) {
+        const std::string what = form, g1 = dir + "/form_1", g2 = dir + "/form_2";
+        for (int m = 0; m < 2; ++m) {
+            std::FILE* out = std::fopen((m ? g2 : g1).c_str(), "w");
+            for (size_t i = 0; i < pair[m].size(); ++i) {
+                std::string x = pair[m][i];
+                if (what == "lower case") for (char& c : x) c = static_cast<char>(c + 32);
+                if (what == "FASTA") std::fprintf(out, ">r\n%s\n", x.c_str());
+                else if (what == "FASTA in lines") std::fprintf(out, ">r\n%s\n%s\n", x.substr(0, 1 + i % 119).c_str(), x.substr(1 + i % 119).c_str());
+                else std::fprintf(out, "@r\n%s\n+\n%s\n%s", x.c_str(), std::string(x.size(), 'I').c_str(), what == "blank line" && i == 9 ? "\n" : "");
+            }
+            std::fclose(out);
+        }
+        std::vector<std::string> again = planted;
+        const Stats q = run(again, {{g1, g2, false}}, 3, true, listed);
+        expect(q.pairs == s.pairs && again == records, "the same reads, " + what + ": " + std::to_string(q.pairs) + " of " + std::to_string(s.pairs) + " pairs");
+        // And from memory, as the assembler hands them over; a form that is not held is read from the file.
+        std::vector<certainty::Library> kept{{g1, g2, false}};
+        certainty::hold(kept);
+        again = planted;
+        const Stats h = run(again, kept, 3, true, listed);
+        expect((kept[0].held != nullptr) == (what == "lower case") && h.pairs == s.pairs && again == records, "the same reads held, " + what + ": " + std::to_string(h.pairs) + " of " + std::to_string(s.pairs) + " pairs");
+        std::remove(g1.c_str());
+        std::remove(g2.c_str());
+    }
+
+    {   // Held reads are capitals; the qualities, letters of the alphabet too, stay as they are.
+        const std::string g1 = dir + "/case_1", g2 = dir + "/case_2";
+        for (const std::string& x : {g1, g2}) { std::FILE* out = std::fopen(x.c_str(), "w"); std::fputs("@r\nacgtNnACgu\n+\nabcxyzABC!\n", out); std::fclose(out); }
+        const auto kept = certainty::HeldPairs::read(g1, g2, 1 << 20);
+        size_t good = 0;
+        if (kept) kept->each(0, 1, [&](size_t, const char* text, size_t n) { good += std::string(text, 2 * n + 1) == "ACGTNNACGU\nabcxyzABC!"; });
+        expect(good == 2, "held letters are capitals, the qualities stay");
+        std::remove(g1.c_str());
+        std::remove(g2.c_str());
+    }
 
     // The same with other reads.
     for (unsigned seed = 1; seed <= 4; ++seed) {

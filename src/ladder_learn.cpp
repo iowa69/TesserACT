@@ -1,4 +1,5 @@
 #include "ladder_learn.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <cmath>
@@ -375,10 +376,10 @@ std::vector<Evidence> collect(const SequenceStore& reads, const std::vector<Junc
             }
         }
     };
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (size_t t = 1; t < nt; ++t) pool.emplace_back(work, t);
     work(0);
-    for (std::thread& th : pool) th.join();
+    for (auto& th : pool) th.join();
     for (size_t w = 0; w < js.size(); ++w) {
         std::vector<std::array<int64_t, 4>> col(bases ? 0 : static_cast<size_t>(columnEnd(js[w]) - columnBegin(js[w])), {{0, 0, 0, 0}});
         std::vector<std::vector<uint32_t>> copies;

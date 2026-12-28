@@ -44,7 +44,7 @@ constexpr Spec CR(const char* n, const char* words, double lo, double hi) {
 // number, narrowed where the result is later converted to an integer type and a larger
 // value would make that conversion undefined. Defaults live at the call sites.
 const Spec kTable[] = {
-    C("TESSERACT_RULES", "alpha|release"),                   // which rules act without being asked (rules.h); default alpha
+    C("TESSERACT_RULES", "alpha|thin|release"),              // which rules act without being asked (rules.h); default alpha
     // k-mer ladder, counting and carry-over (assembler.cpp)
     R("TESSERACT_QC_MIN_KCOV", -kAny, kAny),                 // <= 0 disables
     I("TESSERACT_QC_MIN_RUNGS", 0, kIntMax),                 // size_t
@@ -60,11 +60,14 @@ const Spec kTable[] = {
     K("TESSERACT_QC_INSERT", Kind::Switch),
     I("TESSERACT_THIN_CORES", 0, 2),                         // a contig that runs through a stretch two places share, each with a lost arm, is cut when molecules tie the arms the other way: 0 off, 1 act, 2 log only
     I("TESSERACT_MOSAIC", 0, 3),                             // a finished contig that runs from one place into another is opened, or gets the letters of its own molecules; what the second layer joins or links is asked the same and left out when it runs into another place: 0 off, 1 act (one of the alpha rules), 2 log only, 3 act and open guesses too (mosaic.h)
+    K("TESSERACT_MOSAIC_RIM", Kind::Binary),                 // mosaic: how often a pair ties strangers is learned where contigs are long enough to count them; without it the share stays at one half when the longest contig has 7.5 to 10 kb
+    K("TESSERACT_MOSAIC_MIRROR", Kind::Binary),              // mosaic: molecules that come are heard as far behind a cut as those that leave before it, so that a contig and its other strand get the same answer
     I("TESSERACT_WEAK_KMER", 0, 2),                          // k-mers below the cutoff witnessed between two vacant ends: 0 off, 1 admit, 2 log only
     // gap closing (assembler.cpp, gap_evidence.cpp)
     I("TESSERACT_GAPCLOSE", 0, kIntMax),                     // size_t
     I("TESSERACT_GAPCLOSE_VOTES", 0, kIntMax),               // uint32_t
     I("TESSERACT_SCAFFOLD_ODDS", 0, 2),                      // scaffold joins below the pair count, on odds calibrated on impossible pairs (src/join_odds.h): 0 off, 1 act, 2 audit
+    K("TESSERACT_ODDS_RIVAL_SUM", Kind::Binary),             // those odds add up the rivals of a join; without it: all places of an end less the join itself, which is 0 for a ratio above 1e16 times theirs
     I("TESSERACT_GAPCLOSE_STUB", 0, kIntMax),                // size_t, max bases shed per end
     I("TESSERACT_GAPCLOSE_STUB_MIN", 0, kIntMax),            // size_t, min overlap after shedding
     K("TESSERACT_GAPFILL_BACKOFF_UNSPANNED", Kind::Switch),  // gapfill.cpp: fix 11 for unspanned gaps
@@ -78,11 +81,18 @@ const Spec kTable[] = {
     // read correction, coverage and polishing
     K("TESSERACT_EC_REQUIRE_UNIQUE_BEST", Kind::Binary),
     K("TESSERACT_MATE_RESCUE", Kind::Binary),
+    I("TESSERACT_MATE_JOIN", 0, 2),                          // mates that overlap are one molecule: the words that stand in neither read count too (mate_join.h, mate_words.h); 0 = off, 1 = act, 2 = log only
     K("TESSERACT_OBSERVED_GRAPH_COVERAGE", Kind::Binary),
     R("TESSERACT_POLISH_FRACTION", -kAny, kAny),
     K("TESSERACT_POLISH_ORIGINAL_QUALITY", Kind::Binary),
     I("TESSERACT_POLISH_LOCUS", 0, 2),                       // polish_locus.cpp: bases as sequenced, locus fragments, depth-aware posterior; 1 = act, 2 = audit
     I("TESSERACT_BASE_CERTAINTY", 0, 2),                     // base_certainty.cpp: error probability of every written base from the raw reads; 1 = correct or write N, 2 = audit
+    I("TESSERACT_SMALL_LETTERS", 0, 2),                      // base_certainty.cpp, option --uncertain-letters: an uncertain letter is written 0 = as N, 1 = in lower case when one read shows it and none contradicts, 2 = always in lower case, the most probable one, and N where nothing speaks for any
+    K("TESSERACT_SECOND_LOOK", Kind::Switch),                // base_certainty.cpp, lookAgain(): with SMALL_LETTERS=2 and without BEST_LETTER the reads are laid on the finished text again, and its small letters are asked once more
+    I("TESSERACT_GENE_WITNESS", 0, 2),                       // gene_witness.cpp: where one read shows one letter and one another, a gene may choose: 0 = never, 1 = the letter that ends no gene in its middle, 2 = also by codon use; needs SMALL_LETTERS=2
+    K("TESSERACT_GENE_VETO", Kind::Binary),                  // gene_veto.cpp: a small letter that would end a gene in its middle, and is likelier wrong than right, becomes N; needs SMALL_LETTERS=2, not with BEST_LETTER
+    K("TESSERACT_CUT_AT_N", Kind::Binary),                   // cut_at_n.cpp, option --cut-at-n: contigs.fasta is cut at every N and holds none
+    I("TESSERACT_LONE_PIECES", 0, 1),                        // records that one molecule made from end to end stand behind the contigs too, in small letters; needs SHORT_PIECES and SMALL_LETTERS (short_pieces.h)
     I("TESSERACT_COPY_BASES", 0, 2),                         // copy_bases.cpp: letters of another repeat copy, refuted by fragments tied to the unique flank; 1 = act, 2 = audit
     R("TESSERACT_MAPPOLISH_FRACTION", -kAny, kAny),
     I("TESSERACT_MAPPOLISH_DEPTH", kIntMin, kIntMax),        // int
@@ -195,6 +205,7 @@ const Spec kTable[] = {
     K("TESSERACT_MODEL_AUTHOR", Kind::Presence),             // unlocks --model
     K("TESSERACT_MODEL_DIR", Kind::Text),
     K("TESSERACT_JOIN_DUMP", Kind::Text),
+    K("TESSERACT_WIRING_DUMP", Kind::Text),                  // the start of a file name: graph and reads before the wiring step (wiring_dump.h); no effect on the output
     K("TESSERACT_PLASMID_CLUSTERS", Kind::Text),
     K("TESSERACT_DEV_FORK_BATCH", Kind::Text),
     // Organism Model 2.0, C1 SEAM (om2_ledger.h); all unset = release behaviour
@@ -284,6 +295,7 @@ const Spec kTable[] = {
     R("TESSERACT_SPADES_TIP_RCTC", 0.0, 10.0),               // PORT 5.10: constant tip ratio, cov <= r x (sibling + 1); 0 = off
     R("TESSERACT_PATH_BULGE", 0.0, 1.0),                     // G1: path-aware bulge removal at this depth ratio; 0 = off
     K("TESSERACT_EC_ALL_LINKS", Kind::Binary),               // G3: the relative connector cut tests every link and guards dead ends
+    K("TESSERACT_ROUNDS_TO_FULL", Kind::Binary),            // cleaning rounds go on until their bounds are at full strength
     K("TESSERACT_SIMPLIFY_CONVERGE", Kind::Binary),          // S1: simplify until a round changes nothing (hard cap)
     K("TESSERACT_LOCAL_WEAK_GUARD", Kind::Binary),           // M9: locally-weak removal gets a length cap and a dead-end guard
     // v1.8 resolver and join rules (resolve.cpp, dropout_bridge.cpp, gapfill.cpp; package WP-R)
@@ -340,13 +352,24 @@ const Spec kTable[] = {
     I("TESSERACT_TANDEM_COUNT", 0, 2),                       // TC: the lengths of the pairs that hold the array take part in the copy number; 0 = off (default), 1 = decide, 2 = audit only ([tandem-count] lines)
     // ---- end F1 ----
     // ---- R2: rival certificates and thread-word gap filling (rival_cert.{h,cpp}, gapfill_thread.{h,cpp}) ----
-    // LOOP_RIVAL defaults to 1, the others to 0; 1 = decide, 2 = audit only (every trigger is measured, decided and logged; the output does not change).
+    // All default 0; 1 = decide, 2 = audit only (every trigger is measured, decided and logged; the output does not change).
     I("TESSERACT_LOOP_RIVAL", 0, 2),                         // LR: a near-tied rival that is the end's own unitig by a direct loop, refuted by the missing wrap fragments
+    K("TESSERACT_OWN_LOOP", Kind::Binary),                   // pairs and reads that lead from a unitig to its own next copy count as evidence, and a repeat with a loop of its own is not joined as if it stood once; needs one of the two rival flags
     I("TESSERACT_CHAIN_RIVAL", 0, 2),                        // CR: a near-tied rival that is an interior member of the pick's partner chain at the chain's own offset
     I("TESSERACT_GAPFILL_COPY", 0, 2),                       // gaps filled from their own fragments: the copy, the length and the bases by likelihood
     I("TESSERACT_GAPFILL_THREAD_WORD", 0, 2),                // GT: an ambiguous or budget-stopped gap fill re-searched with read-length words as a thread filter
     // ---- entry-to-exit wiring of collapsed cores (core_wiring.{h,cpp}, repeat_wiring.{h,cpp}) ----
     I("TESSERACT_CORE_WIRING", 0, 2),                        // 1 = split every core whose pairing the templates prove, before the resolver; 2 = audit only (logged, the graph is not changed)
+    K("TESSERACT_LOST_ARMS", Kind::Switch),                          // with STRAIN_PHASE: letters that only the thinner of two close genomes has go back into the graph (on for --meta)
+    I("TESSERACT_STRAIN_BAR", 2, kIntMax),                           // with STRAIN_PHASE: how many times likelier than all else a pairing has to be, 100 by default (20 in the bold mode)
+    I("TESSERACT_STRAIN_CHAIN", 0, 1),                               // with STRAIN_PHASE: 1 = two genomes that share k - 1 letters and no word of k meet in a shared piece, too (on for --meta)
+    K("TESSERACT_STRAIN_PHASE", Kind::Switch),                       // with CORE_WIRING: two close genomes are followed through a chain of shared pieces by pairs and depth together
+    K("TESSERACT_STRAIN_UNEQUAL", Kind::Binary),                     // with STRAIN_PHASE: 1 = how often a shared piece holds more than two genomes is learned with how unequal its arms are; 0 = one share for all pieces of a kind (on for --meta)
+    K("TESSERACT_OWN_SHARE", Kind::Switch),                  // own_copy.h, notDeepest(): the letter of the graph stands in a copy where two are shown; how open it is follows from the arm being the deepest of the piece or not
+    K("TESSERACT_OWN_COPY", Kind::Switch),                   // the last step: every molecule that leads into a piece shared by several gets its own copy of it in contigs.fasta (own_copy.{h,cpp})
+    I("TESSERACT_OWN_COPY_FORKS", 0, 2),                     // with OWN_COPY: a piece where molecules meet at one end only counts as shared, too: its other end leads into a piece that more of them hold, or to nothing. 1 = where the depths show at 100 to 1 that the molecule goes in, 2 = where they make it the more likely one (bold)
+    I("TESSERACT_SHARED_FLOW", 0, 2),                        // which molecules pass through a piece that several hold, proven from the flows at 100 to 1 (shared_flow.h), before the resolver; the graph stays as it is. 0 = off (default), 1 = the passes are kept for the steps that join contig ends, 2 = log only
+    K("TESSERACT_DEEP_THIN_PATH", Kind::Binary),             // the guard against a thin third path through a core that is split works at any depth (without it: up to about 18,000 templates a pair)
     I("TESSERACT_GAPFILL_DOMINANCE_CAL", 0, 2),              // DC: audit only (any non-zero value): the library-calibrated dominance decision next to the release's
     // ---- end R2 ----
     // ---- RJ: all repeats solved together (repeat_joint.{h,cpp}, resolve.cpp) ----
@@ -358,15 +381,39 @@ const Spec kTable[] = {
     // ---- end RS ----
     // ---- one molecule, one place (one_place.{h,cpp}, assembler.cpp) ----
     I("TESSERACT_ONE_PLACE", 0, 2),                          // the last joining step, on the finished contigs: reads, overlaps and graph roads weighed together, every end has one neighbour; 0 = off (default), 1 = act, 2 = log only
+    K("TESSERACT_BARE_OVERLAP_OPEN", Kind::Binary),          // one_place writes no join and no link, and claims nothing against the solver for contig ends, where the text rests on letters that two ends share (road=overlap): in a mixture one in ten of these ties two strains; 0 = off (default), 1 with --meta
     I("TESSERACT_RING_PROOF", 0, 2),                         // a circle whose length is open, since a loop in it turns within the reach of a pair, is written linear (p2_emit.h, oneLength); 0 = off, 1 = act (one of the alpha rules), 2 = log only
+    K("TESSERACT_RING_PROOF_ROUTES", Kind::Binary),           // the same question for a circle that the reads closed through several segments of the graph, in the circle they chose
+    K("TESSERACT_RING_TIED", Kind::Binary),                  // a circle with a place inside that no read pair ties, while pairs of another text leave and come there, is written linear; needs TESSERACT_MOSAIC and TESSERACT_RING_PROOF
     // ---- end one place ----
     // ---- the solver for contig ends (end_solver.{h,cpp}, end_bridge.{h,cpp}, end_state.{h,cpp}, end_stage.{h,cpp}, assembler.cpp) ----
     I("TESSERACT_END_SOLVER", 0, 2),                         // asked just before one_place: what follows every contig end, by the ways of the graph and by the molecules alone; 0 = off, 1 = act (one of the alpha rules), 2 = log only
+    I("TESSERACT_EVIDENCE", 0, 2),                           // with TESSERACT_END_SOLVER: the ends it leaves open, where the graph has no way on, asked with all evidence at once (evidence.h, evidence_stage.h): letters known = join, pairs alone = link with N in the scaffold; 0 = off, 1 = act, 2 = log only
+    R("TESSERACT_EVIDENCE_PRICE", 1, 1e9),                   // what a wrong join costs, in ends left open: a join or a link is made when the model counts it right so many times for each time it is wrong; 100 = normal (default), lower = bold: longer contigs, more wrong joins
+    K("TESSERACT_END_RELATIVES", Kind::Binary),              // with TESSERACT_END_SOLVER: a join that holds in a part of the sample is given up where its molecules may be those of a relative that the assembly does not hold (end_relatives.h), at the price of TESSERACT_EVIDENCE_PRICE; 0 = off (default), 1 with --meta
+    K("TESSERACT_EVIDENCE_DUMP", Kind::Text),                // for measuring: PATH.contigs.fasta, .candidates.tsv, .pairs.tsv, .breaks.tsv and .hangers.tsv: the contigs it was asked about, every candidate with its answer, every pair across two ends, every read that goes on with other letters than its contig, every read that hangs over an end
     // ---- end contig ends ----
     // ---- the second layer (second_layer*.{h,cpp}, assembler.cpp) ----
     I("TESSERACT_SECOND_LAYER", 0, 2),                       // behind the last joining step: every contig end that is still open, asked by three solvers that have to agree; 0 = off, 1 = act (one of the alpha rules), 2 = log only
+    K("TESSERACT_LAYER_LAW_GAP", Kind::Binary),              // how usual a distance is, is asked for the distance of the contigs' own ends, by which the law was learned, also where letters are given up at the ends
+    K("TESSERACT_LAYER_TRIM_BOTH", Kind::Binary),            // an overlap whose letters are given up at the first contig is the same evidence as one given up at the second
+    K("TESSERACT_LAYER_ALL_READS", Kind::Binary),            // how often reads count a run of one letter wrongly, or have a letter too many or too few, is counted over all reads and not over those near the ends alone
+    K("TESSERACT_LAYER_FOREIGN", Kind::Binary),              // a read contradicts a join only by letters of its molecule, not by the adapter behind it, and only by more of them than an error explains
+    K("TESSERACT_LONE_JUDGED", Kind::Switch),                // where the text rests on one molecule all reads that belong there are heard, also those that contradict it elsewhere (base_certainty.h)
+    K("TESSERACT_LAYER_AGREED", Kind::Switch),               // letters that a join leaves open are asked of all reads on the joined text, and written where two molecules agree as surely as on letters elsewhere
+    K("TESSERACT_LAYER_GAP_MATES", Kind::Binary),            // a read that stands nowhere while its mate looks out of an end is laid behind that end, and asked who comes next there
+    K("TESSERACT_LAYER_GROW", Kind::Binary),                 // an open contig end grows by the letters that a molecule shows behind it whose other mate stands in the contig alone, while each of them is wrong less than once in a hundred times
+    K("TESSERACT_LAYER_END_PIECES", Kind::Binary),           // a contig end takes a short piece of the graph with it when a proven join leads into the piece and none out of it
+    K("TESSERACT_LAYER_CONFIRM", Kind::Binary),              // what the trial names at the price of a wrong join, at a sure distance, needs of the others only that one of them holds it for more likely right than wrong
+    K("TESSERACT_LAYER_DOUBT_ONCE", Kind::Binary),           // that the evidence for a pair of contig ends is false altogether is one doubt of the pair, not one of each of its ends
+    K("TESSERACT_LAYER_OUTVOTED", Kind::Binary),             // a pair that the trial leaves open only for a second neighbour or an open order is made when both others name it, each at the full price
+    R("TESSERACT_LAYER_BAR", 1, 1e6),                        // what a wrong join costs, in open ends: a join is made when it is wrong less than once in so many times and one; 100 by default. Letters keep the price of 100
+    K("TESSERACT_LAYER_SECOND", Kind::Binary),               // a join or link stays open where another end goes on with the same letters and too few molecules say that it is not the main neighbour
+    K("TESSERACT_BRIDGE_ALL_READS", Kind::Binary),           // end_bridge.cpp: how many reads have many errors is counted over all reads; every read that errs is kept, of the others only those near an end
     // ---- end second layer ----
     I("TESSERACT_SHORT_PIECES", 0, 1),                       // graph pieces too short for a contig that hold a base no contig shows, written behind the contigs (short_pieces.h)
+    K("TESSERACT_SHORT_ERRORS", Kind::Binary),               // of these, the ones that a contig shows but for letters which its reads call misread are left out (error_pieces.h)
+    K("TESSERACT_ERROR_ISLANDS", Kind::Binary),              // the same question for the loose pieces of the final graph, before anything is joined; what is an error leaves the graph
     I("TESSERACT_LABEL_READS_ONLY", 0, 1),                   // the depth in names, dp:f: and report counts reads alone, without the constant of the carried contigs (label_depth.h)
     I("TESSERACT_REPLICON_TRUE_DEPTH", 0, 1),                // the plasmid call sees the depth of all reads, those DEEP_NORM left out included (label_depth.h)
     I("TESSERACT_THIN_ORGANISM", 0, 1),                      // the pieces of a second organism, proven and at under a fifth of the depth, go to thin_contigs.fasta (thin_organism.h)
@@ -378,6 +425,20 @@ const Spec kTable[] = {
     I("TESSERACT_TIPS", 0, 2),                               // TIPS: overlapping tips that disagree, and reads that cross a dropout without an exact anchor; 0 = off (default), 1 = decide, 2 = audit only
     // ---- end TIPS ----
     // ---- deep pass (flow_cert.{h,cpp}, resolve.cpp) ----
+    K("TESSERACT_PEAK_VALLEY", Kind::Binary),                // DEPTH: the coverage mode of a thin library is not walked away from (counter.cpp, chooseCutoff)
+    K("TESSERACT_JOIN_LETTERS", Kind::Switch),               // letters that a join leaves open are asked of the reads on the joined text (one_place.h)
+    K("TESSERACT_BEST_LETTER", Kind::Binary),                // DEPTH: with THIN_LETTERS: where reads contradict each other, the clearly better one is heard and its letter written (base_certainty.h)
+    K("TESSERACT_LETTER_TRUST", Kind::Binary),               // DEPTH: with THIN_LETTERS: what it is worth that a letter is written, and how often two genomes differ, is learned by depth; no fixed number of molecules (base_certainty.h)
+    I("TESSERACT_ENDS_LETTERS", 0, 2),                       // with SMALL_LETTERS and END_SOLVER: letters that one molecule shows and none contradicts are read there whatever their chance: 1 = by the solver and EVIDENCE, 2 = by EVIDENCE alone; 0 = only those that are wrong once in 100 at most (end_stage.cpp)
+    K("TESSERACT_THIN_LETTERS", Kind::Binary),               // DEPTH: a base on one or two molecules becomes N when their calls, worth what this library says, leave it more than 1 in 101 wrong (base_certainty.cpp)
+    I("TESSERACT_THIN_PLACES", 0, 2),                        // DEPTH: the finished records are asked once more where single molecules made them: wrong joins cut, ends of noise and glued-on copies removed (thin_places.h); 0 = off, 1 = act, 2 = log only
+    K("TESSERACT_SHARED_ERRORS", Kind::Binary),             // a letter that several reads misread alike is written over before the graph (letter_rates.h)
+    K("TESSERACT_JUDGED_MASK", Kind::Binary),               // DEPTH: with ONCE_WORDS, the corrector masks a base where the depth beside it says it was misread, at any depth (correct.h)
+    K("TESSERACT_LAST_WITNESS", Kind::Binary),              // DEPTH: with JUDGED_MASK, a hidden letter goes back into the only read that goes across (last_witness.h)
+    I("TESSERACT_ONCE_WORDS", 0, 127),                        // DEPTH: rungs up to this k keep words seen once, and the corrector substitutes but never masks; 0 = off
+    I("TESSERACT_DEPTH_FLOW", 0, 2),                         // DEPTH: 1 = set the four above when the open ends they heal in this library outweigh the wrong joins and letters they add (depth_flow.h), 2 = log only
+    I("TESSERACT_DEEP_FLOW", 0, 2),                          // DEPTH: 1 = reads of a deep molecule of its own are thinned as far as its side branches ask for, 2 = log only (deep_own.h)
+    I("TESSERACT_LOCAL_FLOOR", 0, 1),                        // DEPTH: the floor of two reads is asked at each place: lone reads between open ends are kept (weak_kmer.cpp, correct.cpp); 0 = off
     I("TESSERACT_DEEP_PASS", 0, 2),                          // second resolver pass over unitigs too deep for the genome-wide test, joined by flow shares (0 = off, 1 = act, 2 = audit only)
     // ---- v1.8 evaluation-completion flags ----
     // The evaluator's open items (review items 4 to 9). All default OFF and report-only;

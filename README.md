@@ -23,7 +23,48 @@ from thousands of closed genomes of the species can lay out your chromosome alon
 conserved gene order of its relatives, joining pieces that short reads alone cannot place.
 Models are optional and used only when you ask.
 
-## What is new in 1.9.2
+## What is new in 1.9.3 alpha 0
+
+**This is an alpha: for testing, not for routine work. [1.9.2](https://github.com/iowa69/TesserACT/releases/tag/v1.9.2) stays
+the stable release.** When this alpha was made, its check on the full set of genomes was still running; what is known stands in the
+[release notes](https://github.com/iowa69/TesserACT/releases/tag/v1.9.3a0). To try it, from source on Linux or macOS:
+
+```sh
+git clone -b v1.9.3a0 https://github.com/iowa69/TesserACT.git TesserACT-1.9.3a0
+cd TesserACT-1.9.3a0 && ./install.sh
+```
+
+- **Uncertain bases are written in lower case, no longer as `N`.** The most probable base is shown, and `base_certainty.tsv`
+  says how sure it is. 1.9.2 did this only in stretches that a single read holds and at weak contig ends, and
+  wrote `N` for the other doubtful bases.
+  `--uncertain-letters N` brings these `N` back.
+- **A second look at them.** All reads are placed once more on the finished contigs, and the lowercase bases are asked again.
+- **An uncertain base that would break a gene becomes `N`**: where it makes a stop codon in the middle of a gene and is likelier wrong
+  than right.
+- **Joins at thin places by evidence.** At the contig ends that are still open, read pairs, overlaps and depth are weighed together, and in an
+  isolate the last joining steps make a join from 5 to 1 on. 1.9.2 asked for 100 to 1 there.
+- **`--mode conservative | normal | bold`** says how far a contig may go; in an isolate these last joins are made from 100, 5 or 3 to 1 on.
+- **`--meta`** assembles a mixture of organisms. **Experimental**: tested on simulated mixtures only.
+- **`--cut-at-n`** cuts the contigs at every `N`, for programs that do not take one.
+- **More steps use all threads**, with the same result for any number of threads.
+
+Five *Klebsiella* isolates, their reads thinned to a depth of 8, judged against the finished genomes (sums over the five):
+
+| | 1.9.2 | 1.9.3a0 |
+|---|---|---|
+| contigs | 7,643 | 6,712 |
+| `N` in the contigs | 9,234 | 607 |
+| genes exactly right | 15,413 | 18,321 |
+| genes with a wrong letter | 648 | **1,035** |
+| wrong joins | 29 | **33** |
+
+The last two are worse than in 1.9.2: a base that is shown and not hidden can be wrong, and a lower bar lets a few more wrong joins
+through. If that matters to you, take `--uncertain-letters N` or `--mode conservative`, or stay with 1.9.2.
+Known fault: `--min-contig` measures the contigs before the last joins, so pieces that would have become one long contig can be lost.
+
+The option tables and the chapter on the output, further down, describe 1.9.3a0. The next chapter and its results are those of 1.9.2.
+
+## What came with 1.9.2, the stable release
 
 **This is the stable release of the 1.9 line. It replaces 1.7.0**, on Linux, macOS (Apple Silicon and Intel) and Windows
 ([TesserACT-Win](https://github.com/iowa69/TesserACT-Win), a portable program with a window, same version number, same engine).
@@ -288,16 +329,25 @@ Models go to `~/.tesseract/models`; set `TESSERACT_MODEL_DIR` to keep them elsew
 | `-t N` | set the number of threads |
 | `--genome-size MB` | give the expected genome size, for better depth and size checks (set automatically by `--organism`) |
 | `--min-contig N` | report only contigs of at least N bp (default: about 2 x the largest k) |
-| `--max-memory GB` | stop cleanly above this much memory (default: 80% of RAM) |
+| `--max-memory GB` | stop when the counting of k-mers goes above this much memory (default: 80% of RAM); the other steps are not stopped, `SUMMARY.txt` warns when they went above it |
 
 ### Assembly modes
 
 | option | what it does |
 |---|---|
-| `--mode standard` | the default |
+| `--mode normal` | the default (`--mode standard` is the same) |
+| `--mode conservative` | shorter contigs, fewer wrong joins: open ends are joined from 100 to 1 on; the steps that join on a few read pairs and a short overlap, or lengthen an end by one molecule, are off. In an isolate a base that the reads do not prove is `N`, not in lower case |
+| `--mode bold` | goes on where the evidence is thin: longer contigs, and more errors in them |
 | `--mode fast` | fewer k-mer sizes and no polishing: quicker, a little more fragmented |
 | `--mode careful` | more k-mer sizes, more graph simplification, two polishing passes |
 | `--mode aggressive` | merges diverged repeat copies for longer contigs, at a risk of about one wrong join per genome |
+
+`conservative` and `bold` work for isolates and with `--meta`. A join by a single read stays in all
+three: in five genomes thinned to a depth of 8, 4,732 such joins were right and 8 wrong. `SUMMARY.txt` and the report name
+the mode and say how many rules of its own it has; a switch that you set yourself wins over it.
+
+| option | what it does |
+|---|---|
 | `--map-polish bwa` (or `bowtie2`) | polish the final contigs against a full read alignment (needs the aligner installed) |
 
 `tesseract --help` lists the main options; `tesseract --help-all` lists every assembler
@@ -325,22 +375,83 @@ You do not need to tune anything for the usual cases; `tesseract` adapts to the 
 
 | file | content |
 |---|---|
-| `contigs.fasta` | the assembly |
-| `scaffolds.fasta` | contigs joined across gaps of estimated size (only when such gaps remain) |
+| `contigs.fasta` | the assembly; it appears when it is complete (until then, during the last steps, `contigs.first_layer.fasta` holds the contigs as they are before them) |
+| `scaffolds.fasta` | contigs joined across gaps (only when such gaps remain) |
+| `scaffolds.agp` | how `scaffolds.fasta` is built from the contigs (AGP 2.1). A gap row of type `N` has a length that was estimated or counted; type `U` is a gap whose length is not known, always written as 100 N. Gap type `repeat`: the way from one contig to the next leads through a repeat that the reads do not resolve |
+| `gaps.tsv` | one row for each gap row of `scaffolds.agp`: whether its length is `estimated` (with the standard deviation), `counted`, `unknown` or an `overlap`; and for a repeat the contig and the graph segment that show it, its length, and its copies as the depth tells them. `-` means not known |
 | `SUMMARY.txt` | every check, as `OK` / `WARN` / `FAIL`, with what to do |
 | `assembly_stats.tsv` | contigs, total length, largest, N50/L50, N90/L90, and the share of reads (and of proper pairs) that map back to the assembly |
 | `report.html` | the whole run, for a browser; `report.json` for scripts |
 | `assembly_graph.gfa` | the assembly graph, for Bandage |
 | `replicons.tsv` | each circular candidate and why it was or was not closed |
 | `ends.tsv` | why each contig ends where it does |
-| `base_certainty.tsv` | every base written as N or in doubt: position, most probable base, probability of an error, fragments (only when there are such bases) |
+| `base_certainty.tsv` | every base of `contigs.fasta` written as N or in doubt: its position (counted from 0), the base as assembled (`written`), the most probable base, the probability that the base as assembled is wrong and the number of fragments (only when there are such bases). With `--meta` also the places where two close genomes differ and it is not certain which letter belongs to which (`strain`); `other_genome` is the letter of the other one |
 | `thin_contigs.fasta` | the contigs of a second, much thinner organism (only when one is certain) |
+| `cut_at_n.tsv` | only with `--cut-at-n`: every contig that held an N, from its first base to its last: its pieces with their names, each N with its row of `base_certainty.tsv`, and the letters of the pieces that were too short |
 | `p2_self_qa.tsv` | how much of the read content made it into the assembly |
 
 Contig names end with what TesserACT knows about them: `_circular` (a closed replicon,
 verified by reads), `_spikein` (PhiX), and with a model `_chr`, `_plas` or `_unk`
 (chromosome, plasmid, unknown). Lowercase bases at a contig end are bases the reads there
-support only weakly.
+support only weakly. A lowercase base inside a contig is one that the reads do not prove: the most
+probable one. `base_certainty.tsv` gives its reads and the chance that it is wrong. An `N` in a
+contig means one of two things: no read shows a base there, or (in an isolate) the most probable
+base is uncertain and would have broken a gene. `--uncertain-letters N` writes `N` for the bases in
+doubt, as 1.9.2 did; stretches that a single read holds and weak contig ends stay in lower case
+there, too. `--mode conservative` does the same for isolates, unless you say otherwise.
+In a thin sample the choice also decides about a few joins: where only one read goes on behind the
+ends of two contigs, its letters count, and the two can be found to overlap; with `N` they do not
+count, and such a pair at most stands in one scaffold with a gap between.
+
+In an isolate all reads are placed once more on the finished text, and its lowercase bases are
+asked again: a base in doubt gives way to one that the reads now make likelier, and an `N` to a
+base that a read shows there now (`second_look` in the table). Bases in capitals stay as they are,
+and so do the places where two genomes differ. Every lowercase base then has its row: also one in a
+join that a single read holds, or that this read contradicts (`bridge`), and one at an end that the
+reads do not vouch for (`weak_end`), each with the reads that show it and the chance that it is
+wrong. `TESSERACT_SECOND_LOOK=0` leaves this step out. (With `--meta` the letters are asked until
+nothing changes, in a step of its own.)
+
+One thing is asked more closely in isolates: a base that a single molecule shows and another one
+contradicts. The better of the two is written if it is as sure as any other base (`corrected` in the
+table), in lower case while one molecule alone shows it or where it stands among the lowercase bases
+of a contig end. If neither is, the place is uncertain like the others. A base between two joined
+contigs that was open, and on which two molecules agree, is written as any other (`agreed`); so is
+the base that the joining step had put there, where the reads show it as surely as other bases
+(`kept`). The log names each of these bases, before and after (`[letter-rule]`).
+
+An uncertain base can make a stop codon in the middle of a gene, and the gene looks broken though it
+is not. In an isolate such a stop is weighed: how sure the reads are of the base, against what the
+genes of this sample look like. Where the stop is likelier wrong than right, its most doubtful base
+becomes `N`; no other base is put there. The row (`breaks_gene` in the table) keeps the base that
+was taken back, the odds of the reads for it and those of the gene against it. Bases in capitals are
+never touched, and lost starts, lost stops and shifted frames are left as they are.
+`TESSERACT_GENE_VETO=0` leaves this step out; it is off with `--meta`.
+
+With `TESSERACT_GENE_WITNESS=2` (off by default), where one read shows one base and one read
+another, and a base is written in any case, the genes of the sample help to choose between the two:
+a base that would end a gene in its middle (`gene_stop` in the table) or make a codon that the genes
+hardly use (`gene_codon`) gives way to that of the other read. What a gene looks like is learned
+from the contigs themselves, and tested on bases that are certain; without a gain there the genes
+are not asked. They never add a base that no read shows, and never touch one that two reads agree
+on. The table keeps the base that the reads alone would have given, with both odds.
+
+Some programs do not take an N inside a contig. `--cut-at-n` (off unless you ask for it, for
+isolates and with `--meta`) cuts every contig at each N and leaves the N out:
+
+- `NODE_12_length_40310_cov_31.0000_plas_2` becomes `NODE_12_length_8120_cov_31.0000_cut1_plas_2`,
+  `NODE_12_length_32189_cov_31.0000_cut2_plas_2`: the number of the contig, its depth and its marks
+  stay, the length is that of the piece, and the pieces are counted from the front. A contig
+  without an N keeps its name. A circle that is cut is linear, and its pieces lose `_circular`.
+- Pieces shorter than `--min-contig` are left out. Without that option the limit is twice the last
+  k, and the longest piece of a contig stays however short it is. `SUMMARY.txt` counts what was
+  left out, `cut_at_n.tsv` has its letters; its number (`_cut3`) stays free.
+- Nothing is cut at a lowercase letter, so there are few cuts: only where no read shows a base, or an
+  uncertain one would have broken a gene. With `--uncertain-letters N` there are more `N`,
+  and so more cuts. The ends of the pieces are judged like every other contig end.
+- `scaffolds.fasta` keeps every letter and every N. `scaffolds.agp` builds it from the pieces, with
+  a gap row for each N; `<scaffold>_unlisted_<n>` stands for a piece that was left out. All other
+  tables name the pieces and count from their first base. In the graph a cut contig has no path.
 
 Exit status 0 means every check passed (warnings are in `SUMMARY.txt`); 1 means a check
 failed. If the read check fails, nothing is assembled; `--force` assembles anyway.

@@ -8,8 +8,11 @@
 #include <set>
 #include <tuple>
 
+#include "envflags.h"
 #include "one_place.h"
+#include "rule_count.h"
 #include "second_layer_parallel.h"
+#include "second_layer_runs.h"
 #include "second_layer_say.h"
 #include "steady_sort.h"
 
@@ -27,7 +30,6 @@ namespace {
 
 constexpr double kRisk = 1 / (1 + oneplace::kLossRatio);     // what may be wrong when a wrong statement costs a hundred missed ones
 constexpr int kWord = 23;                                    // letters that a mate needs on a contig to be found there (end_state.cpp)
-constexpr int kLongestWord = 64;                             // longer shared words are counted as this one: 64 letters by chance are 1 in 4^64
 double log4(double x) { return std::log(x) / std::log(4.0); }
 const int kTell = static_cast<int>(std::ceil(log4(oneplace::kLossRatio)));   // letters that fit by chance less often than the agreed risk
 
@@ -36,6 +38,7 @@ struct Bench {
     string text;                         // all letters
     int from = 0, to = 0;                // [from, to): the text of the join
     int endA = 0, startB = 0;            // contig a itself says [0, endA), contig b [startB, end); they may overlap
+    int gap = 0;                         // letters between the contigs' own ends, as learnGaps() counts them: startB - endA less what is given up at the ends
     struct Stand { int contig; bool turned; int at, size; };   // a contig on the bench, its first letter there at `at`
     vector<Stand> stands;                // a, b, then the short pieces that the way leads through
     vector<int> known;                   // letters that are not N before each place
@@ -93,7 +96,31 @@ template <class Fn> void runs(const string& t, int apart, Fn fn) {
 
 }  // namespace
 
-bool Proof::proven() const { return weakest > 0 && wrong <= kRisk && !copy; }
+bool Proof::proven() const { return weakest > 0 && wrong <= barRisk() && !copy; }
+
+// How often does the word of m letters that ends at a place of the contigs end again u letters further on? The mean over all u within reach.
+std::array<double, kLongestWord + 1> repeatedWords(const State& s, int threads) {
+    const int reach = s.lib.reach;
+    std::array<double, kLongestWord + 1> twice{};
+    vector<std::array<uint64_t, kLongestWord + 1>> part(s.contigs.size());
+    parallel(part.size(), threads, [&](size_t c) {
+        const string& x = s.contigs[c].seq;
+        part[c].fill(0);
+        for (int i = kLongestWord; i + reach < static_cast<int>(x.size()); i += 3)              // a third of all places is plenty, and saves time
+            for (int u = 1; u <= reach; ++u) {
+                int m = 0;
+                while (m < kLongestWord && x[i - m] == x[i + u - m] && x[i - m] != 'N') ++m;
+                ++part[c][static_cast<size_t>(m)];
+            }
+    });
+    double all = 0, sum = 0;
+    for (const auto& p : part) for (const uint64_t x : p) all += static_cast<double>(x);
+    for (int m = kLongestWord; m >= 0; --m) {
+        for (const auto& p : part) sum += static_cast<double>(p[static_cast<size_t>(m)]);
+        twice[static_cast<size_t>(m)] = (sum + std::pow(4.0, -m)) / (all + 1);         // chance, where nothing was counted
+    }
+    return twice;
+}
 
 struct Witnesses::Impl {
     const State& s;
@@ -107,14 +134,18 @@ struct Witnesses::Impl {
     std::array<double, kLongestWord + 1> twice{};   // by length of a word: how often it stands again at a given distance within reach
     vector<double> rows;                 // rows[m]: stretches of the contigs that they repeat within reach for at least m letters
     vector<double> slips;                // by number of letters: how often, per letter, a read has so many too many or too few
+    vector<double> miscount;             // with allReads: how often a read miscounts a run of one letter, by its length
+    double misread = 0;                  // of all letters that are read, the share that is wrong
     int reach = 0;
+    const bool ownGap = env::on("TESSERACT_LAYER_LAW_GAP", false), bothEnds = env::on("TESSERACT_LAYER_TRIM_BOTH", false);
+    const bool allReads = env::on("TESSERACT_LAYER_ALL_READS", false), fairForeign = env::on("TESSERACT_LAYER_FOREIGN", false);
 
     Impl(const State& state, int th) : s(state), threads(std::max(1, th)) {
         const endstate::Library& L = s.lib;
         reach = L.reach;
         double seen = 0, wrong = 0;
         for (int q = 0; q < 64; ++q) { seen += static_cast<double>(L.seenQ[q]); wrong += static_cast<double>(L.wrongQ[q]); }
-        const double mean = (wrong + 1) / (seen + oneplace::kLossRatio);
+        const double mean = misread = (wrong + 1) / (seen + oneplace::kLossRatio);
         for (int q = 0; q < 64; ++q) {
             error[q] = std::min(0.75, (static_cast<double>(L.wrongQ[q]) + oneplace::kLossRatio * mean) / (static_cast<double>(L.seenQ[q]) + oneplace::kLossRatio));
             same[q] = static_cast<float>(log4(4 * (1 - error[q])));
@@ -122,7 +153,7 @@ struct Witnesses::Impl {
         }
         learnLengths();
         learnReach();
-        learnWords();
+        twice = repeatedWords(s, threads);
         learnRows();
         learnSlips();
     }
@@ -152,26 +183,6 @@ struct Witnesses::Impl {
         }
     }
     double lengthAt(int l) const { return l > 0 && l < static_cast<int>(length.size()) ? length[l] : length[0]; }
-    // How often does the word of m letters that ends at a place of the contigs end again u letters further on? The mean over all u within reach.
-    void learnWords() {
-        vector<std::array<uint64_t, kLongestWord + 1>> part(s.contigs.size());
-        parallel(part.size(), threads, [&](size_t c) {
-            const string& x = s.contigs[c].seq;
-            part[c].fill(0);
-            for (int i = kLongestWord; i + reach < static_cast<int>(x.size()); i += 3)          // a third of all places is plenty, and saves time
-                for (int u = 1; u <= reach; ++u) {
-                    int m = 0;
-                    while (m < kLongestWord && x[i - m] == x[i + u - m] && x[i - m] != 'N') ++m;
-                    ++part[c][static_cast<size_t>(m)];
-                }
-        });
-        double all = 0, sum = 0;
-        for (const auto& p : part) for (const uint64_t x : p) all += static_cast<double>(x);
-        for (int m = kLongestWord; m >= 0; --m) {
-            for (const auto& p : part) sum += static_cast<double>(p[static_cast<size_t>(m)]);
-            twice[static_cast<size_t>(m)] = (sum + std::pow(4.0, -m)) / (all + 1);     // chance, where nothing was counted
-        }
-    }
     // How long are the stretches that a contig repeats a little further on? The rows of repeats of this genome, and what chance makes.
     void learnRows() {
         const size_t most = static_cast<size_t>(2 * reach + 2);
@@ -195,19 +206,29 @@ struct Witnesses::Impl {
         vector<double> seen(static_cast<size_t>(kTell + 1), 0);
         slips.assign(seen.size(), 0);
         double places = 0;
+        const int part = allReads ? endstate::kSeen - 1 : kWord;  // both parts must be long enough to be placed
         for (const Fragment& f : s.fragments) {
             if (f.copy) continue;
             for (int m = 0; m < 2; ++m) {
                 const int n = s.reads.length(f.id, m), k = s.onContigs(f, m);
                 const Hit* h = s.hit(f, m);
-                if (!k || n <= 2 * kWord) continue;
-                places += n - 2 * kWord;                         // both parts must be long enough to be placed
+                if (!k || n <= 2 * part) continue;
+                places += n - 2 * part;
                 for (int i = 0; i < k; ++i)
                     for (int j = 0; j < k; ++j) {
                         const int by = std::abs(h[i].pos - h[j].pos);
-                        if (h[i].target == h[j].target && h[i].rev == h[j].rev && by && by <= kTell && h[i].from <= kTell && h[j].to >= n - kTell && h[i].to < n - kTell && h[j].from > kTell) { ++seen[static_cast<size_t>(by)]; i = k; break; }
+                        // with allReads as many letters at the rims need not fit as in the reads that are only counted: both sides of the share by one rule
+                        const int left = !allReads ? kTell : h[i].rev ? endstate::kRim3 : endstate::kRim5, right = !allReads ? kTell : h[i].rev ? endstate::kRim5 : endstate::kRim3;
+                        if (h[i].target == h[j].target && h[i].rev == h[j].rev && by && by <= kTell && h[i].from <= left && h[j].to >= n - right && h[i].to < n - right && h[j].from > left) { ++seen[static_cast<size_t>(by)]; i = k; break; }
                     }
             }
+        }
+        if (allReads) {                                          // every read that slipped is among the fragments, of the others only a few: here are the rest
+            double more = 0;
+            for (size_t n = 2 * static_cast<size_t>(part) + 1; n < s.lib.quietReads.size(); ++n) more += static_cast<double>(n - 2 * static_cast<size_t>(part)) * static_cast<double>(s.lib.quietReads[n]);
+            places += more * s.lib.unique();
+            miscount = miscountedRuns(s);
+            fired::add(fired::LayerAllReads, more > 0);
         }
         for (int e = 1; e <= kTell; ++e) slips[static_cast<size_t>(e)] = (seen[static_cast<size_t>(e)] + 1) / (places + oneplace::kLossRatio);
     }
@@ -224,7 +245,12 @@ struct Witnesses::Impl {
         r.to = na + static_cast<int>(j.text.size());
         r.endA = na;
         r.startB = r.to;
-        if (j.text.empty()) r.startB -= std::min(na, j.trimB);         // b says the last letters of a as well
+        r.gap = j.gap;
+        if (j.text.empty()) {
+            r.startB -= std::min(na, j.trimB);                         // b says the last letters of a as well
+            if (bothEnds) r.endA += std::min(nb, j.trimA);             // and a the first ones of b, when they were given up there
+            if (r.endA > na) fired::add(fired::LayerTrimBoth, 1, "contigs=" + std::to_string(a.size()) + "," + std::to_string(b.size()) + " given_up=" + std::to_string(j.trimA) + "," + std::to_string(j.trimB) + " gap=" + std::to_string(j.gap));
+        }
         const int sizeA = static_cast<int>(a.size()), sizeB = static_cast<int>(b.size());
         r.stands.push_back({j.a >> 1, (j.a & 1) == 0, r.from + j.trimA - sizeA, sizeA});
         r.stands.push_back({j.b >> 1, (j.b & 1) != 0, r.to - j.trimB, sizeB});
@@ -477,9 +503,23 @@ struct Witnesses::Impl {
             if (r.loose) continue;
             const bool overA = r.x < B.endA && r.x + r.n >= B.endA + kTell, overB = r.x + r.n > B.startB && r.x <= B.startB - kTell;
             if (!overA && !overB) continue;
-            const double rest = std::min(overA ? r.odds(std::max(r.hi, B.endA), B.size()) : 0, overB ? r.odds(0, std::min(r.lo, B.startB)) : 0);
+            const auto rest = [&](int first, int last) { return std::min(overA ? r.odds(std::max(r.hi, B.endA), last) : 0, overB ? r.odds(first, std::min(r.lo, B.startB)) : 0); };
+            const double all = rest(0, B.size());
+            bool other = all < -log4(oneplace::kLossRatio);
+            if (other && fairForeign) {
+                // What comes behind the other end of a molecule shorter than its reads is of the machine. And a read can go elsewhere at each of
+                // its letters, so that it does must be so much likelier than an error: a single wrong letter at its rim says nothing.
+                int first = 0, last = B.size();
+                const int mate = molecules[static_cast<size_t>(r.molecule)].read[!r.rev];
+                if (mate >= 0) {
+                    const Laid& o = reads[static_cast<size_t>(mate)];
+                    if (r.rev) first = std::max(first, o.x); else last = std::min(last, o.x + o.n);
+                }
+                other = rest(first, last) < -log4(oneplace::kLossRatio * r.n);
+                if (!other) fired::add(fired::LayerForeign);
+            }
             auto& h = hang[r.molecule];
-            h.first |= rest < -log4(oneplace::kLossRatio);
+            h.first |= other;
             h.second |= r.turned;
         }
         for (const auto& h : hang) { ++p.hanging; p.foreign += h.second.first; p.turned += h.second.second; }
@@ -493,7 +533,8 @@ struct Witnesses::Impl {
         // which places does more than one molecule know?
         vector<std::set<int>> who(static_cast<size_t>(B.size()));
         for (const Laid& r : reads) for (int x = std::max(r.lo, 0); x < std::min(r.hi, B.size()); ++x) if (x >= std::min(B.from, B.startB) - 1 && x <= std::max(B.to, B.endA)) who[static_cast<size_t>(x)].insert(r.molecule);
-        vector<std::map<int, std::pair<int, int>>> call(static_cast<size_t>(n));    // by molecule: letter, quality
+        struct Said { int letter, quality; std::array<int, 4> best{{0, 0, 0, 0}}; };   // the letter of a molecule; for each letter that its reads say, the best quality
+        vector<std::map<int, Said>> call(static_cast<size_t>(n));                 // by molecule
         std::map<int, double> alone;                                              // by molecule: that it is a foreign one here
         for (const Laid& r : reads) {
             // what others bear out of its letters behind the contig on which it stands
@@ -515,8 +556,10 @@ struct Witnesses::Impl {
                 if (!y) continue;
                 const int b = r.rev ? 3 - (y & 3) : y & 3, q = y >> 2;
                 auto& c = call[static_cast<size_t>(x - B.from)];
-                const auto k = c.insert({r.molecule, {b, q}});
-                if (!k.second) { if (k.first->second.first != b) k.first->second.second = 0; else k.first->second.second = std::max(k.first->second.second, q); }
+                const auto k = c.insert({r.molecule, Said{b, q}});
+                Said& t = k.first->second;
+                if (!k.second) { if (t.letter != b) t.quality = 0; else t.quality = std::max(t.quality, q); }
+                t.best[static_cast<size_t>(b)] = std::max(t.best[static_cast<size_t>(b)], q);
             }
         }
         for (const Laid& r : reads) if (r.turned) alone[r.molecule] = std::max(alone[r.molecule], 0.5);     // as likely folded as not
@@ -525,19 +568,62 @@ struct Witnesses::Impl {
             const auto& said = call[static_cast<size_t>(i)];
             double v[4] = {0, 0, 0, 0};
             for (const auto& c : said) {
-                if (!c.second.second) continue;
-                const double e = error[static_cast<size_t>(c.second.second)], f = alone[c.first];
-                for (int b = 0; b < 4; ++b) v[b] += std::log((1 - f) * (b == c.second.first ? 1 - e : e / 3) + f / 4);
+                const double f = alone[c.first];
+                if (fairForeign) {                                                 // two reads of a molecule that differ: each as far as its quality goes
+                    for (int b = 0; b < 4; ++b) {
+                        double w = 1;
+                        for (int o = 0; o < 4; ++o) if (const int q = c.second.best[static_cast<size_t>(o)]) w *= o == b ? 1 - error[static_cast<size_t>(q)] : error[static_cast<size_t>(q)] / 3;
+                        v[b] += std::log((1 - f) * w + f / 4);
+                    }
+                    continue;
+                }
+                if (!c.second.quality) continue;
+                const double e = error[static_cast<size_t>(c.second.quality)];
+                for (int b = 0; b < 4; ++b) v[b] += std::log((1 - f) * (b == c.second.letter ? 1 - e : e / 3) + f / 4);
             }
             const int best = static_cast<int>(std::max_element(v, v + 4) - v);
             double rest = 0;
             for (int b = 0; b < 4; ++b) if (b != best) rest += std::exp(v[b] - v[best]);
             if (rest / (1 + rest) > kRisk) continue;
             p.text[static_cast<size_t>(i)] = "ACGT"[best];
-            if (std::count_if(said.begin(), said.end(), [&](const auto& c) { return c.second.second && c.second.first == best; }) < 2) p.lone.push_back({i, rest / (1 + rest)});
+            if (std::count_if(said.begin(), said.end(), [&](const auto& c) { return fairForeign ? c.second.best[static_cast<size_t>(best)] > 0 : c.second.quality && c.second.letter == best; }) < 2) p.lone.push_back({i, rest / (1 + rest)});
             for (const auto& c : said) bearing.insert(c.first);
         }
         p.molecules = static_cast<int>(bearing.size());
+        if (!miscount.empty()) countedOnce(B, reads, call, p);
+    }
+
+    // A long row of one letter: reads miscount it more often than they misread a letter, so its length is not as sure as its letters are. The
+    // chance that all molecules that show it from before it to behind it miscount it is held against the same bar as any other letter, and beyond
+    // it the letter of the row that the fewest molecules know is an open one. With a single molecule the table names the chance in any case.
+    template <class Call> void countedOnce(const Bench& B, const vector<Laid>& reads, const Call& call, Proof& p) const {
+        string t = B.text;
+        for (size_t i = 0; i < p.text.size(); ++i) if (p.text[i] != 'N') t[static_cast<size_t>(B.from) + i] = p.text[i];
+        for (int x = B.from; x < B.to;) {
+            const char c = t[static_cast<size_t>(x)];
+            if (code(c) > 3) { ++x; continue; }
+            int from = x, to = x + 1;
+            while (from > 0 && t[static_cast<size_t>(from - 1)] == c) --from;
+            while (to < B.size() && t[static_cast<size_t>(to)] == c) ++to;
+            x = to;
+            const double once = miscounts(miscount, to - from);
+            if (once <= misread) continue;
+            std::set<int> all;
+            for (const Laid& r : reads) if (!r.turned && r.lo < from && r.hi > to) all.insert(r.molecule);
+            double wrong = allMiscount(once, all.size());
+            const bool open = wrong > kRisk;
+            if (!open && all.size() > 1) continue;
+            int at = -1;
+            size_t fewest = 0;
+            for (int i = std::max(from, B.from); i < std::min(to, B.to); ++i) {
+                const size_t k = call[static_cast<size_t>(i - B.from)].size();
+                if (at < 0 || k <= fewest) { at = i - B.from; fewest = k; }
+            }
+            for (const Lone& q : p.lone) if (q.at == at) wrong = std::max(wrong, q.wrong);
+            p.lone.erase(std::remove_if(p.lone.begin(), p.lone.end(), [&](const Lone& q) { return q.at == at; }), p.lone.end());
+            p.lone.push_back({at, wrong, open});
+        }
+        ::steady::sort(p.lone.begin(), p.lone.end(), [](const Lone& a, const Lone& b) { return a.at < b.at; });
     }
 
     // ---- the distance ----
@@ -616,6 +702,23 @@ struct Witnesses::Impl {
             if (t[static_cast<size_t>(x)] == 'N' && v[top] > 0) t[static_cast<size_t>(x)] = "ACGT"[top];
         }
         const size_t n = static_cast<size_t>(hi - lo + 1), shifts = static_cast<size_t>(2 * kTell + 1);     // a letter more or less before each letter of the text, and behind the last
+        // Most slips are a run of one letter that is miscounted, and a long one far more often than a short one. The share of a run is that of
+        // all places in it together.
+        vector<double> one(n, slips[1]);
+        if (!miscount.empty())
+            for (size_t i = 0; i < n; ++i) {
+                const size_t at = static_cast<size_t>(lo) + i;
+                for (size_t x = at ? at - 1 : 0; x <= at && x < t.size(); ++x) {
+                    if (code(t[x]) > 3) continue;
+                    size_t from = x, to = x + 1;
+                    while (from > 0 && t[from - 1] == t[x]) --from;
+                    while (to < t.size() && t[to] == t[x]) ++to;
+                    one[i] = std::max(one[i], miscounts(miscount, static_cast<int>(to - from)) / static_cast<double>(to - from + 1));
+                }
+            }
+        // The shares count both ways to err together, and here each way is asked on its own.
+        const double way = allReads ? 0.5 : 1;
+        const auto slip = [&](int e, size_t i) { return log4(way * (std::abs(e) == 1 ? one[i] : slips[static_cast<size_t>(std::abs(e))])); };
         vector<vector<double>> sum(shifts, vector<double>(n, 0)), there(sum);
         vector<float> odds;
         for (const Laid& r : reads) {
@@ -630,20 +733,19 @@ struct Witnesses::Impl {
             const double fits = here;
             for (int e = -kTell; e <= kTell; ++e) {
                 if (!e) continue;
-                const double slip = log4(slips[static_cast<size_t>(std::abs(e))]);
                 for (size_t i = 0; i < n; ++i) {
                     // The true text has e letters more before this one (e < 0: this and the next -e are too many). The read keeps the place of its first
                     // letter, or that of its last.
                     const int c = lo + static_cast<int>(i), gone = std::max(0, -e), more = std::max(0, e);
                     double& v = there[static_cast<size_t>(e + kTell)][i];
                     v = std::max(both(straight, c, held[static_cast<size_t>(kTell - e)], c + more), both(held[static_cast<size_t>(kTell + e)], c + gone - more, straight, c + gone));
-                    here = std::max(here, slip + v);
+                    here = std::max(here, slip(e, i) + v);
                 }
             }
             for (int e = -kTell; e <= kTell; ++e) {
                 if (!e) continue;
                 const size_t k = static_cast<size_t>(e + kTell);
-                for (size_t i = 0; i < n; ++i) sum[k][i] += std::max(there[k][i], log4(slips[static_cast<size_t>(std::abs(e))]) + fits) - here;
+                for (size_t i = 0; i < n; ++i) sum[k][i] += std::max(there[k][i], slip(e, i) + fits) - here;
             }
         }
         double all = 0;
@@ -652,7 +754,8 @@ struct Witnesses::Impl {
     }
 
     void distance(const Bench& B, const vector<Laid>& reads, const vector<Molecule>& molecules, vector<Leave>& left, double foreign, Proof& p) const {
-        const int gap = B.startB - B.endA;
+        const int gap = B.startB - B.endA, told = ownGap ? B.gap : gap;       // what the law of the distances is asked for
+        if (told != gap) fired::add(fired::LayerLawGap, 1, "contigs=" + std::to_string(B.stands[0].size) + "," + std::to_string(B.stands[1].size) + " distance_before=" + std::to_string(gap) + " distance=" + std::to_string(told));
         // The chain: 0 = contig a, 1 = contig b, then the short pieces between them and the reads that show more than one of them does.
         struct Node { int lo, hi; const Laid* r; };
         vector<Node> node{{0, B.endA, nullptr}, {B.startB, B.size(), nullptr}};
@@ -721,7 +824,7 @@ struct Witnesses::Impl {
             int first = B.size(), last = 0;
             for (const size_t i : order) { if (behind[i]) first = std::min(first, node[i].lo); else last = std::max(last, node[i].hi); }
             const auto within = [&](int a, int b) { return first > a - kTell && last < b + kTell; };
-            const auto other = [&](int d, double odds) { double& r = row[static_cast<size_t>(d + reach)]; r = std::max(r, odds * longer(lengths, gap, d) * usual(gap + d, gap) / usual(gap, gap)); };
+            const auto other = [&](int d, double odds) { double& r = row[static_cast<size_t>(d + reach)]; r = std::max(r, odds * longer(lengths, gap, d) * usual(told + d, told) / usual(told, told)); };
             for (int u = 1; u < static_cast<int>(repeats.size()); ++u) {
                 int most = 0;
                 for (const Run& r : repeats[static_cast<size_t>(u)]) if (within(r.from, r.to + u)) most = std::max(most, r.score);
@@ -768,7 +871,7 @@ struct Witnesses::Impl {
                     // If the two belong u letters nearer or farther, they must fit there too; and that they fit here is a repeat: how
                     // often do as many letters stand twice, when as many as are seen do?
                     const double fit = shifted(B, x.lo, x.hi, y.lo, y.hi, d);
-                    const double odds = std::min(1.0, repeated(w) / repeated(std::max(fit, again))) * std::pow(4.0, std::min(0.0, fit)) * longer(lengths, gap, d) * usual(gap + d, gap) / usual(gap, gap);
+                    const double odds = std::min(1.0, repeated(w) / repeated(std::max(fit, again))) * std::pow(4.0, std::min(0.0, fit)) * longer(lengths, gap, d) * usual(told + d, told) / usual(told, told);
                     if (odds > worst) { worst = odds; p.other = d; }
                     sum += odds;
                 }
@@ -826,6 +929,10 @@ string Witnesses::learned() const {
     for (const int k : {10, 12, 14, 17, 20, 30, 64, 150}) r += say(" %d:%.0f", k, m.rows[std::min(m.rows.size() - 1, static_cast<size_t>(k))]);
     r += "; a_letter_too_many_or_too_few_per_letter";
     for (size_t e = 1; e < m.slips.size(); ++e) r += say(" %zu:%.2g", e, m.slips[e]);
+    if (!m.miscount.empty()) {
+        r += "; miscounted_runs";
+        for (const int l : {3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) r += say(" %d:%.2g", l, miscounts(m.miscount, l));
+    }
     return r;
 }
 

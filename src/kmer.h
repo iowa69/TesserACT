@@ -158,6 +158,22 @@ inline Kmer reverseComplement(Kmer km, int k) {
     return shiftRightN(rev, kKmerBits - 2 * k);
 }
 
+// The k letters from `pos` on in a sequence packed as SequenceStore does it (two bits each, the first letter lowest), or their
+// reverse complement: that is what the packed order spells, once every letter is replaced by its partner.
+inline Kmer packedKmer(const uint64_t* data, uint64_t pos, int k, bool otherStrand) {
+    const uint64_t first = pos >> 5, last = (pos + static_cast<uint64_t>(k) - 1) >> 5;
+    const int bits = static_cast<int>(pos & 31) * 2;
+    Kmer rc;
+    for (int i = 0; i < kKmerWords && first + static_cast<uint64_t>(i) <= last; ++i) {
+        const uint64_t at = first + static_cast<uint64_t>(i);
+        uint64_t v = data[at] >> bits;
+        if (bits && at < last) v |= data[at + 1] << (64 - bits);
+        rc.w[i] = ~v;
+    }
+    maskToK(rc, k);
+    return otherStrand ? rc : reverseComplement(rc, k);
+}
+
 inline Kmer canonical(Kmer km, int k) {
     const Kmer rc = reverseComplement(km, k);
     return km < rc ? km : rc;

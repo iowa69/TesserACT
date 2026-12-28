@@ -1,5 +1,6 @@
 // See route_knots.h.
 #include "route_knots.h"
+#include "worker_pool.h"
 
 #include <zlib.h>
 
@@ -19,6 +20,7 @@
 
 #include "util.h"
 #include "steady_sort.h"
+#include "word_places.h"
 
 namespace ts {
 namespace knots {
@@ -58,7 +60,7 @@ void parallel(size_t n, int threads, Fn fn) {
             next = n;
         }
     };
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 1; t < threads && static_cast<size_t>(t) < n; ++t) pool.emplace_back(work);
     work();
     for (auto& t : pool) t.join();
@@ -167,20 +169,33 @@ private:
     std::vector<uint32_t> head_;
 };
 
-// The pairs of one knot, one text behind the other: a string per read costs twice as much.
+// The pairs of one knot, one read behind the other: four letters in a byte, or as it is if it holds others than A, C, G and T.
 struct Bag {
     std::string text;
-    std::vector<uint32_t> ends;
+    std::vector<uint32_t> reads;          // letters << 1 | 1 if written as it is
     void add(const Pair& p) {
-        for (const std::string* s : {&p.a, &p.b}) { text += *s; ends.push_back(static_cast<uint32_t>(text.size())); }
+        for (const std::string* s : {&p.a, &p.b}) {
+            const bool plain = s->find_first_not_of("ACGT") == std::string::npos;
+            reads.push_back(static_cast<uint32_t>(s->size() << 1 | (plain ? 0 : 1)));
+            if (!plain) { text += *s; continue; }
+            for (size_t i = 0; i < s->size(); i += 4) {
+                int four = 0;
+                for (size_t j = i; j < std::min(s->size(), i + 4); ++j) four |= code((*s)[j]) << (2 * (j - i));
+                text += static_cast<char>(four);
+            }
+        }
     }
-    size_t size() const { return ends.size() / 2; }
+    size_t size() const { return reads.size() / 2; }
     std::vector<Pair> pairs() const {
         std::vector<Pair> out(size());
-        size_t from = 0;
-        for (size_t i = 0; i < ends.size(); ++i) {
-            (i % 2 ? out[i / 2].b : out[i / 2].a).assign(text, from, ends[i] - from);
-            from = ends[i];
+        size_t at = 0;
+        for (size_t i = 0; i < reads.size(); ++i) {
+            std::string& to = i % 2 ? out[i / 2].b : out[i / 2].a;
+            const size_t n = reads[i] >> 1;
+            if (reads[i] & 1) { to.assign(text, at, n); at += n; continue; }
+            to.resize(n);
+            for (size_t j = 0; j < n; ++j) to[j] = "ACGT"[static_cast<unsigned char>(text[at + j / 4]) >> (2 * (j % 4)) & 3];
+            at += (n + 3) / 4;
         }
         return out;
     }
@@ -193,29 +208,9 @@ class Whole {
 public:
     static constexpr int kWord = 25;
     static constexpr int kNowhere = 1000;
-    explicit Whole(const UnitigGraph& g) {
-        for (const Unitig& u : g.nodes) {
-            if (u.deleted) continue;
-            base_.push_back(static_cast<uint32_t>(text_.size()));
-            for (const char c : u.seq) text_.push_back(static_cast<uint8_t>(code(c)));
-            text_.push_back(5);
-        }
-        const uint64_t mask = (1ull << (2 * kWord)) - 1;
-        uint64_t k = 0;
-        int run = 0;
-        for (size_t i = 0; i < text_.size(); ++i) {
-            if (text_[i] > 3) { run = 0; continue; }
-            k = (k << 2 | text_[i]) & mask;
-            if (++run >= kWord) v_.push_back({k, static_cast<uint32_t>(i + 1 - kWord)});
-        }
-        while ((size_t(1) << bits_) < v_.size() && bits_ < 24) ++bits_;
-        ::steady::sort(v_.begin(), v_.end(), [&](const Seed& a, const Seed& b) {
-            const size_t x = bucket(a.first), y = bucket(b.first);
-            return x != y ? x < y : a < b;
-        });
-        head_.assign((size_t(1) << bits_) + 1, 0);
-        for (const Seed& s : v_) ++head_[bucket(s.first) + 1];
-        for (size_t i = 1; i < head_.size(); ++i) head_[i] += head_[i - 1];
+    Whole(const UnitigGraph& g, int threads) {
+        for (const Unitig& u : g.nodes) if (!u.deleted) text_.push_back(&u.seq);
+        words_ = WordPlaces(text_, kWord, threads);
     }
     int best(const std::string& read) const {
         const int n = static_cast<int>(read.size());
@@ -227,20 +222,20 @@ public:
         for (const auto& r : s)
             for (int j = 0; j < 5; ++j) {
                 const int at = (n - kWord) * j / 4;
-                uint64_t k = 0;
+                uint64_t k = 0, back = 0;
                 bool clean = true;
-                for (int i = 0; i < kWord && clean; ++i) { clean = r[static_cast<size_t>(at + i)] < 4; k = k << 2 | r[static_cast<size_t>(at + i)]; }
+                for (int i = 0; i < kWord && clean; ++i) { clean = r[static_cast<size_t>(at + i)] < 4; if (clean) WordPlaces::push(k, back, r[static_cast<size_t>(at + i)], kWord); }
                 if (!clean) continue;
                 int seen = 0;
-                const size_t b = bucket(k);
-                for (uint32_t i = head_[b]; i < head_[b + 1] && seen < 200; ++i) {
-                    if (v_[i].first != k) continue;
+                for (auto [i, end] = words_.find(std::min(k, back)); i != end && seen < 200; ++i) {
+                    const uint64_t where = *i;
+                    if ((where & 1) != (k <= back ? 0u : 1u)) continue;            // it stands there on the other strand
                     ++seen;
-                    const size_t u = static_cast<size_t>(std::upper_bound(base_.begin(), base_.end(), v_[i].second) - base_.begin()) - 1;
-                    const long from = static_cast<long>(v_[i].second) - at, stop = static_cast<long>(u + 1 < base_.size() ? base_[u + 1] : text_.size()) - 1;
-                    if (from < static_cast<long>(base_[u]) || from + n > stop) continue;
+                    const std::string& u = *text_[where >> 33];
+                    const long from = static_cast<long>((where >> 1) & 0xFFFFFFFFull) - at;
+                    if (from < 0 || from + n > static_cast<long>(u.size())) continue;
                     int x = 0;
-                    for (int q = 0; q < n && x < top; ++q) x += text_[static_cast<size_t>(from + q)] != r[static_cast<size_t>(q)];
+                    for (int q = 0; q < n && x < top; ++q) x += code(u[static_cast<size_t>(from + q)]) != r[static_cast<size_t>(q)];
                     top = std::min(top, x);
                 }
                 if (top == 0) return 0;
@@ -249,12 +244,8 @@ public:
     }
 
 private:
-    using Seed = std::pair<uint64_t, uint32_t>;
-    size_t bucket(uint64_t k) const { return static_cast<size_t>(mix(k) >> (64 - bits_)); }
-    std::vector<uint8_t> text_;
-    std::vector<uint32_t> base_, head_;
-    std::vector<Seed> v_;
-    int bits_ = 8;
+    std::vector<const std::string*> text_;
+    WordPlaces words_;
 };
 
 double drawOf(const Pair& p) {              // in [0, 1), from the first bases of both reads: copies of one molecule share it
@@ -365,6 +356,7 @@ Result run(const Input& in, Solver& solver) {
     // One pass over the read files: a sample to learn from, and for every knot the pairs that touch it.
     Library lib;
     lib.word = g.k();
+    lib.threads = in.threads;
     std::vector<Bag> bags(r.places.size());
     if (r.idle.empty()) {
         util::Timer t;
@@ -380,27 +372,65 @@ Result run(const Input& in, Solver& solver) {
         }
         touch.done();
         const double share = in.pairs > kSample ? kSample / in.pairs : 1;
-        std::vector<int> hit;
+        // Some ten thousand pairs at a time: the two files are read side by side, the pairs looked at by all threads and put
+        // away in their order.
+        constexpr size_t kSome = 1 << 15, kBlock = 512;
+        std::vector<Pair> some(kSome);
+        struct Looked { std::vector<std::pair<uint32_t, int>> touches; std::vector<char> drawn; };       // pair of the block, knot
+        std::vector<Looked> looked(kSome / kBlock);
         for (const ts::Library& l : files) {
             ReadFile a(l.r1), b(l.interleaved ? std::string() : l.r2);
             if (!a.open() || (!l.interleaved && !b.open())) { r.idle = "a read file cannot be opened"; break; }
-            for (Pair p; a.next(p.a) && (l.interleaved ? a : b).next(p.b);) {
-                ++r.pairs;
-                if (share >= 1 || drawOf(p) < share) lib.pairs.push_back(p);
-                hit.clear();
-                touch.find(p.a, hit);
-                touch.find(p.b, hit);
-                ::steady::sort(hit.begin(), hit.end());
-                hit.erase(std::unique(hit.begin(), hit.end()), hit.end());
-                for (const int k : hit) {
-                    Place& q = r.places[static_cast<size_t>(k)];
-                    Bag& bag = bags[static_cast<size_t>(k)];
-                    if (!q.skip.empty()) continue;
-                    if (bag.size() >= kMaxPairs) { q.skip = "too many pairs"; bag = Bag(); continue; }
-                    bag.add(p);
+            bool failed = false;
+            for (bool more = true; more;) {
+                size_t n = 0;
+                failed = a.failed() || b.failed();
+                if (l.interleaved) {
+                    while (n < kSome && a.next(some[n].a) && a.next(some[n].b)) ++n;
+                    failed = a.failed();
+                } else {
+                    // How many reads each file gave, and after how many it was first seen to be broken.
+                    size_t got[2] = {0, 0}, broken[2] = {kSome + 1, kSome + 1};
+                    parallel(2, in.threads, [&](size_t f) {
+                        ReadFile& file = f ? b : a;
+                        for (bool ok = true; ok && got[f] < kSome; got[f] += ok) {
+                            ok = file.next(f ? some[got[f]].b : some[got[f]].a);
+                            if (broken[f] > kSome && file.failed()) broken[f] = got[f];
+                        }
+                    });
+                    n = std::min(got[0], got[1]);
+                    failed = failed || broken[0] <= n || broken[1] < n + (got[0] > n);     // what lies behind the last pair is not asked for
+                }
+                more = n == kSome;
+                parallel((n + kBlock - 1) / kBlock, in.threads, [&](size_t q) {
+                    Looked& x = looked[q];
+                    x.touches.clear();
+                    x.drawn.assign(kBlock, 0);
+                    std::vector<int> hit;
+                    for (size_t i = q * kBlock; i < std::min(n, (q + 1) * kBlock); ++i) {
+                        const Pair& p = some[i];
+                        x.drawn[i - q * kBlock] = share >= 1 || drawOf(p) < share;
+                        hit.clear();
+                        touch.find(p.a, hit);
+                        touch.find(p.b, hit);
+                        ::steady::sort(hit.begin(), hit.end());
+                        hit.erase(std::unique(hit.begin(), hit.end()), hit.end());
+                        for (const int k : hit) x.touches.push_back({static_cast<uint32_t>(i), k});
+                    }
+                });
+                r.pairs += n;
+                for (size_t q = 0; q * kBlock < n; ++q) {
+                    for (size_t i = q * kBlock; i < std::min(n, (q + 1) * kBlock); ++i) if (looked[q].drawn[i - q * kBlock]) lib.pairs.push_back(some[i]);
+                    for (const auto& t : looked[q].touches) {
+                        Place& p = r.places[static_cast<size_t>(t.second)];
+                        Bag& bag = bags[static_cast<size_t>(t.second)];
+                        if (!p.skip.empty()) continue;
+                        if (bag.size() >= kMaxPairs) { p.skip = "too many pairs"; bag = Bag(); continue; }
+                        bag.add(some[t.first]);
+                    }
                 }
             }
-            if (a.failed() || b.failed()) { r.idle = "a read file cannot be read to its end"; break; }
+            if (failed) { r.idle = "a read file cannot be read to its end"; break; }
         }
         r.sampled = lib.pairs.size();
         lib.kept = r.pairs ? static_cast<double>(r.sampled) / static_cast<double>(r.pairs) : 1;
@@ -419,7 +449,7 @@ Result run(const Input& in, Solver& solver) {
     std::vector<std::vector<Answer>> answers(r.places.size());
     if (r.idle.empty()) {
         util::Timer t;
-        const Whole whole(g);
+        const Whole whole(g, in.threads);
         std::vector<size_t> order;                     // the heavy ones first, so that no thread is left with one at the end
         for (size_t k = 0; k < r.places.size(); ++k) if (r.places[k].skip.empty()) order.push_back(k);
         auto weight = [&](size_t k) { return static_cast<double>(r.places[k].inner()) * static_cast<double>(r.places[k].knot.exits.size()); };

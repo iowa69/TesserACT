@@ -1,11 +1,13 @@
 // OF: the one-fragment dropout bridge; see dropout_single.h.
 #include "dropout_single.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <thread>
 #include <tuple>
 
@@ -651,32 +653,166 @@ void findAll(const std::string& hay, const std::string& needle, std::vector<size
     for (size_t p = hay.find(needle); p != std::string::npos; p = hay.find(needle, p + 1)) out.push_back(p);
 }
 
-// Where a record holds left | gap | right with a few bases changed, or with one flank cut off by the record's end.
-// `gapStart` of every such place goes to `out`. Words of the path lead there, so a place needs one intact word.
-void findChanged(const std::string& s, const std::string& left, const std::string& gap, const std::string& right, std::vector<int64_t>& out) {
-    constexpr size_t kWord = 14;
-    out.clear();
+constexpr size_t kPlaceWord = 14;
+
+// Does the record hold left | gap | right at this place (it may begin before the record), with a few bases changed?
+bool holdsChanged(const std::string& s, const std::string& left, const std::string& gap, const std::string& right, int64_t at) {
     const std::string path = left + gap + right;
     const int64_t n = static_cast<int64_t>(path.size()), size = static_cast<int64_t>(s.size());
     const int64_t least = static_cast<int64_t>(gap.size() + std::min(left.size(), right.size()));
+    const int64_t lo = std::max<int64_t>(0, -at), hi = std::min(n, size - at);
+    const int64_t gapAt = static_cast<int64_t>(left.size()), gapEnd = gapAt + static_cast<int64_t>(gap.size());
+    if (hi - lo < least || lo > gapAt || hi < gapEnd) return false;                 // the whole gap and one whole flank
+    if (lo > 0 && hi < n) return false;
+    int64_t differ = 0;
+    const double most = kChanged * static_cast<double>(hi - lo);
+    for (int64_t x = lo; x < hi && static_cast<double>(differ) <= most; ++x) differ += path[static_cast<size_t>(x)] != s[static_cast<size_t>(at + x)];
+    return static_cast<double>(differ) <= most;
+}
+
+// Where a record holds left | gap | right with a few bases changed, or with one flank cut off by the record's end.
+// `gapStart` of every such place goes to `out`. Words of the path lead there, so a place needs one intact word.
+void findChanged(const std::string& s, const std::string& left, const std::string& gap, const std::string& right, std::vector<int64_t>& out) {
+    out.clear();
+    const std::string path = left + gap + right;
     std::vector<size_t> hits;
     std::vector<int64_t> tried;
-    for (size_t w = 0; w + kWord <= path.size(); w += kWord) {
-        findAll(s, path.substr(w, kWord), hits);
+    for (size_t w = 0; w + kPlaceWord <= path.size(); w += kPlaceWord) {
+        findAll(s, path.substr(w, kPlaceWord), hits);
         for (size_t p : hits) tried.push_back(static_cast<int64_t>(p) - static_cast<int64_t>(w));
     }
     ::steady::sort(tried.begin(), tried.end());
     tried.erase(std::unique(tried.begin(), tried.end()), tried.end());
-    for (const int64_t at : tried) {
-        const int64_t lo = std::max<int64_t>(0, -at), hi = std::min(n, size - at);
-        const int64_t gapAt = static_cast<int64_t>(left.size()), gapEnd = gapAt + static_cast<int64_t>(gap.size());
-        if (hi - lo < least || lo > gapAt || hi < gapEnd) continue;                 // the whole gap and one whole flank
-        if (lo > 0 && hi < n) continue;
-        int64_t differ = 0;
-        const double most = kChanged * static_cast<double>(hi - lo);
-        for (int64_t x = lo; x < hi && static_cast<double>(differ) <= most; ++x) differ += path[static_cast<size_t>(x)] != s[static_cast<size_t>(at + x)];
-        if (static_cast<double>(differ) <= most) out.push_back(at + gapAt);
+    for (const int64_t at : tried)
+        if (holdsChanged(s, left, gap, right, at)) out.push_back(at + static_cast<int64_t>(left.size()));
+}
+
+struct Place { size_t record, gapStart; bool reverse; };
+struct Places { std::vector<Place> at; bool tolerated = false; };
+
+// One junction, all records from end to end: for a junction whose flanks are too short or hold an open letter.
+Places searchAll(const std::vector<std::string>& upper, const Junction& j) {
+    Places out;
+    std::vector<size_t> hits;
+    const std::string rl = reverseComplement(j.right), rr = reverseComplement(j.left);
+    for (size_t r = 0; r < upper.size(); ++r) {
+        const std::string& s = upper[r];
+        for (int strand = 0; strand < 2; ++strand) {
+            const std::string& L = strand ? rl : j.left;
+            const std::string& R = strand ? rr : j.right;
+            findAll(s, L, hits);
+            for (size_t p : hits) {
+                const size_t gs = p + L.size(), re = gs + j.gap.size();
+                if (re + R.size() > s.size() || s.compare(re, R.size(), R) != 0) continue;
+                out.at.push_back({r, gs, strand != 0});
+            }
+        }
     }
+    if (out.at.empty()) {
+        std::vector<int64_t> at;
+        for (size_t r = 0; r < upper.size(); ++r)
+            for (int strand = 0; strand < 2; ++strand) {
+                findChanged(upper[r], strand ? rl : j.left, strand ? reverseComplement(j.gap) : j.gap, strand ? rr : j.right, at);
+                for (const int64_t p : at) out.at.push_back({r, static_cast<size_t>(p), strand != 0});
+            }
+        out.tolerated = !out.at.empty();
+    }
+    return out;
+}
+
+int letterCode(char c) { return c == 'A' ? 0 : c == 'C' ? 1 : c == 'G' ? 2 : c == 'T' ? 3 : -1; }
+
+// The same places for all junctions, from ONE pass over the records: the words of every path are looked up while the records go by,
+// so that the time grows with the records and not with records times junctions (a mixture has thousands of both).
+std::vector<Places> searchTogether(const std::vector<std::string>& upper, const std::vector<Junction>& junctions, int threads) {
+    std::vector<Places> out(junctions.size());
+    struct Word { uint32_t code, path, at; };          // path = 2 * junction + strand
+    struct Hit { uint32_t path, record; int64_t start; };   // where the path would begin in the record
+    std::vector<Word> words;
+    std::vector<char> alone(junctions.size(), 0);
+    std::vector<std::string> left(2 * junctions.size()), gap(left.size()), right(left.size());
+    for (size_t i = 0; i < junctions.size(); ++i) {
+        const Junction& j = junctions[i];
+        left[2 * i] = j.left; gap[2 * i] = j.gap; right[2 * i] = j.right;
+        left[2 * i + 1] = reverseComplement(j.right); gap[2 * i + 1] = reverseComplement(j.gap); right[2 * i + 1] = reverseComplement(j.left);
+        const size_t before = words.size();
+        for (size_t q = 2 * i; q < 2 * i + 2 && !alone[i]; ++q) {
+            const std::string path = left[q] + gap[q] + right[q];
+            if (left[q].size() < kPlaceWord) { alone[i] = 1; break; }
+            for (size_t w = 0; w + kPlaceWord <= path.size(); w += kPlaceWord) {
+                uint32_t code = 0;
+                for (size_t x = 0; x < kPlaceWord && !alone[i]; ++x) {
+                    const int b = letterCode(path[w + x]);
+                    if (b < 0) alone[i] = 1; else code = code << 2 | static_cast<uint32_t>(b);
+                }
+                words.push_back({code, static_cast<uint32_t>(q), static_cast<uint32_t>(w)});
+            }
+        }
+        if (alone[i]) words.resize(before);
+    }
+    ::steady::sort(words.begin(), words.end(), [](const Word& a, const Word& b) { return a.code != b.code ? a.code < b.code : a.path != b.path ? a.path < b.path : a.at < b.at; });
+    std::vector<uint64_t> known((size_t{1} << (2 * kPlaceWord)) / 64, 0);
+    for (const Word& w : words) known[w.code >> 6] |= uint64_t{1} << (w.code & 63);
+
+    const size_t nt = static_cast<size_t>(std::max(1, threads));
+    std::atomic<size_t> next{0};
+    auto share = [&](const std::function<void(size_t)>& work) {
+        next = 0;
+        WorkerPool pool;
+        for (size_t t = 1; t < nt; ++t) pool.emplace_back(work, t);
+        work(0);
+        for (auto& t : pool) t.join();
+    };
+    std::vector<std::vector<Hit>> found(nt);
+    if (!words.empty())
+        share([&](size_t t) {
+            for (size_t r; (r = next.fetch_add(1)) < upper.size();) {
+                const std::string& s = upper[r];
+                uint32_t code = 0;
+                size_t valid = 0;
+                for (size_t p = 0; p < s.size(); ++p) {
+                    const int b = letterCode(s[p]);
+                    if (b < 0) { valid = 0; continue; }
+                    code = (code << 2 | static_cast<uint32_t>(b)) & ((uint32_t{1} << (2 * kPlaceWord)) - 1);
+                    if (++valid < kPlaceWord || !(known[code >> 6] >> (code & 63) & 1)) continue;
+                    const int64_t at = static_cast<int64_t>(p + 1 - kPlaceWord);
+                    for (auto w = std::lower_bound(words.begin(), words.end(), code, [](const Word& a, uint32_t c) { return a.code < c; }); w != words.end() && w->code == code; ++w)
+                        found[t].push_back({w->path, static_cast<uint32_t>(r), at - static_cast<int64_t>(w->at)});
+                }
+            }
+        });
+    std::vector<Hit> hits;
+    for (std::vector<Hit>& f : found) { hits.insert(hits.end(), f.begin(), f.end()); std::vector<Hit>().swap(f); }
+    // In the order in which a search from record to record meets them: junction, record, strand, place.
+    ::steady::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+        return a.path / 2 != b.path / 2 ? a.path / 2 < b.path / 2 : a.record != b.record ? a.record < b.record : a.path != b.path ? a.path < b.path : a.start < b.start; });
+    std::vector<size_t> begin(junctions.size() + 1, 0);
+    for (const Hit& h : hits) ++begin[h.path / 2 + 1];
+    for (size_t i = 0; i < junctions.size(); ++i) begin[i + 1] += begin[i];
+    share([&](size_t) {
+        for (size_t i; (i = next.fetch_add(1)) < junctions.size();) {
+            if (alone[i]) { out[i] = searchAll(upper, junctions[i]); continue; }
+            for (int changed = 0; changed < 2 && out[i].at.empty(); ++changed) {
+                for (size_t h = begin[i]; h < begin[i + 1]; ++h) {
+                    if (h > begin[i] && hits[h].path == hits[h - 1].path && hits[h].record == hits[h - 1].record && hits[h].start == hits[h - 1].start) continue;
+                    const size_t q = hits[h].path;
+                    const std::string& s = upper[hits[h].record];
+                    if (!changed) {                                     // both flanks to the letter
+                        const int64_t at = hits[h].start;
+                        const size_t whole = left[q].size() + gap[q].size() + right[q].size();
+                        if (at < 0 || static_cast<size_t>(at) + whole > s.size()) continue;
+                        const size_t gs = static_cast<size_t>(at) + left[q].size();
+                        if (s.compare(static_cast<size_t>(at), left[q].size(), left[q]) != 0 || s.compare(gs + gap[q].size(), right[q].size(), right[q]) != 0) continue;
+                        out[i].at.push_back({hits[h].record, gs, q % 2 != 0});
+                    } else if (holdsChanged(s, left[q], gap[q], right[q], hits[h].start)) {
+                        out[i].at.push_back({hits[h].record, static_cast<size_t>(hits[h].start + static_cast<int64_t>(left[q].size())), q % 2 != 0});
+                    }
+                }
+                if (changed) out[i].tolerated = !out[i].at.empty();
+            }
+        }
+    });
+    return out;
 }
 
 }  // namespace
@@ -689,7 +825,7 @@ void measureTips(std::vector<Junction>& junctions, size_t from, const SequenceSt
             p2::forEachCanon31(s->data(), s->size(), [&](size_t, uint64_t c) { seen.addKey(c); });
     seen.freeze();
     std::atomic<size_t> next{0};
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 0; t < std::max(1, threads); ++t)
         pool.emplace_back([&]() {
             std::string s;
@@ -699,7 +835,7 @@ void measureTips(std::vector<Junction>& junctions, size_t from, const SequenceSt
                     p2::forEachCanon31(s.data(), s.size(), [&](size_t, uint64_t c) { seen.hit(c); });
                 }
         });
-    for (std::thread& t : pool) t.join();
+    for (auto& t : pool) t.join();
     size_t tips = 0, bases = 0;
     for (size_t i = from; i < junctions.size(); ++i) {
         Junction& j = junctions[i];
@@ -711,43 +847,70 @@ void measureTips(std::vector<Junction>& junctions, size_t from, const SequenceSt
     std::fprintf(stderr, "[%s] bridges=%zu unsupported_tips=%zu bases=%zu\n", tag, junctions.size() - from, tips, bases);
 }
 
+namespace {
+// Which of several places a letter of one of two genomes speaks of: with the same flanks in both the one that shows it; and the
+// one with the word of Junction::tell beside it, which an edit in between may have moved a little. All places where that leaves none.
+std::vector<Place> meant(std::vector<Place> places, const Junction& j, const std::vector<std::string>& upper) {
+    if (places.size() > 1) {
+        const std::string turned = reverseComplement(j.gap);
+        const auto other = [&](const Place& p) { return upper[p.record].compare(p.gapStart, j.gap.size(), p.reverse ? turned : j.gap) != 0; };
+        if (!std::all_of(places.begin(), places.end(), other)) places.erase(std::remove_if(places.begin(), places.end(), other), places.end());
+    }
+    if (j.tell.empty() || places.size() < 2) return places;
+    const std::string back = reverseComplement(j.tell);
+    const size_t room = static_cast<size_t>(std::ceil(kChanged * static_cast<double>(std::abs(j.tellAt))));
+    std::vector<Place> out;
+    for (const Place& p : places) {
+        const std::string& s = upper[p.record];
+        const int64_t size = static_cast<int64_t>(j.tell.size());
+        const int64_t at = static_cast<int64_t>(p.gapStart) + (p.reverse ? static_cast<int64_t>(j.gap.size()) - j.tellAt - size : j.tellAt);
+        const int64_t from = std::max<int64_t>(0, at - static_cast<int64_t>(room)), to = at + static_cast<int64_t>(room) + size;
+        if (to <= from || from >= static_cast<int64_t>(s.size())) continue;
+        if (s.substr(static_cast<size_t>(from), static_cast<size_t>(to - from)).find(p.reverse ? back : j.tell) != std::string::npos) out.push_back(p);
+    }
+    return out.empty() ? places : out;
+}
+}  // namespace
+
+std::vector<certainty::GenomeLetter> genomeLetters(const std::vector<std::string>& contigs, const std::vector<Junction>& junctions, int threads) {
+    std::vector<certainty::GenomeLetter> out;
+    const std::vector<Places> all = searchTogether(contigs, junctions, threads);
+    for (size_t i = 0; i < junctions.size(); ++i) {
+        const Junction& j = junctions[i];
+        const std::vector<Place> places = meant(all[i].at, j, contigs);
+        const auto turned = [](char c) { return reverseComplement(std::string(1, c))[0]; };
+        const auto shows = [&](const Place& p) { const char c = contigs[p.record][p.gapStart]; return (p.reverse ? turned(c) : c) == j.gap[0]; };
+        const auto own = std::count_if(places.begin(), places.end(), shows);
+        for (const Place& p : places) {
+            certainty::GenomeLetter l;
+            l.record = p.record;
+            l.position = p.gapStart;
+            l.written = contigs[p.record][p.gapStart];
+            l.best = p.reverse ? turned(j.gap[0]) : j.gap[0];
+            l.other = p.reverse ? turned(j.other) : j.other;
+            l.reads = j.reads;
+            l.otherReads = j.otherReads;
+            l.wrong = own == 1 ? j.wrong : 1;
+            out.push_back(l);
+        }
+    }
+    return out;
+}
+
 MarkStats markWeak(const std::vector<std::string>& upper, const std::vector<std::string>& names,
                    const std::vector<Junction>& junctions, std::vector<std::string>& written,
-                   std::vector<std::string>& edits) {
+                   std::vector<std::string>& edits, int threads, bool quiet) {
     MarkStats st;
     st.junctions = junctions.size();
-    std::vector<size_t> hits;
-    for (const Junction& j : junctions) {
+    const std::vector<Places> all = searchTogether(upper, junctions, threads);
+    for (size_t which = 0; which < junctions.size(); ++which) {
+        const Junction& j = junctions[which];
+        const std::vector<Place>& places = all[which].at;
         st.insertedBases += j.gap.size();
-        // Both strands of the junction: forward left | gap | right, reverse rc(right) | rc(gap) | rc(left).
-        struct Place { size_t record, gapStart; bool reverse; };
-        std::vector<Place> places;
-        const std::string rl = reverseComplement(j.right), rr = reverseComplement(j.left);
-        for (size_t r = 0; r < upper.size(); ++r) {
-            const std::string& s = upper[r];
-            for (int strand = 0; strand < 2; ++strand) {
-                const std::string& L = strand ? rl : j.left;
-                const std::string& R = strand ? rr : j.right;
-                findAll(s, L, hits);
-                for (size_t p : hits) {
-                    const size_t gs = p + L.size(), re = gs + j.gap.size();
-                    if (re + R.size() > s.size() || s.compare(re, R.size(), R) != 0) continue;
-                    places.push_back({r, gs, strand != 0});
-                }
-            }
-        }
-        if (places.empty()) {
-            std::vector<int64_t> at;
-            for (size_t r = 0; r < upper.size(); ++r)
-                for (int strand = 0; strand < 2; ++strand) {
-                    findChanged(upper[r], strand ? rl : j.left, strand ? reverseComplement(j.gap) : j.gap, strand ? rr : j.right, at);
-                    for (const int64_t p : at) places.push_back({r, static_cast<size_t>(p), strand != 0});
-                }
-            st.tolerated += !places.empty();
-        }
+        st.tolerated += all[which].tolerated;
         if (places.empty()) {
             ++st.notLocated;
-            std::fprintf(stderr, "[dropout-single-mark] warning: the junction of unitigs %u and %u is in no record; its doubtful bases stay unmarked: %s|%s|%s\n",
+            if (!quiet) std::fprintf(stderr, "[dropout-single-mark] warning: the junction of unitigs %u and %u is in no record; its doubtful bases stay unmarked: %s|%s|%s\n",
                          j.a, j.b, j.left.c_str(), j.gap.c_str(), j.right.c_str());
             continue;
         }

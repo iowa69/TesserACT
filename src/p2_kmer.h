@@ -67,7 +67,7 @@ public:
     void addKey(uint64_t canon);
     // `filter`: also build the 2 MiB negative-test bitset (worth it for a table probed with every read
     // k-mer; small per-end tables skip it).
-    void freeze(bool filter = true);
+    void freeze(bool filter = true, int threads = 1);
     void resetCounts();
     size_t size() const { return n_; }
     bool contains(uint64_t canon) const;
@@ -98,21 +98,23 @@ public:
     struct Slot { uint64_t key; uint32_t rc; uint16_t ac; uint16_t pad; };
 
     ShardedCountTable();
-    // Single-threaded, before the read pass.
-    void addAssembly(uint64_t canon);
     // Thread-safe batch insert of read k-mers (each +1 to rc). `shard` = shardOf(k) of every key.
     void addReadBatch(size_t shard, const uint64_t* keys, size_t n);
+    // The same for k-mers of the assembly (each +1 to ac).
+    void addAssemblyBatch(size_t shard, const uint64_t* keys, size_t n);
+    void addAssembly(uint64_t canon) { addAssemblyBatch(shardOf(canon), &canon, 1); }
     static size_t shardOf(uint64_t canon) { return static_cast<size_t>(mix64(canon) >> (64 - kShardBits)); }
     size_t distinct() const;
     size_t memoryBytes() const;
-    // f(canon, rc, ac) over every stored k-mer; serial, after the pass (order is unspecified: every
+    // f(canon, rc, ac) over every k-mer stored in one shard, after the pass (order is unspecified: every
     // consumer either sums or sorts what it collects).
     template <class F>
-    void forEach(F&& f) const {
-        for (const Shard& s : shards_)
-            for (const Slot& x : s.slots)
-                if (x.key) f(x.key - 1, x.rc, x.ac);
+    void forEach(size_t shard, F&& f) const {
+        for (const Slot& x : shards_[shard].slots)
+            if (x.key) f(x.key - 1, x.rc, x.ac);
     }
+    template <class F>
+    void forEach(F&& f) const { for (size_t s = 0; s < kShards; ++s) forEach(s, f); }
     // rc of one k-mer (0 when absent).
     uint32_t readCount(uint64_t canon) const;
 

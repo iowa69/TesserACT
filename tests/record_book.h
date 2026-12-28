@@ -49,6 +49,11 @@ struct Book {
             if (p.objBegin < end || p.objEnd != p.objBegin + whole.size() || p.objEnd > scaffolds[last].size()) return no("interval");
             if (scaffolds[last].compare(p.objBegin, whole.size(), whole) != 0) return no("bases of a piece");
             for (size_t b = end; b < p.objBegin; ++b) if (scaffolds[last][b] != 'N') return no("gap");
+            size_t from = p.objBegin - end;                    // what is known of the gap lies in it, one part behind the other
+            for (const GapNote& g : p.gap) {
+                if (g.at > from || g.length > g.at || g.length == 0) return no("note of a gap");
+                from = g.at - g.length;
+            }
             end = p.objEnd;
             if (p.tag != tags[last]) return no("tag");
             written += !p.drop;

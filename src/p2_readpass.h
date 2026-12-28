@@ -41,7 +41,7 @@ struct ReadPassSinks {
     // has its bit set in `wantBits`. File f's record j is store read layout[f].first + j * layout[f].second
     // (SequenceStore's layout); a file whose layout entry has stride 0 is not collected. FASTQ records are
     // trimmed at the 3' end while the base quality is below `trimQ` (Phred+33; the sp2 prototype's qtrim)
-    // before the callback sees them. Called from reader threads: it must be thread-safe.
+    // before the callback sees them. Called from the worker threads: it must be thread-safe.
     const std::vector<uint64_t>* wantBits = nullptr;
     std::vector<std::pair<uint64_t, uint64_t>> layout;
     int trimQ = 10;

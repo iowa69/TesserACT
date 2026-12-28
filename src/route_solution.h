@@ -14,21 +14,27 @@
 // that fits every pair at once - its two ends, its length, its misreadings, and also all the pairs that should be there and are not.
 //
 // TesserACT: this is the design notes (md5 a380380f92f4695e99d494592ea3ebd5) as it passed the
-// blind test. Added here: Work, and the lines with spend(); they count, they change no number. And flatLevel: off, it changes nothing;
+// blind test. Added here: Work, and the lines with spend(); they count, they change no number. share(): the self-test and the
+// placing of the reads run on all threads, with the same numbers in the same order. And flatLevel: off, it changes nothing;
 // route_solver.cpp switches it on to weigh a finished answer once more. Everything else is as it was.
 #pragma once
+#include "worker_pool.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -43,9 +49,15 @@ namespace route {
 // of the time goes (fitted on 604 solves: 0.17 ns x cells^3, 2.7 ns x entries and 12 ns x pairs per Newton step, 0.4 ms per state; 13 us per
 // pair when it is placed), in about the seconds it takes (0.8 to 1.4 of them for solves of more than a second). Over the limit spend() throws, and the place stays open. Per thread; without a limit nothing happens.
 struct OutOfWork {};
-struct Work { double used = 0, limit = 1e300; };
+struct Work { double used = 0, limit = 1e300; std::vector<double>* each = nullptr; };   // each: every amount by itself, to be added up again in another order
 inline Work& work() { static thread_local Work w; return w; }
-inline void spend(double seconds) { Work& w = work(); if ((w.used += seconds) > w.limit) throw OutOfWork(); }
+inline void spend(double seconds) { Work& w = work(); if (w.each) w.each->push_back(seconds); if ((w.used += seconds) > w.limit) throw OutOfWork(); }
+// fn(i) for i in [0, n), the lowest free i first, on `threads` threads. What fn writes must depend on i alone.
+template <class Fn> void share(size_t n, int threads, Fn fn) {
+    std::atomic<size_t> next{0}; std::exception_ptr failed; std::mutex m;
+    auto run = [&] { try { for (size_t i; (i = next.fetch_add(1)) < n;) fn(i); } catch (...) { std::lock_guard<std::mutex> l(m); if (!failed) failed = std::current_exception(); next = n; } };
+    ts::WorkerPool pool; for (int t = 1; t < threads && size_t(t) < n; t++) if (!pool.start(run)) break;
+    run(); pool.join(); if (failed) std::rethrow_exception(failed); }
 
 struct Pair { std::string a, b; };                 // both reads 5'->3' as they come from the machine (facing each other)
 struct Piece { std::string seq; bool anchor = false; };   // anchor: long, occurs once, the place ends there (A, E and other exits)
@@ -133,7 +145,7 @@ struct Library {
     double cleanWords(int k) const { double s = 0; for (int l = k; l < int(runs.size()); l++) s += runs[l] * (l - k + 1); return runReads > 0 ? s / runReads : 0; }
     std::vector<int> usedContigs;
 
-    bool learn(const std::vector<std::string>& contigs, const std::vector<Pair>& pairs, size_t maxPairs = 600000, size_t maxBases = 3000000) {
+    bool learn(const std::vector<std::string>& contigs, const std::vector<Pair>& pairs, int threads = 1, size_t maxPairs = 600000, size_t maxBases = 3000000) {
         using namespace detail;
         std::vector<size_t> ord(contigs.size()); std::iota(ord.begin(), ord.end(), 0); ::steady::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return contigs[a].size() > contigs[b].size(); });
         std::vector<Codes> C; std::vector<uint32_t> base; size_t tot = 0; usedContigs.clear(); mapped.clear(); runs.clear(); runReads = 0;
@@ -154,9 +166,14 @@ struct Library {
         const int LC = 5000; std::vector<double> H(LC + 1, 0); std::vector<std::array<uint16_t, 5>> pile(tot); for (auto& x : pile) x.fill(0);
         struct Mid { int c; float m; int L; }; std::vector<Mid> mids; std::vector<std::array<double, 16>> mmc(2), bc(2); for (auto& x : mmc) x.fill(0); for (auto& x : bc) x.fill(0);
         std::vector<std::pair<size_t, Hit>> oneSide;
-        for (size_t i = 0; i < pairs.size(); i++) { const Pair& p = pairs[i]; if (!keep(p)) continue; Codes a = enc(p.a), b = enc(p.b); tidy(a, b); Hit ha, hb; mapOne(a, false, ha); if (ha.c < 0 || ha.mm > 2) mapOne(rc(a), true, ha);
-            if (ha.c < 0 && i % 4) { continue; }                                   // enough: read a decides which molecules count
-            mapOne(b, false, hb); if (hb.c < 0 || hb.mm > 2) mapOne(rc(b), true, hb);
+        // The reads are placed by all threads, some thousand pairs at a time, and counted in their order.
+        struct Laid { Codes a, b; Hit ha, hb; }; std::vector<Laid> laid(std::min<size_t>(pairs.size(), 32768)); const size_t some = 256;
+        auto lay = [&](size_t i, Laid& x) { const Pair& p = pairs[i]; x.ha = x.hb = Hit(); if (!keep(p)) return; x.a = enc(p.a); x.b = enc(p.b); tidy(x.a, x.b); mapOne(x.a, false, x.ha); if (x.ha.c < 0 || x.ha.mm > 2) mapOne(rc(x.a), true, x.ha);
+            if (x.ha.c < 0) return;                                                // enough: read a decides which molecules count
+            mapOne(x.b, false, x.hb); if (x.hb.c < 0 || x.hb.mm > 2) mapOne(rc(x.b), true, x.hb); };
+        for (size_t i = 0; i < pairs.size(); i++) {
+            if (i % laid.size() == 0) { const size_t left = std::min(laid.size(), pairs.size() - i); share((left + some - 1) / some, threads, [&](size_t q) { for (size_t j = q * some; j < std::min(left, (q + 1) * some); j++) lay(i + j, laid[j]); }); }
+            const Laid& x = laid[i % laid.size()]; const Codes &a = x.a, &b = x.b; const Hit &ha = x.ha, &hb = x.hb;
             if (ha.c < 0) continue;
             int la = int(a.size()), lb = int(b.size()), cl = int(C[ha.c].size()); int ahead = ha.rev ? ha.pos + la : cl - ha.pos;
             if (hb.c < 0) { if (ahead > 3000) { room++; gone++; } continue; }
@@ -654,20 +671,39 @@ inline bool miniGraph(const std::vector<std::string>& src, int k, Mini& G) {
 
 struct PhantomResult { double margin; bool right; std::vector<std::pair<double, bool>> states; };
 // k: overlap + 1 of the graph the real places come from; want: phantom knots to try (60 takes a few seconds); fills lib.temp and lib.lapse
-inline std::vector<PhantomResult> calibrate(Library& lib, const std::vector<std::string>& contigs, const std::vector<Pair>& pairs, int k, int want = 40, Options opt = Options(), unsigned seed = 1) {
+inline std::vector<PhantomResult> calibrate(Library& lib, const std::vector<std::string>& contigs, const std::vector<Pair>& pairs, int k, int want = 40, int threads = 1, Options opt = Options(), unsigned seed = 1) {
     using namespace detail; std::vector<PhantomResult> res; if (!lib.ok || lib.mapped.empty()) return res; std::mt19937 r(seed); auto U = [&] { return (r() >> 4) * (1.0 / 268435456.0); }; auto LU = [&](double a, double b) { return std::exp(std::log(a) + U() * std::log(b / a)); };
     struct M { int c, lo; uint32_t i; bool operator<(const M& o) const { return c != o.c ? c < o.c : lo < o.lo; } }; std::vector<M> ms; for (size_t i = 0; i < lib.mapped.size(); i++) { auto& m = lib.mapped[i]; ms.push_back({ m.a.c, m.a.pos, uint32_t(i) }); } ::steady::sort(ms.begin(), ms.end());
     const int F = lib.Lmax + lib.readLen + 200; std::vector<double> cum{ 0 }; for (int c : lib.usedContigs) cum.push_back(cum.back() + std::max(0.0, double(contigs[c].size()) - 2 * F - 300)); if (cum.back() <= 0) return res; opt.useCal = false;
-    for (int tries = 0; tries < want * 4 && int(res.size()) < want; tries++) {
-        struct Reg { int c, s, T; std::string src, seq; }; std::vector<Reg> reg; int nReg = U() < 0.3 ? 2 + (U() < 0.3) : 1; int lenR = int(LU(std::max(20.0, 0.6 * k), std::min(900.0, 1.3 * lib.meanL + 50))), lenQ = int(LU(std::max(20.0, 0.6 * k), 400)); std::string R, Q; bool okp = true;
+    struct Asked { Place P; std::vector<int> truth; bool apart; }; std::vector<Asked> asked;    // first all knots, in the order of the random numbers, then the answers, on all threads
+    struct Reg { int c, s, T; std::string src, seq; };
+    // The small graphs take the time, so those of the next tries are built on all threads. Only what follows a try with several places depends
+    // on its graph (one number more where it passes, which is the guess here): a try drawn from other numbers than `r` now stands at is drawn again.
+    struct Drawn { std::mt19937 from, to; std::vector<Reg> reg; std::vector<std::string> src; int nReg = 0; bool okp = true, whole = false; Mini G; }; std::vector<Drawn> ahead; size_t at = 0;
+    auto draw = [&](Drawn& d) { std::vector<Reg>& reg = d.reg; bool& okp = d.okp; int& nReg = d.nReg; d.from = r;
+        nReg = U() < 0.3 ? 2 + (U() < 0.3) : 1; int lenR = int(LU(std::max(20.0, 0.6 * k), std::min(900.0, 1.3 * lib.meanL + 50))), lenQ = int(LU(std::max(20.0, 0.6 * k), 400)); std::string R, Q;
         for (int g = 0; g < nReg && okp; g++) { std::vector<int> word; int nu = nReg > 1 ? 1 + (U() < 0.2) : 2 + int(U() * U() * 6); for (int i = 0; i < nu; i++) { double x = U(); word.push_back(nReg > 1 ? 0 : x < 0.60 ? 0 : x < 0.78 ? 1 : x < 0.92 ? 2 : 3); } double pg = U() < 0.4 ? 0 : 0.7; std::vector<int> gap; int len = 0; for (int w : word) { int sp = U() < pg ? int(LU(4, 300)) : 0; gap.push_back(sp); len += (w == 1 ? lenQ : lenR) + sp; }
             int T = 2 * F + len; bool put = false; for (int t = 0; t < 30 && !put; t++) { double x = U() * cum.back(); int q = int(std::upper_bound(cum.begin(), cum.end(), x) - cum.begin()) - 1; if (q >= int(lib.usedContigs.size())) continue; auto& C = contigs[lib.usedContigs[q]]; if (int(C.size()) < T) continue; int s = int(U() * (C.size() - T)); bool clash = false; for (auto& o : reg) clash |= o.c == q && s < o.s + o.T && o.s < s + T; if (clash) continue; Reg z; z.c = q; z.s = s; z.T = T; z.src = C.substr(s, T); for (char& c : z.src) c = "ACGTN"[code(c)]; z.seq = z.src; reg.push_back(z); put = true; }
             if (!put) { okp = false; break; } auto& z = reg.back(); int at = F; for (size_t i = 0; i < word.size(); i++) { std::string& B = word[i] == 1 ? Q : R; int L = word[i] == 1 ? lenQ : lenR; if (B.empty()) B = z.seq.substr(at, L); std::string b = word[i] == 3 ? rcs(B) : B; if (word[i] == 2 || (nReg > 1 && U() < 0.3)) for (int m = 1 + int(U() * 4); m > 0; m--) { int p = int(U() * L); b[p] = "ACGT"[(code(b[p]) + 1 + int(U() * 3)) & 3]; } z.seq.replace(at, L, b); at += L + gap[i]; } }
-        if (!okp || reg.empty()) continue; std::vector<std::string> src; for (auto& z : reg) src.push_back(z.seq); Mini G; if (!miniGraph(src, k, G)) continue; auto& tr = G.path[0]; if (tr.size() < 3 || G.seq.size() > 120) continue; Place P; for (auto& s : G.seq) P.pieces.push_back({ s, false }); P.links = G.links; P.A = tr.front(); P.E = tr.back(); bool uniq = true; std::vector<int> mult(G.seq.size(), 0); for (auto& p : G.path) for (int n : p) mult[n / 2]++; for (auto& p : G.path) for (int n : { p.front(), p.back() }) { P.pieces[n / 2].anchor = true; uniq &= mult[n / 2] == 1; } if (!uniq) continue; if (std::set<int>(tr.begin(), tr.end()).size() == tr.size() && nReg == 1) { bool knot = false; for (int m : mult) knot |= m > 1; if (!knot) continue; }
+        d.to = r; okp &= !reg.empty(); if (okp) for (auto& z : reg) d.src.push_back(z.seq); if (okp && nReg > 1) U(); };
+    for (int tries = 0; tries < want * 4 && int(asked.size()) < want; tries++, at++) {
+        if (at == ahead.size() || !(ahead[at].from == r)) { ahead.clear(); ahead.resize(size_t(std::min(want * 4 - tries, threads > 1 ? 2 * threads : 1))); at = 0; const std::mt19937 now = r; for (auto& d : ahead) draw(d); r = now;
+            share(ahead.size(), threads, [&](size_t i) { if (ahead[i].okp) ahead[i].whole = miniGraph(ahead[i].src, k, ahead[i].G); }); }
+        r = ahead[at].to; const std::vector<Reg>& reg = ahead[at].reg; const int nReg = ahead[at].nReg; Mini& G = ahead[at].G;
+        if (!ahead[at].whole) continue; auto& tr = G.path[0]; if (tr.size() < 3 || G.seq.size() > 120) continue; Place P; for (auto& s : G.seq) P.pieces.push_back({ s, false }); P.links = G.links; P.A = tr.front(); P.E = tr.back(); bool uniq = true; std::vector<int> mult(G.seq.size(), 0); for (auto& p : G.path) for (int n : p) mult[n / 2]++; for (auto& p : G.path) for (int n : { p.front(), p.back() }) { P.pieces[n / 2].anchor = true; uniq &= mult[n / 2] == 1; } if (!uniq) continue; if (std::set<int>(tr.begin(), tr.end()).size() == tr.size() && nReg == 1) { bool knot = false; for (int m : mult) knot |= m > 1; if (!knot) continue; }
         std::vector<int> truth = tr; bool apart = false; if (nReg > 1 && U() < 0.25) { P.E = G.path[1].back(); apart = true; }
         for (auto& z : reg) for (auto it = std::lower_bound(ms.begin(), ms.end(), M{ z.c, z.s, 0 }); it != ms.end() && it->c == z.c && it->lo < z.s + z.T; ++it) { auto& m = lib.mapped[it->i]; if (m.b.c != z.c || m.a.pos + m.la > z.s + z.T || m.b.pos < z.s || m.b.pos + m.lb > z.s + z.T) continue; Pair q = pairs[m.id]; q.a.resize(std::min(q.a.size(), size_t(m.la))); q.b.resize(std::min(q.b.size(), size_t(m.lb)));
                 for (int e = 0; e < 2; e++) { std::string& x = e ? q.b : q.a; auto& h = e ? m.b : m.a; int n = int(x.size()); for (int t = 0; t < n; t++) { int g = h.rev ? h.pos + n - 1 - t - z.s : h.pos + t - z.s; char o = z.src[g], w = z.seq[g]; if (o == w) continue; if (h.rev) { o = rcs(std::string(1, o))[0]; w = rcs(std::string(1, w))[0]; } if (x[t] == o) x[t] = w; else if (x[t] == w) x[t] = o; } } P.pairs.push_back(std::move(q)); }
-        Solver S(lib, opt); S.build(P); Answer a = S.run(); PhantomResult pr; pr.margin = a.margin; pr.right = !apart && a.walk == truth; double top = -1e300; std::map<std::vector<int>, std::pair<double, bool>> byA; for (auto& x : S.all) top = std::max(top, x.total()); for (auto& x : S.all) if (x.total() > top - 60) { auto& y = byA.insert({ x.st.empty() ? std::vector<int>() : x.st[0], { -1e300, false } }).first->second; if (x.total() - top > y.first) y = { x.total() - top, apart ? !x.hits(S.E) : !x.st.empty() && S.back(x.st[0]) == truth }; } for (auto& e : byA) pr.states.push_back(e.second); res.push_back(std::move(pr)); }
+        asked.push_back({ std::move(P), std::move(truth), apart }); }
+    const Work mine = work(); std::vector<std::vector<double>> spent(asked.size()); std::vector<char> told(asked.size(), 0); res.resize(asked.size()); std::mutex sum; std::vector<double> used(asked.size(), 0);
+    share(asked.size(), threads, [&](size_t i) { const Place& P = asked[i].P; const std::vector<int>& truth = asked[i].truth; const bool apart = asked[i].apart; PhantomResult& pr = res[i];
+        { std::lock_guard<std::mutex> l(sum); if (std::accumulate(used.begin(), used.begin() + long(i), 0.0) > 1.001 * mine.limit) return; }    // the ones before this one have used up the work
+        work() = { 0, mine.limit, &spent[i] };
+        try {
+        Solver S(lib, opt); S.build(P); Answer a = S.run(); pr.margin = a.margin; pr.right = !apart && a.walk == truth; double top = -1e300; std::map<std::vector<int>, std::pair<double, bool>> byA; for (auto& x : S.all) top = std::max(top, x.total()); for (auto& x : S.all) if (x.total() > top - 60) { auto& y = byA.insert({ x.st.empty() ? std::vector<int>() : x.st[0], { -1e300, false } }).first->second; if (x.total() - top > y.first) y = { x.total() - top, apart ? !x.hits(S.E) : !x.st.empty() && S.back(x.st[0]) == truth }; } for (auto& e : byA) pr.states.push_back(e.second); told[i] = 1; }
+        catch (const OutOfWork&) {}
+        std::lock_guard<std::mutex> l(sum); used[i] = work().used; });
+    work() = mine; for (size_t i = 0; i < asked.size(); i++) { for (double x : spent[i]) spend(x); if (!told[i]) throw OutOfWork(); }    // the work added up as if one had solved them all, up to the limit
     // temperature and lapse rate that make the phantoms most likely; without evidence they stay where they are
     lib.phantoms = int(res.size()); lib.phantomRight = 0; for (auto& p : res) lib.phantomRight += p.right; double best = -1e300, sT = 0, sW = 0, sE = 0; std::vector<std::array<double, 3>> grid;
     for (double lt = 0; lt <= 2.31; lt += 0.1) { double T = std::exp(lt); std::vector<double> q; for (auto& p : res) { double z = 0, t = 0; for (auto& x : p.states) { double w = std::exp(x.first / T); z += w; if (x.second) t += w; } q.push_back(z > 0 ? t / z : 0); }

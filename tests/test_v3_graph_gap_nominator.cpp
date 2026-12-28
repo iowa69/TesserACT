@@ -13,6 +13,7 @@
 // TEST 2: isolated unitig X (both ends dead), pairs from X's 3' region to V's 5' end.
 //   Release / flag off: the wrong end (X 5') in the 4/8 cases where X is stored reversed.
 //   Fix: 8/8 correct.
+#include "test_env.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -210,7 +211,7 @@ int test2(int right[kNumModes], int wrongEnd[kNumModes]) {
 
 int main() {
     clearTesseractEnv();
-    char tmpl[] = "/tmp/tess_v3_gapnom.XXXXXX";
+    testenv::Scratch tmpl("tess_v3_gapnom");
     const char* d = mkdtemp(tmpl);
     if (!d) return 2;
     tmpDir = d;

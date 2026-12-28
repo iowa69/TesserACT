@@ -10,7 +10,10 @@
 #include <map>
 #include <set>
 
+#include "envflags.h"
+#include "rule_count.h"
 #include "second_layer_parallel.h"
+#include "second_layer_runs.h"
 #include "steady_sort.h"
 
 namespace ts {
@@ -37,8 +40,6 @@ double logAdd(double a, double b) {
     if (a < b) std::swap(a, b);
     return b < a - 40 ? a : a + std::log1p(std::exp(b - a));
 }
-int score(const Hit& h) { return h.to - h.from - 4 * h.diffs; }
-constexpr int kAsGood = 3;               // as in end_state.cpp: places whose scores differ by no more are equally good
 
 // ---- contigs in a row ----------------------------------------------------------------------------------------------------------------------
 struct Step { int contig = 0; bool turned = false; int bond = -1; };       // bond: what ties it to the step before
@@ -204,12 +205,6 @@ private:
     double weight_ = 1, tandem_ = 0;
 };
 
-int byChance() {                        // letters that fit by chance behind a place: so many only once in a hundred times
-    int n = 0;
-    while (std::pow(4.0, n) < kLossRatio) ++n;
-    return n;
-}
-
 // ---- what the library says --------------------------------------------------------------------------------------------------------------
 struct Law {
     std::vector<double> length;          // log density of the length of a molecule
@@ -218,43 +213,8 @@ struct Law {
     std::array<std::array<float, 2>, 64> letter;   // by quality: log probability of a read letter that is right; of one certain wrong letter
     double places = 0;                   // where a stray mate can fall: both strands of the genome
     std::vector<double> miscount;        // by length: how often a read shows a run of one letter longer or shorter than it is
-    double miscounts(int run) const { return miscount.empty() ? 0 : miscount[std::min<size_t>(run, miscount.size() - 1)]; }
-    // A read that miscounts a run stands on its contig twice, a letter or two apart: one part of it before the run, the other behind.
-    void learnRuns(const State& s) {
-        std::vector<double> seen(s.lib.readMax + 1, 0), wrong(s.lib.readMax + 1, 0);
-        const int longest = s.lib.readMax;
-        for (const Fragment& f : s.fragments)
-            for (int m = 0; m < 2 && !f.copy; ++m) {
-                const int k = s.onContigs(f, m);
-                if (!k) continue;
-                const Hit* h = s.hit(f, m);
-                const string& q = s.contigs[h[0].target].seq;
-                const int n = static_cast<int>(q.size());
-                int at = -1;
-                for (int j = 1; j < k && at < 0; ++j)
-                    if (h[j].target == h[0].target && h[j].rev == h[0].rev && h[j].pos != h[0].pos && std::abs(h[j].pos - h[0].pos) <= 2 && (h[j].from < h[0].from || h[j].to > h[0].to))
-                        at = h[0].pos + (h[j].from < h[0].from ? h[0].from : h[0].to);
-                int far = 0;                                    // the longest run near the place where the two parts meet is the one to blame
-                for (int x = std::max(0, h[0].pos + h[0].from), end = std::min(n, h[0].pos + h[0].to); x < end;) {
-                    int y = x + 1;
-                    while (y < n && q[y] == q[x]) ++y;
-                    if (q[x] != 'N' && x > h[0].pos + h[0].from && y < end) seen[std::min(longest, y - x)] += 1;
-                    x = y;
-                }
-                if (at < 0) continue;
-                const int near = byChance();
-                for (int x = std::max(0, at - near), end = std::min(n, at + near + 1); x < end;) {
-                    while (x > 0 && q[x - 1] == q[x]) --x;
-                    int y = x + 1;
-                    while (y < n && q[y] == q[x]) ++y;
-                    if (q[x] != 'N') far = std::max(far, y - x);
-                    x = y;
-                }
-                if (far) { seen[std::min(longest, far)] += 1; wrong[std::min(longest, far)] += 1; }
-            }
-        miscount.assign(longest + 1, 0);
-        for (int l = 1; l <= longest; ++l) miscount[l] = std::max(miscount[l - 1], (wrong[l] + 1) / (seen[l] + 2));    // a longer run is never easier
-    }
+    double miscounts(int run) const { return secondlayer::miscounts(miscount, run); }
+    void learnRuns(const State& s) { miscount = miscountedRuns(s); }
     double at(int l) const { return l < 0 || l >= static_cast<int>(length.size()) ? length.empty() ? 0 : -1e9 : length[l]; }
     void learn(const State& s) {
         const auto& h = s.lib.insert;
@@ -325,7 +285,6 @@ int bestOf(const Column& c, double* margin = nullptr) {
     if (margin) { double second = -1e300; for (int z = 0; z < 4; ++z) if (z != b) second = std::max(second, static_cast<double>(c.l[z])); *margin = c.l[b] - second; }
     return b;
 }
-
 
 // The same letters read from the other side: x becomes -1 - x on the other strand.
 Cluster flip(const Cluster& a) {
@@ -599,6 +558,7 @@ public:
                         v.x = x;
                         v.text = fromRead(raw, n, !out, law_);
                         v.fits = x + to >= 0;                                          // its letters fit up to the end, and then it goes on
+                        if (!v.fits && gapMates_ && upToEnd(K.seq, e, v.text, x, to)) { v.fits = true; fired::add(fired::LayerGapMates); }
                         P.over.push_back(std::move(v));
                     }
                     if (!out || !h.sure || x >= 0 || from > 5) continue;
@@ -639,8 +599,24 @@ public:
     }
 
 private:
+    // The part of a read that fits best stops short of the end, for a poor letter stands between. Are its letters from there to the end still
+    // likelier of this place than of any other?
+    static bool upToEnd(const string& chain, int e, const Cluster& read, int x, int from) {
+        double odds = 0;
+        for (int i = from; x + i < 0; ++i) {
+            const int u = x + i, b = (e & 1) ? code(chain[chain.size() + u]) : code(comp(chain[-1 - u]));
+            const Column& c = read.at(i);
+            if (b > 3 || c.blank()) continue;
+            double all = 0;
+            for (int z = 0; z < 4; ++z) all += std::exp(static_cast<double>(c.l[z]));
+            odds += c.l[b] - std::log(all / 4);
+        }
+        return odds > 0;
+    }
+
     const State& s_;
     const Law& law_;
+    const bool gapMates_ = env::on("TESSERACT_LAYER_GAP_MATES", false);
     std::vector<std::pair<int, int>> where_;     // of every contig: chain, piece
 };
 
@@ -1039,7 +1015,7 @@ Place study(const Site& site, const State& s, const Law& law, const Language& la
                 for (int z = x - 1; same && z <= y; ++z) same = letter(z) == 'N' || "ACGT"[bestOf(t.text.c[z - first])] == letter(z);
                 if (same) who.insert(t.id);
             }
-            r.counted *= 1 - std::pow(law.miscounts(y - x), std::max<size_t>(1, who.size()));
+            r.counted *= 1 - allMiscount(law.miscounts(y - x), who.size());
         }
         x = y;
     }
@@ -1057,7 +1033,8 @@ Place study(const Site& site, const State& s, const Law& law, const Language& la
 }
 
 // Pairs of ends whose letters behind (and before) the end share a word that is long enough to be worth a look.
-std::set<std::pair<int, int>> byWords(const std::vector<int>& ends, const std::vector<Cluster>& tails, const Law& law, const Language& language, int shortest, int threads) {
+// `loose`: from this one on the texts do not know where they lie behind their end.
+std::set<std::pair<int, int>> byWords(const std::vector<int>& ends, const std::vector<Cluster>& tails, const Law& law, const Language& language, int shortest, int threads, size_t loose) {
     int k = 1;                                              // so long that a word of one end stands by chance in less than one other place of all tails
     size_t all = 0;
     for (const Cluster& c : tails) all += c.c.size();
@@ -1087,8 +1064,8 @@ std::set<std::pair<int, int>> byWords(const std::vector<int>& ends, const std::v
             for (const auto& o : at[w]) {
                 if (o.first <= static_cast<int>(i) || ends[o.first] / 2 == ends[i] / 2) continue;
                 if (!tried.insert({o.first, x - o.second}).second) continue;
-                if (x - o.second < -shortest) continue;
-                if (overlap(tails[i], turned[o.first], x - o.second, language, 0) >= least) found[i].push_back({ends[i], ends[o.first]});
+                if (x - o.second < -shortest && i < loose && static_cast<size_t>(o.first) < loose) continue;
+                if (overlap(tails[i], turned[o.first], x - o.second, language, 0) >= least) found[i].push_back(std::minmax(ends[i], ends[o.first]));     // one pair, one name: the texts are not in the order of the ends
             }
         });
     });
@@ -1106,6 +1083,13 @@ struct Work {
     int longest = 0;                     // an overlap that is longer than this the first layer has seen, and refused
     double outAll = 0, open = 0;         // molecules that point out of any end; letters behind (and just before) all dead ends, where a text can match by chance
     std::map<int, double> again;         // by length: how many other places of the contigs share a word of this length with a place of them, on average
+    // With the mates that lie behind the ends (TESSERACT_LAYER_GAP_MATES) there are many more letters behind them, and in all these a text can match by
+    // chance. A pair pays for the search that found it, and for no other: two ends that meet in letters which the contigs and the reads over their ends show
+    // are asked as if there were no mates, and only a pair that needs the letters of the mates pays for all of them. No pair is in both questions.
+    // Each has its own share of ends that find their neighbour so, and so each join keeps its risk below one in a hundred by itself.
+    std::vector<int> known;              // by end: letters behind it that the reads over it show; empty without the mates
+    double plainKnown = 0, openKnown = 0;
+    bool meets(const Place& p) const { return !known.empty() && known[static_cast<size_t>(p.a)] + known[static_cast<size_t>(p.b)] > p.gap; }
 };
 
 // How many other places share a word of n letters with a place, on average over all places of the contigs, both strands.
@@ -1159,15 +1143,19 @@ void decide(const Site& site, const State& s, const Law& law, Work& w) {
             // a place of the contigs shares so long a word with others. And never where a copy shows itself.
             const Pool &A = w.pools[p.a], &B = w.pools[p.b];
             const auto n = w.again.find(letterCount(p));
-            const double chance = (n == w.again.end() ? 1 : n->second) * w.open / law.places;
+            const bool meets = w.meets(p);
+            const double open = meets ? w.openKnown : w.open, plain = meets ? w.plainKnown : w.plain;
+            const double chance = (n == w.again.end() ? 1 : n->second) * open / law.places;
             p.foreign = std::min(1.0, A.copied + B.copied);
-            p.weight = p.elsewhere || A.twins || B.twins || p.pGap < kSure ? -50 : std::log(w.plain) - std::log(chance + w.plain * p.foreign);
+            p.weight = p.elsewhere || A.twins || B.twins || p.pGap < 1 - barRisk() ? -50 : std::log(plain) - std::log(chance + plain * p.foreign);
             continue;
         }
         const double strayed = std::log(law.strays * std::max(a, b) * w.outAll / starts) + (p.ties - 1) * std::log(law.strays * a * b / starts) - std::lgamma(p.ties + 1.0);
         p.weight = std::log(w.tied) + p.fit - logAdd(strayed, std::log(p.foreign + 1e-300) + std::max(0.0, p.fit));
     }
-    auto side = [&](int e, size_t i) {                          // log probability that i is the neighbour of e, seen from e
+    // That all of it is false evidence, and nobody was seen, is one doubt about a pair and not one for each of its ends.
+    const bool once = env::on("TESSERACT_LAYER_DOUBT_ONCE", false);
+    auto side = [&](int e, size_t i, double* nobody) {          // log probability that i is the neighbour of e, seen from e; and that nobody is
         const std::vector<int>& c = of[e];
         auto last = [&](const Place& x) { return site.length(x.a == e ? x.b : x.a) - s.overlap; };
         double mine = 0, all = 0;                               // nobody: weight 1
@@ -1189,12 +1177,19 @@ void decide(const Site& site, const State& s, const Law& law, Work& w) {
             all = logAdd(all, sum);
             if (x == static_cast<int>(i)) mine = sum;
         }
+        *nobody = std::exp(-all);
         return mine - all;
     };
+    size_t surer = 0;
     for (size_t i = 0; i < w.places.size(); ++i) {
         Place& p = w.places[i];
-        p.p = p.weight < 0 ? 0 : std::max(0.0, std::exp(side(p.a, i)) + std::exp(side(p.b, i)) - 1);
+        if (p.weight < 0) { p.p = 0; continue; }
+        double a = 0, b = 0;
+        const double twice = std::max(0.0, std::exp(side(p.a, i, &a)) + std::exp(side(p.b, i, &b)) - 1);
+        p.p = once ? std::min(1.0, twice + std::min(a, b)) : twice;
+        surer += once && p.p >= 1 - barRisk() && twice < 1 - barRisk();
     }
+    if (surer) fired::add(fired::LayerDoubtOnce, surer);
 }
 
 void look(const Site& site, const State& s, const Law& law, const Language& language, int threads, Work& w) {
@@ -1220,17 +1215,41 @@ void look(const Site& site, const State& s, const Law& law, const Language& lang
     w.tied = (tied + 1) / (w.ends.size() + 2.0);
     std::vector<Cluster> tails(w.ends.size());
     parallel(w.ends.size(), threads, [&](size_t i) { tails[i] = tail(site, s, law, w.ends[i], w.pools[w.ends[i]].over); });
-    std::set<std::pair<int, int>> todo = byWords(w.ends, tails, law, language, s.overlap, threads);
+    // The mates that lie behind an end show what comes there as well as the reads that hang over it: laid on those where that is beyond doubt, and
+    // each on its own where it is not.
+    std::vector<int> whose = w.ends;
+    w.known.clear();
+    w.openKnown = 0;
+    if (env::on("TESSERACT_LAYER_GAP_MATES", false)) {
+        w.known.assign(w.pools.size(), 0);
+        for (size_t i = 0; i < w.ends.size(); ++i) w.openKnown += s.overlap + (w.known[static_cast<size_t>(w.ends[i])] = std::max(0, tails[i].hi()));
+        std::vector<std::vector<Cluster>> apart(w.ends.size());
+        parallel(w.ends.size(), threads, [&](size_t i) {
+            const Pool& P = w.pools[w.ends[i]];
+            if (P.loose.empty()) return;
+            Layout L(law, language);
+            L.item(tails[i]);
+            L.item(Cluster());                                         // no other end yet
+            std::set<std::pair<uint32_t, int>> used;
+            for (const Over& o : P.over) if (o.fits) used.insert({o.id, o.mate});
+            for (const Loose& f : P.loose) if (used.insert({f.id, f.mate}).second) L.ropes.push_back({0, L.item(f.text), f.length - f.five});
+            settle(L, language);
+            tails[i] = L.clusters[L.owner[0]];
+            for (size_t c = 0; c < L.clusters.size(); ++c) if (static_cast<int>(c) != L.owner[0] && !L.clusters[c].empty()) apart[i].push_back(std::move(L.clusters[c]));
+        });
+        for (size_t i = 0; i < apart.size(); ++i) for (Cluster& c : apart[i]) { whose.push_back(w.ends[i]); tails.push_back(std::move(c)); }
+    }
+    std::set<std::pair<int, int>> todo = byWords(whose, tails, law, language, s.overlap, threads, w.ends.size());
     for (const int a : w.ends) for (const Tie& t : w.pools[a].ties) if (!site.chains[t.other >> 1].closed && t.other / 2 != a / 2) todo.insert(std::minmax(a, t.other));
     std::vector<std::pair<int, int>> list(todo.begin(), todo.end());
     w.places.assign(list.size(), Place());
     parallel(list.size(), threads, [&](size_t i) { w.places[i] = study(site, s, law, language, list[i].first, list[i].second, w.pools[list[i].first], w.pools[list[i].second]); });
     // what the letters alone are worth
     w.open = 0;
-    for (const Cluster& c : tails) w.open += s.overlap + std::max(0, c.hi());
+    for (const Cluster& c : tails) w.open += s.overlap + std::max(0, c.hi());     // for those apart from their end that is too much by an overlap
     std::set<int> lengths;
     std::vector<size_t> bare;
-    for (size_t i = 0; i < w.places.size(); ++i) if (!w.places[i].ties && w.places[i].pGap >= kSure) { bare.push_back(i); lengths.insert(letterCount(w.places[i])); }
+    for (size_t i = 0; i < w.places.size(); ++i) if (!w.places[i].ties && w.places[i].pGap >= 1 - barRisk()) { bare.push_back(i); lengths.insert(letterCount(w.places[i])); }
     const std::vector<int> all(lengths.begin(), lengths.end());
     std::vector<double> again(all.size());
     parallel(all.size(), std::min(threads, 4), [&](size_t i) { again[i] = repeated(s, all[i]); });
@@ -1254,9 +1273,10 @@ void look(const Site& site, const State& s, const Law& law, const Language& lang
                 }
         }
     });
-    double plain = 0;
-    for (const size_t i : bare) plain += 2.0 * !w.places[i].elsewhere;
+    double plain = 0, known = 0;
+    for (const size_t i : bare) (w.meets(w.places[i]) ? known : plain) += 2.0 * !w.places[i].elsewhere;
     w.plain = (plain + 1) / (w.ends.size() + 2.0);
+    w.plainKnown = (known + 1) / (w.ends.size() + 2.0);
     decide(site, s, law, w);
 }
 
@@ -1275,9 +1295,9 @@ string line(const Site& site, const State& s, const Work& w, const Place& p, int
 // Why is it left open? The first reason that holds.
 string reason(const Site& site, const Work& w, const Place& p) {
     if (!site.dead(p.a) || !site.dead(p.b)) return "open: the graph goes on behind one of the two";
-    if (p.weight < std::log(kLossRatio) && !p.ties) return p.elsewhere || w.pools[p.a].twins || w.pools[p.b].twins ? "open: letters only, and the text has copies" : "open: letters only, and too few";
-    if (p.weight < std::log(kLossRatio)) return p.fit < 0 && p.weight - p.fit > std::log(kLossRatio) ? "open: the letters speak against it" : "open: strays or a copy explain the molecules as well";
-    if (p.p < kSure) return "open: another end is as good a neighbour";
+    if (p.weight < std::log(bar()) && !p.ties) return p.elsewhere || w.pools[p.a].twins || w.pools[p.b].twins ? "open: letters only, and the text has copies" : "open: letters only, and too few";
+    if (p.weight < std::log(bar())) return p.fit < 0 && p.weight - p.fit > std::log(bar()) ? "open: the letters speak against it" : "open: strays or a copy explain the molecules as well";
+    if (p.p < 1 - barRisk()) return "open: another end is as good a neighbour";
     return "open";
 }
 }  // namespace
@@ -1300,7 +1320,8 @@ Decided solve(const State& s, int threads) {
     for (int round = 1, exact = 1; exact >= 0; ++round) {
         const Site site(s, law, all);
         look(site, s, law, language, threads, w);
-        f.log.push_back("learned round=" + std::to_string(round) + (exact ? " kind=joins" : " kind=links") + " dead_ends=" + std::to_string(w.ends.size()) + " pairs=" + std::to_string(w.places.size()) + " copied_ends=" + number("%.3g", w.copies.ends) + " spoilt_reads=" + number("%.3g", w.copies.spoilt) + " tied_ends=" + number("%.3g", w.tied) + " letters_only=" + number("%.3g", w.plain) + " open_letters=" + number("%.0f", w.open) + " longest_overlap=" + std::to_string(w.longest));
+        f.log.push_back("learned round=" + std::to_string(round) + (exact ? " kind=joins" : " kind=links") + " dead_ends=" + std::to_string(w.ends.size()) + " pairs=" + std::to_string(w.places.size()) + " copied_ends=" + number("%.3g", w.copies.ends) + " spoilt_reads=" + number("%.3g", w.copies.spoilt) + " tied_ends=" + number("%.3g", w.tied) + " letters_only=" + number("%.3g", w.plain) + " open_letters=" + number("%.0f", w.open) +
+                        (w.known.empty() ? string() : " in_letters_of_reads_over_the_ends letters_only=" + number("%.3g", w.plainKnown) + " open_letters=" + number("%.0f", w.openKnown)) + " longest_overlap=" + std::to_string(w.longest));
         std::vector<int> group(site.chains.size());
         for (size_t i = 0; i < group.size(); ++i) group[i] = static_cast<int>(i);
         auto find = [&](int x) { while (group[x] != x) x = group[x] = group[group[x]]; return x; };
@@ -1311,7 +1332,7 @@ Decided solve(const State& s, int threads) {
         size_t made = 0;
         for (const size_t i : order) {
             const Place& p = w.places[i];
-            const bool near = site.dead(p.a) && site.dead(p.b) && p.p >= kSure, known = p.pGap >= kSure && p.gap >= -w.longest;
+            const bool near = site.dead(p.a) && site.dead(p.b) && p.p >= 1 - barRisk(), known = p.pGap >= 1 - barRisk() && p.gap >= -w.longest;
             if (!near) { what[i] = reason(site, w, p); continue; }
             if (exact && !known) { what[i] = "neighbours, distance not proven"; continue; }
             const int x = find(p.a >> 1), y = find(p.b >> 1);
@@ -1338,6 +1359,22 @@ Decided solve(const State& s, int threads) {
         }
         for (size_t i = 0; i < w.places.size(); ++i)
             if (what[i] == "joined" || what[i] == "linked" || (made == 0 && !exact)) f.log.push_back(line(site, s, w, w.places[i], round, what[i]));
+        if (made == 0 && !exact)                                 // the last round: what is not named, and would confirm another solver
+            for (size_t i = 0; i < w.places.size(); ++i) {
+                const Place& p = w.places[i];
+                if (site.dead(p.a) && site.dead(p.b) && p.p > 0.5 && p.p < 1 - barRisk() && p.pGap >= 1 - barRisk() && p.gap >= -w.longest) {
+                    Join j;
+                    j.a = site.contigEnd(p.a);
+                    j.b = site.contigEnd(p.b);
+                    j.gap = p.gap;
+                    j.exact = true;
+                    j.trimA = j.trimB = std::max(0, -p.gap);
+                    j.text = p.between;
+                    j.p = p.p * p.pGap;
+                    j.pGap = p.pGap;
+                    f.leaning.push_back(std::move(j));
+                }
+            }
         if (made == 0 && !exact) {                               // the last word on every end that stays open
             std::set<int> seen;
             for (const Place& p : w.places) { seen.insert(p.a); seen.insert(p.b); }
@@ -1357,6 +1394,7 @@ Decided solve(const State& s, int threads) {
             j.trimA = j.trimB = std::max(0, -b.gap);            // letters that both hold: b.text says them once
             j.text = b.text;
             j.p *= b.pGap;
+            j.pGap = b.pGap;
         } else j.spread = b.spread;
         (b.exact ? f.joins : f.links).push_back(std::move(j));
     }

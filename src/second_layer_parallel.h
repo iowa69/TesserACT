@@ -19,13 +19,16 @@ void parallel(size_t n, int threads, Fn fn) {
     std::atomic<size_t> next{0};
     std::mutex m;
     std::exception_ptr failed;
+    auto stop = [&] {   // from a catch block
+        const std::lock_guard<std::mutex> l(m);
+        if (!failed) failed = std::current_exception();
+        next = n;
+    };
     auto work = [&] {
         try {
             for (size_t i; (i = next.fetch_add(1)) < n;) fn(i);
         } catch (...) {
-            const std::lock_guard<std::mutex> l(m);
-            if (!failed) failed = std::current_exception();
-            next = n;
+            stop();
         }
     };
     std::vector<std::thread> pool;
@@ -33,6 +36,9 @@ void parallel(size_t n, int threads, Fn fn) {
         try {
             pool.emplace_back(work);
         } catch (const std::system_error&) {
+            break;
+        } catch (...) {   // no memory to start one: the threads that run are joined first
+            stop();
             break;
         }
     }

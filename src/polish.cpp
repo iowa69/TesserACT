@@ -1,15 +1,16 @@
 #include "polish.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include "emit_fixflags.h"
 #include "kmer.h"
 #include "polish_quality.h"
+#include "word_places.h"
 
 namespace ts {
 
@@ -17,15 +18,9 @@ namespace {
 
 constexpr int kMaxProbes = 12;
 constexpr int kMinVotes = 2;
-constexpr uint64_t kAmbiguous = UINT64_MAX;
 // A read that disagrees with the contig this often is mismapped, and letting it
 // vote would move the consensus toward a repeat copy that does not belong here.
 constexpr double kMinReadAgreement = 0.95;
-
-inline uint64_t packIndex(uint32_t contig, uint32_t pos, int strand) {
-    return (static_cast<uint64_t>(contig) << 33) | (static_cast<uint64_t>(pos) << 1) |
-           static_cast<uint64_t>(strand & 1);
-}
 
 struct AcceptedPlacement {
     uint32_t contig = UINT32_MAX;
@@ -181,29 +176,7 @@ PolishStats polishContigs(std::vector<std::string>& contigs, const SequenceStore
     const size_t totalBases = offset.back();
     if (totalBases == 0) { logPolishNCounters(stats.nRuns); return stats; }
 
-    std::unordered_map<Kmer, uint64_t, KmerHasher> index;
-    index.reserve(totalBases * 2);
-    for (uint32_t c = 0; c < contigs.size(); ++c) {
-        const std::string& s = contigs[c];
-        if (s.size() < static_cast<size_t>(k)) continue;
-        Kmer fwd = 0, rc = 0;
-        int valid = 0;
-        for (uint32_t p = 0; p < s.size(); ++p) {
-            const int b = baseCode(s[p]);
-            if (b < 0) { valid = 0; continue; }
-            fwd = pushBack(fwd, b, k);
-            rc = pushFrontRc(rc, b, k);
-            if (++valid < k) continue;
-            const Kmer canon = fwd < rc ? fwd : rc;
-            auto it = index.find(canon);
-            if (it == index.end()) {
-                index.emplace(canon, packIndex(c, p + 1 - static_cast<uint32_t>(k),
-                                               (fwd == canon) ? 0 : 1));
-            } else {
-                it->second = kAmbiguous;   // repeated k-mer cannot place a read
-            }
-        }
-    }
+    const WordPlaces index(contigs, k, threads);   // a k-mer that stands more than once cannot place a read
 
     // counts[4 * position + base]; incremented atomically from every worker.
     std::vector<uint32_t> counts(totalBases * 4, 0);
@@ -215,10 +188,12 @@ PolishStats polishContigs(std::vector<std::string>& contigs, const SequenceStore
         stats.quality.placementBytes = placements.capacity() * sizeof(AcceptedPlacement);
     }
 
-    auto worker = [&](int tid) {
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+        constexpr size_t kTogether = 4096;
         size_t localUsed = 0;
         std::string decoded;
-        for (size_t r = static_cast<size_t>(tid); r < reads.size(); r += static_cast<size_t>(threads)) {
+        for (size_t from; (from = next.fetch_add(kTogether)) < reads.size();) for (size_t r = from; r < std::min(reads.size(), from + kTogether); ++r) {
             const int len = static_cast<int>(reads.length(r));
             if (len < k) continue;
 
@@ -230,22 +205,21 @@ PolishStats polishContigs(std::vector<std::string>& contigs, const SequenceStore
 
             for (int t = 0; t < probes; ++t) {
                 const int rp = probes == 1 ? 0 : span * t / (probes - 1);
-                Kmer fwd = 0, rcv = 0;
+                uint64_t fwd = 0, rcv = 0;
                 bool ok = true;
                 for (int j = 0; j < k; ++j) {
                     const int b = reads.baseAt(r, static_cast<uint32_t>(rp + j));
                     if (b < 0) { ok = false; break; }
-                    fwd = pushBack(fwd, b, k);
-                    rcv = pushFrontRc(rcv, b, k);
+                    WordPlaces::push(fwd, rcv, b, k);
                 }
                 if (!ok) continue;
-                const Kmer canon = fwd < rcv ? fwd : rcv;
-                auto it = index.find(canon);
-                if (it == index.end() || it->second == kAmbiguous) continue;
+                const uint64_t canon = std::min(fwd, rcv);
+                const uint64_t where = index.only(canon);
+                if (where == WordPlaces::kNone) continue;
 
-                const uint32_t c = static_cast<uint32_t>(it->second >> 33);
-                const int up = static_cast<int>((it->second >> 1) & 0xFFFFFFFFULL);
-                const int sflag = static_cast<int>(it->second & 1);
+                const uint32_t c = static_cast<uint32_t>(where >> 33);
+                const int up = static_cast<int>((where >> 1) & 0xFFFFFFFFULL);
+                const int sflag = static_cast<int>(where & 1);
                 const int orient = ((fwd == canon) ? 0 : 1) ^ sflag;
                 const int32_t startPos = (orient == 0)
                                              ? static_cast<int32_t>(up - rp)
@@ -307,9 +281,9 @@ PolishStats polishContigs(std::vector<std::string>& contigs, const SequenceStore
         used += localUsed;
     };
 
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     pool.reserve(static_cast<size_t>(threads));
-    for (int t = 0; t < threads; ++t) pool.emplace_back(worker, t);
+    for (int t = 0; t < threads; ++t) pool.emplace_back(worker);
     for (auto& th : pool) th.join();
 
     // N-runs as they stand before the vote is applied; read only by the counter line.
@@ -326,16 +300,18 @@ PolishStats polishContigs(std::vector<std::string>& contigs, const SequenceStore
     }
     PolishNStats& ns = stats.nRuns;
 
-    size_t changed = 0, covered = 0, lowCov = 0;
-    double depthSum = 0;
-    for (size_t c = 0; c < contigs.size(); ++c) {
+    struct Votes { size_t changed = 0, covered = 0, lowCov = 0, depth = 0; PolishNStats nRuns; std::vector<QualitySite> sites; };
+    std::vector<Votes> votes(contigs.size());
+    secondlayer::parallel(contigs.size(), threads, [&](size_t c) {
         std::string& s = contigs[c];
+        size_t &changed = votes[c].changed, &covered = votes[c].covered, &lowCov = votes[c].lowCov;
+        PolishNStats& ns = votes[c].nRuns;
         for (size_t p = 0; p < s.size(); ++p) {
             const uint32_t* q = &counts[(offset[c] + p) * 4];
             const uint32_t depth = q[0] + q[1] + q[2] + q[3];
             if (depth == 0) continue;
             ++covered;
-            depthSum += depth;
+            votes[c].depth += depth;
             const bool isGap = s[p] == 'N' || s[p] == 'n';
             if (isGap) ++ns.positionsWithVotes;
             // A fragment contributes at most one depth unit, so positions
@@ -348,7 +324,7 @@ PolishStats polishContigs(std::vector<std::string>& contigs, const SequenceStore
                 const int current = baseCode(s[p]);
                 const bool nativeChanges = nativeFraction >= minFraction && s[p] != codeBase(best);
                 const bool hasAlternate = current < 0 || q[current] != depth;
-                if (!nativeChanges && hasAlternate) qualitySites.push_back({offset[c] + p, current, {}});
+                if (!nativeChanges && hasAlternate) votes[c].sites.push_back({offset[c] + p, current, {}});
             }
             if (static_cast<int>(depth) < minDepth) { ++lowCov; continue; }
 
@@ -369,6 +345,12 @@ PolishStats polishContigs(std::vector<std::string>& contigs, const SequenceStore
             }
             if (s[p] != want) { s[p] = want; ++changed; }
         }
+    });
+    size_t changed = 0, covered = 0, lowCov = 0, depthSum = 0;
+    for (const Votes& v : votes) {
+        changed += v.changed; covered += v.covered; lowCov += v.lowCov; depthSum += v.depth;
+        ns.positionsWithVotes += v.nRuns.positionsWithVotes; ns.wouldReplace += v.nRuns.wouldReplace; ns.replaced += v.nRuns.replaced;
+        qualitySites.insert(qualitySites.end(), v.sites.begin(), v.sites.end());
     }
 
     if (qualityEnabled) {
@@ -390,7 +372,7 @@ PolishStats polishContigs(std::vector<std::string>& contigs, const SequenceStore
     stats.basesChanged = changed;
     stats.positionsCovered = covered;
     stats.lowCoveragePositions = lowCov;
-    stats.meanDepth = covered ? depthSum / static_cast<double>(covered) : 0;
+    stats.meanDepth = covered ? static_cast<double>(depthSum) / static_cast<double>(covered) : 0;
     return stats;
 }
 

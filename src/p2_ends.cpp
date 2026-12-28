@@ -1,4 +1,5 @@
 #include "p2_ends.h"
+#include "worker_pool.h"
 
 #include "envflags.h"
 
@@ -13,6 +14,7 @@
 #include <unordered_map>
 
 #include "p2_json.h"
+#include "second_layer_parallel.h"
 #include "steady_sort.h"
 
 namespace ts {
@@ -27,6 +29,104 @@ constexpr uint64_t kAmbig = UINT64_MAX;
 inline uint64_t packPlace(uint32_t rec, uint32_t pos, int strand) {
     return (static_cast<uint64_t>(rec) << 33) | (static_cast<uint64_t>(pos) << 1) | static_cast<uint64_t>(strand & 1);
 }
+
+// The 31-mers of the windows at both ends of every record, `wide` bases for a read to stand on and `inner` for the records that are
+// audited, and what contigs.fasta holds of each: at() gives its place when it stands there once. One pass counts, one fills, and every
+// bucket is sorted on its own, so that all threads build it; 16 bytes per word.
+class WindowWords {
+public:
+    static constexpr uint64_t kOnce = kAmbig - 1;     // stands once, but not where a read may stand on it; or in no window
+    WindowWords(const std::vector<std::string>& seqs, size_t wide, size_t inner, int threads) {
+        constexpr size_t kBuckets = 1024;
+        const size_t n = seqs.size();
+        auto window = [](size_t L, size_t w, size_t p) { w = std::min(L, w); return p + kK <= w || p >= L - w; };
+        auto deep = [&](size_t i) { return seqs[i].size() >= kEndsMinRecord ? std::max(wide, inner) : wide; };
+        // records in groups of about equal length, so that the places of a group in each bucket are few numbers
+        std::vector<size_t> group{0};
+        size_t total = 0, inGroup = 0;
+        for (const std::string& q : seqs) total += q.size();
+        for (size_t i = 0; i < n; ++i) {
+            inGroup += seqs[i].size();
+            if (inGroup * static_cast<size_t>(threads) * 4 >= total || i + 1 == n) { group.push_back(i + 1); inGroup = 0; }
+        }
+        const size_t groups = group.size() - 1;
+        std::vector<std::vector<size_t>> at(groups, std::vector<size_t>(kBuckets, 0));
+        secondlayer::parallel(groups, threads, [&](size_t g) {
+            for (size_t i = group[g]; i < group[g + 1]; ++i)
+                eachWindowWord(seqs[i], deep(i), [&](size_t, uint64_t c, int) { ++at[g][mix64(c) >> 54]; });
+        });
+        std::vector<size_t> bucket(kBuckets + 1, 0);
+        for (size_t b = 0, sum = 0; b < kBuckets; ++b) {
+            for (size_t g = 0; g < groups; ++g) { const size_t k = at[g][b]; at[g][b] = sum; sum += k; }
+            bucket[b + 1] = sum;
+        }
+        words_.resize(bucket[kBuckets]);
+        secondlayer::parallel(groups, threads, [&](size_t g) {
+            for (size_t i = group[g]; i < group[g + 1]; ++i)
+                eachWindowWord(seqs[i], deep(i), [&](size_t p, uint64_t c, int strand) {
+                    const uint64_t h = mix64(c);
+                    words_[at[g][h >> 54]++] = {h, window(seqs[i].size(), wide, p)
+                        ? packPlace(static_cast<uint32_t>(i), static_cast<uint32_t>(p), strand) : kOnce};
+                });
+        });
+        while (bits_ < 26 && (size_t(1) << bits_) * 4 < words_.size()) ++bits_;
+        head_.assign((size_t(1) << bits_) + 1, 0);
+        secondlayer::parallel(kBuckets, threads, [&](size_t b) {
+            const auto from = words_.begin() + static_cast<long>(bucket[b]), to = words_.begin() + static_cast<long>(bucket[b + 1]);
+            ::steady::sort(from, to, [](const Word& x, const Word& y) { return x.h < y.h; });
+            const size_t each = size_t(1) << (bits_ - 10);
+            size_t next = b * each;
+            for (auto it = from; it != to; ++it) {
+                if (it != from && it->h == (it - 1)->h) it->place = (it - 1)->place = kAmbig;
+                while (next <= it->h >> (64 - bits_)) head_[next++] = static_cast<size_t>(it - words_.begin());
+            }
+            while (next < (b + 1) * each) head_[next++] = bucket[b + 1];
+        });
+        head_.back() = words_.size();
+        // a word of a window that also stands outside every window
+        secondlayer::parallel(n, threads, [&](size_t i) {
+            const size_t w = std::min(seqs[i].size(), deep(i));
+            if (2 * w >= seqs[i].size() + kK) return;
+            forEachCanon31(seqs[i].data(), seqs[i].size(), [&](size_t p, uint64_t c) {
+                if (window(seqs[i].size(), w, p)) return;
+                const uint64_t h = mix64(c);
+                for (size_t x = head_[h >> (64 - bits_)]; x < words_.size() && words_[x].h <= h; ++x)
+                    if (words_[x].h == h) __atomic_store_n(&words_[x].place, kAmbig, __ATOMIC_RELAXED);
+            });
+        });
+    }
+    uint64_t at(uint64_t canon) const {
+        const uint64_t h = mix64(canon);
+        for (size_t x = head_[h >> (64 - bits_)]; x < words_.size() && words_[x].h <= h; ++x)
+            if (words_[x].h == h) return words_[x].place;
+        return kOnce;
+    }
+
+private:
+    struct Word { uint64_t h, place; };               // mix64 is one to one: the same hash is the same word
+    // f(start, canon, strand) for the words of the first and the last w bases, each once
+    template <class F>
+    static void eachWindowWord(const std::string& q, size_t w, F f) {
+        const size_t L = q.size();
+        w = std::min(L, w);
+        uint64_t fw = 0, rv = 0;
+        int valid = 0;
+        constexpr int shift = 2 * (kK - 1);
+        for (size_t p = 0; p < L; ++p) {
+            if (p == w && L - w > p) { p = L - w; valid = 0; fw = rv = 0; }      // over the middle
+            const int c = baseCode2(q[p]);
+            if (c < 0) { valid = 0; fw = rv = 0; continue; }
+            fw = ((fw << 2) | static_cast<uint64_t>(c)) & kKMask;
+            rv = (rv >> 2) | (static_cast<uint64_t>(3 - c) << shift);
+            if (++valid < kK) continue;
+            const size_t start = p + 1 - kK;
+            if (start + kK <= w || start >= L - w) f(start, fw < rv ? fw : rv, fw <= rv ? 0 : 1);
+        }
+    }
+    std::vector<Word> words_;                         // by hash
+    std::vector<size_t> head_;                        // by the first bits_ bits of the hash: where its words begin
+    int bits_ = 10;
+};
 
 struct Placed {
     uint32_t rec = UINT32_MAX;
@@ -123,14 +223,10 @@ void EndsAudit::addRawKeys(FixedCountTable& t) const {
         const std::string& q = s[i];
         const size_t L = q.size();
         const size_t w = std::min(L, kEndsDepthWindow);
-        for (size_t p = 0; p + kK <= w; ++p) {
-            const uint64_t c = canon31At(q, p);
-            if (c != UINT64_MAX) t.addKey(c);
-        }
-        for (size_t p = L - w; p + kK <= L; ++p) {
-            const uint64_t c = canon31At(q, p);
-            if (c != UINT64_MAX) t.addKey(c);
-        }
+        auto add = [&](size_t, uint64_t c) { t.addKey(c); };
+        if (L < 2 * w) { forEachCanon31(q.data(), L, add); continue; }     // the windows meet
+        forEachCanon31(q.data(), w, add);
+        forEachCanon31(q.data() + L - w, w, add);
     }
 }
 
@@ -163,110 +259,52 @@ void EndsAudit::computeStructure() {
         r.anchor = anchor[r.record] != 0;
     }
 
-    // ---- non-unique tails (31-mer multiplicity over every record) ------------------------------
-    {
-        FixedCountTable mult;
-        for (size_t i : rowRecords_) {
-            const std::string& q = seqs[i];
-            const size_t L = q.size(), w = std::min(L, kEndsSpan);
-            for (size_t p = 0; p + kK <= w; ++p) { const uint64_t c = canon31At(q, p); if (c != UINT64_MAX) mult.addKey(c); }
-            for (size_t p = L - w; p + kK <= L; ++p) { const uint64_t c = canon31At(q, p); if (c != UINT64_MAX) mult.addKey(c); }
-        }
-        mult.freeze();
-        for (const std::string& q : seqs)
-            forEachCanon31(q.data(), q.size(), [&](size_t, uint64_t c) { mult.hitSerial(c); });
-        for (EndRow& r : rows_) {
-            const std::string& q = seqs[r.record];
-            const size_t L = q.size(), w = std::min(L, kEndsSpan);
-            const size_t base = r.end == 'L' ? 0 : L - w;
-            std::vector<char> masked(w, 0);
-            for (size_t p = 0; p + kK <= w; ++p) {
-                const uint64_t c = canon31At(q, base + p);
-                if (c != UINT64_MAX && mult.count(c) > 1)
-                    for (size_t x = p; x < p + kK; ++x) masked[x] = 1;
-            }
-            size_t t = 0;
-            if (r.end == 'L') { while (t < w && masked[t]) ++t; }
-            else { while (t < w && masked[w - 1 - t]) ++t; }
-            r.nonuniqueTail = t;
-        }
-    }
-
-    // ---- pair partners ---------------------------------------------------------------------------
     const SequenceStore* rs = in_.reads;
     const bool pairsUsable = rs && in_.insert.usable && rs->size() > 0;
+    const int nt = std::max(1, in_.threads);
+    const int32_t W = in_.insert.maxPlausible > 0 ? in_.insert.maxPlausible : static_cast<int32_t>(in_.insert.mean * 3);
+    // A read stands on words that contigs.fasta holds once. The window must hold the reads that reach the last 400 bp (locus pools)
+    // and the reads that point out of the end within the insert reach (partners).
+    const WindowWords words(seqs, pairsUsable ? std::max(static_cast<size_t>(std::max(W, 0)),
+                                                         kEndsPoolFlank + static_cast<size_t>(rs->maxReadLength())) : 0, kEndsSpan, nt);
+
+    // ---- non-unique tails (31-mer multiplicity over every record) ------------------------------
+    secondlayer::parallel(rows_.size(), nt, [&](size_t ri) {
+        EndRow& r = rows_[ri];
+        const std::string& q = seqs[r.record];
+        const size_t L = q.size(), w = std::min(L, kEndsSpan);
+        std::vector<char> masked(w, 0);
+        forEachCanon31(q.data() + (r.end == 'L' ? 0 : L - w), w, [&](size_t p, uint64_t c) {
+            if (words.at(c) == kAmbig) std::fill_n(masked.begin() + static_cast<long>(p), kK, 1);
+        });
+        size_t t = 0;
+        if (r.end == 'L') { while (t < w && masked[t]) ++t; }
+        else { while (t < w && masked[w - 1 - t]) ++t; }
+        r.nonuniqueTail = t;
+    });
+
+    // ---- pair partners ---------------------------------------------------------------------------
     if (!pairsUsable) {
         for (EndRow& r : rows_) r.partnerClass = "na";
     } else {
-        const int32_t W = in_.insert.maxPlausible > 0 ? in_.insert.maxPlausible
-                                                      : static_cast<int32_t>(in_.insert.mean * 3);
-        // index the end windows of every record; a k-mer seen twice anywhere in contigs.fasta is ambiguous
-        std::unordered_map<uint64_t, uint64_t> index;
-        std::vector<std::pair<size_t, size_t>> win(nrec, {0, 0});    // [0, a) and [b, L)
-        // the window must hold the reads that reach the last 400 bp (locus pools) and the reads that point
-        // out of the end within the insert reach (partners)
-        const size_t winLen = std::max(static_cast<size_t>(std::max(W, 0)),
-                                       kEndsPoolFlank + static_cast<size_t>(rs->maxReadLength()));
-        for (size_t i = 0; i < nrec; ++i) {
-            const size_t L = seqs[i].size();
-            const size_t w = std::min(L, winLen);
-            win[i] = {w, L - w};
-        }
-        for (uint32_t i = 0; i < nrec; ++i) {
-            const std::string& q = seqs[i];
-            const size_t L = q.size();
-            if (L < static_cast<size_t>(kK)) continue;
-            uint64_t fw = 0, rv = 0;
-            int valid = 0;
-            constexpr int shift = 2 * (kK - 1);
-            for (size_t p = 0; p < L; ++p) {
-                const int c = baseCode2(q[p]);
-                if (c < 0) { valid = 0; fw = rv = 0; continue; }
-                fw = ((fw << 2) | static_cast<uint64_t>(c)) & kKMask;
-                rv = (rv >> 2) | (static_cast<uint64_t>(3 - c) << shift);
-                if (++valid < kK) continue;
-                const size_t start = p + 1 - kK;
-                const uint64_t canon = fw < rv ? fw : rv;
-                const bool inWin = start + kK <= win[i].first || start >= win[i].second;
-                if (inWin) {
-                    auto it = index.find(canon);
-                    if (it == index.end())
-                        index.emplace(canon, packPlace(i, static_cast<uint32_t>(start), fw == canon ? 0 : 1));
-                    else
-                        it->second = kAmbig;
-                }
-            }
-        }
-        // a window k-mer that also occurs outside every window
-        for (uint32_t i = 0; i < nrec; ++i) {
-            const std::string& q = seqs[i];
-            forEachCanon31(q.data(), q.size(), [&](size_t start, uint64_t canon) {
-                const bool inWin = start + kK <= win[i].first || start >= win[i].second;
-                if (inWin) return;
-                auto it = index.find(canon);
-                if (it != index.end()) it->second = kAmbig;
-            });
-        }
-
         const size_t nEnds = nrec * 2;
         struct Acc {
             std::vector<size_t> outward, unplaced, otherEnd, selfWrap;
             std::map<std::pair<uint32_t, uint32_t>, size_t> links;   // (port, port) -> pairs
-            std::vector<std::pair<uint64_t, uint32_t>> pool;         // (read, row)
             size_t placed = 0, pairs = 0;
         };
         std::vector<int32_t> rowOf(nEnds, -1);
         for (size_t ri = 0; ri < rows_.size(); ++ri)
             rowOf[rows_[ri].record * 2 + (rows_[ri].end == 'R' ? 1 : 0)] = static_cast<int32_t>(ri);
         // a placed read overlapping the last 400 bp of an end with a row belongs to that end's pool
-        auto addOwn = [&](Acc& a, const Placed& x, uint64_t rx) {
+        using Pool = std::vector<std::pair<uint64_t, uint32_t>>;     // (read, row)
+        auto addOwn = [&](Pool& pool, const Placed& x, uint64_t rx) {
             const int64_t L = static_cast<int64_t>(seqs[x.rec].size());
             const int64_t s0 = x.pos, e0 = static_cast<int64_t>(x.pos) + static_cast<int64_t>(x.len);
             const int32_t rr = rowOf[x.rec * 2 + 1], rl = rowOf[x.rec * 2];
-            if (rr >= 0 && e0 > L - static_cast<int64_t>(kEndsPoolFlank)) a.pool.push_back({rx, static_cast<uint32_t>(rr)});
-            if (rl >= 0 && s0 < static_cast<int64_t>(kEndsPoolFlank)) a.pool.push_back({rx, static_cast<uint32_t>(rl)});
+            if (rr >= 0 && e0 > L - static_cast<int64_t>(kEndsPoolFlank)) pool.push_back({rx, static_cast<uint32_t>(rr)});
+            if (rl >= 0 && s0 < static_cast<int64_t>(kEndsPoolFlank)) pool.push_back({rx, static_cast<uint32_t>(rl)});
         };
-        const int nt = std::max(1, in_.threads);
         std::vector<Acc> acc(static_cast<size_t>(nt));
         for (Acc& a : acc) {
             a.outward.assign(nEnds, 0);
@@ -286,11 +324,11 @@ void EndsAudit::computeStructure() {
             for (uint32_t rp = 0; rp + kK <= len; rp += step) {
                 uint64_t fw = 0, canon = 0;
                 if (!readKmer(*rs, r, rp, fw, canon)) continue;
-                auto it = index.find(canon);
-                if (it == index.end() || it->second == kAmbig) continue;
-                const uint32_t c = static_cast<uint32_t>(it->second >> 33);
-                const int up = static_cast<int>((it->second >> 1) & 0xFFFFFFFFULL);
-                const int sflag = static_cast<int>(it->second & 1);
+                const uint64_t at = words.at(canon);
+                if (at >= WindowWords::kOnce) continue;
+                const uint32_t c = static_cast<uint32_t>(at >> 33);
+                const int up = static_cast<int>((at >> 1) & 0xFFFFFFFFULL);
+                const int sflag = static_cast<int>(at & 1);
                 const int orient = ((fw == canon) ? 0 : 1) ^ sflag;
                 const int32_t startPos = orient == 0 ? static_cast<int32_t>(up - static_cast<int>(rp))
                                                      : static_cast<int32_t>(up - static_cast<int>(len - rp - kK));
@@ -319,12 +357,14 @@ void EndsAudit::computeStructure() {
         const size_t nreads = rs->size();
         const size_t paired = rs->pairedReads();
         std::atomic<size_t> next{0};
-        constexpr size_t kBlock = 8192;   // even: blocks never split a pair
+        constexpr size_t kBlock = 8192;   // even: blocks never split a pair, so its reads go to the pool of the block
+        std::vector<Pool> pools((nreads + kBlock - 1) / kBlock);
         auto worker = [&](Acc& a) {
             for (;;) {
                 const size_t begin = next.fetch_add(kBlock);
                 if (begin >= nreads) break;
                 const size_t end = std::min(begin + kBlock, nreads);
+                Pool& pool = pools[begin / kBlock];
                 for (size_t r = begin; r < end;) {
                     // pairs are (r, r + 1) for even r below pairedReads(); a block starts even
                     const bool isPair = r < paired && (r % 2 == 0) && r + 1 < end;
@@ -337,13 +377,13 @@ void EndsAudit::computeStructure() {
                             const Placed& x = *pr[s];
                             const Placed& y = *pr[1 - s];
                             if (!x.ok()) continue;
-                            addOwn(a, x, r + static_cast<size_t>(s));
+                            addOwn(pool, x, r + static_cast<size_t>(s));
                             int xe = 0;
                             const int32_t dx = pointing(x, xe);
                             if (dx < 0 || dx > W) continue;
                             const uint32_t E = x.rec * 2 + static_cast<uint32_t>(xe);
                             ++a.outward[E];
-                            if (rowOf[E] >= 0) a.pool.push_back({r + static_cast<size_t>(1 - s), static_cast<uint32_t>(rowOf[E])});
+                            if (rowOf[E] >= 0) pool.push_back({r + static_cast<size_t>(1 - s), static_cast<uint32_t>(rowOf[E])});
                             if (!y.ok()) { ++a.unplaced[E]; continue; }
                             int ye = 0;
                             const int32_t dy = pointing(y, ye);
@@ -364,7 +404,7 @@ void EndsAudit::computeStructure() {
                         const Placed px = place(r);
                         if (px.ok()) {
                             ++a.placed;
-                            addOwn(a, px, r);
+                            addOwn(pool, px, r);
                             int xe = 0;
                             const int32_t dx = pointing(px, xe);
                             if (dx >= 0 && dx <= W) ++a.outward[px.rec * 2 + static_cast<uint32_t>(xe)];
@@ -372,12 +412,14 @@ void EndsAudit::computeStructure() {
                         r += 1;
                     }
                 }
+                ::steady::sort(pool.begin(), pool.end());
+                pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
             }
         };
         {
-            std::vector<std::thread> pool;
+            WorkerPool pool;
             for (int t = 0; t < nt; ++t) pool.emplace_back(worker, std::ref(acc[static_cast<size_t>(t)]));
-            for (std::thread& t : pool) t.join();
+            for (auto& t : pool) t.join();
         }
         Acc tot;
         tot.outward.assign(nEnds, 0);
@@ -394,10 +436,8 @@ void EndsAudit::computeStructure() {
             for (const auto& kv : a.links) tot.links[kv.first] += kv.second;
             tot.placed += a.placed;
             tot.pairs += a.pairs;
-            readRows_.insert(readRows_.end(), a.pool.begin(), a.pool.end());
         }
-        ::steady::sort(readRows_.begin(), readRows_.end());
-        readRows_.erase(std::unique(readRows_.begin(), readRows_.end()), readRows_.end());
+        for (Pool& p : pools) { readRows_.insert(readRows_.end(), p.begin(), p.end()); Pool().swap(p); }   // by read
         rowPool_.assign(rows_.size(), std::vector<uint64_t>());
         poolBits_.assign((nreads + 63) / 64, 0);
         for (const auto& x : readRows_) {
@@ -448,22 +488,18 @@ void EndsAudit::computeStructure() {
     audit_.assign(rows_.size(), 0);
     local_.clear();
     local_.resize(rows_.size());
-    for (size_t ri = 0; ri < rows_.size(); ++ri) {
+    secondlayer::parallel(rows_.size(), nt, [&](size_t ri) {
         EndRow& r = rows_[ri];
         r.pool = rowPool_[ri].size();
-        if (!r.anchor) { r.tipStatus = "not_anchor"; continue; }
-        if (r.pool < kEndsMinPool) { r.tipStatus = "small_pool"; continue; }
+        if (!r.anchor) { r.tipStatus = "not_anchor"; return; }
+        if (r.pool < kEndsMinPool) { r.tipStatus = "small_pool"; return; }
         r.tipStatus = "audited";
         audit_[ri] = 1;
         const std::string& q = seqs[r.record];
         const size_t L = q.size(), w = std::min(L, kEndsDepthWindow);
-        const size_t from = r.end == 'L' ? 0 : L - w;
-        for (size_t p = from; p + kK <= from + w; ++p) {
-            const uint64_t c = canon31At(q, p);
-            if (c != UINT64_MAX) local_[ri].addKey(c);
-        }
+        forEachCanon31(q.data() + (r.end == 'L' ? 0 : L - w), w, [&](size_t, uint64_t c) { local_[ri].addKey(c); });
         local_[ri].freeze(false);
-    }
+    });
     for (const EndRow& r : rows_) {
         if (r.partnerClass == "unique") ++stats_.unique;
         else if (r.partnerClass == "branching") ++stats_.branching;
@@ -486,14 +522,18 @@ void EndsAudit::countPoolRead(uint64_t readIndex, const char* seq, size_t len) {
 void EndsAudit::countPoolsFromStore() {
     for (FixedCountTable& t : local_) if (t.size()) t.resetCounts();
     if (!in_.reads) return;
-    std::string s;
-    uint64_t last = UINT64_MAX;
-    for (const auto& x : readRows_) {
-        if (!audit_[x.second]) continue;
-        if (x.first != last) { in_.reads->decode(x.first, s); last = x.first; }
-        FixedCountTable& t = local_[x.second];
-        forEachCanon31(s.data(), s.size(), [&](size_t, uint64_t c) { t.hit(c); });
-    }
+    constexpr size_t kPart = 4096;
+    secondlayer::parallel((readRows_.size() + kPart - 1) / kPart, in_.threads, [&](size_t part) {
+        std::string s;
+        uint64_t last = UINT64_MAX;
+        for (size_t i = part * kPart; i < std::min(readRows_.size(), (part + 1) * kPart); ++i) {
+            const auto& x = readRows_[i];
+            if (!audit_[x.second]) continue;
+            if (x.first != last) { in_.reads->decode(x.first, s); last = x.first; }
+            FixedCountTable& t = local_[x.second];
+            forEachCanon31(s.data(), s.size(), [&](size_t, uint64_t c) { t.hit(c); });
+        }
+    });
 }
 
 void EndsAudit::finishTips(const FixedCountTable& raw, const std::string& poolSource) {
@@ -503,6 +543,10 @@ void EndsAudit::finishTips(const FixedCountTable& raw, const std::string& poolSo
     stats_.audited = 0;
     stats_.poolReads = 0;
     for (size_t ri = 0; ri < rows_.size(); ++ri) {
+        stats_.poolReads += rows_[ri].pool;
+        stats_.audited += !audit_.empty() && audit_[ri];
+    }
+    secondlayer::parallel(rows_.size(), in_.threads, [&](size_t ri) {
         EndRow& r = rows_[ri];
         const std::string& q = seqs[r.record];
         const size_t L = q.size();
@@ -522,9 +566,7 @@ void EndsAudit::finishTips(const FixedCountTable& raw, const std::string& poolSo
         for (uint64_t c : window) global.push_back(c == UINT64_MAX ? 0 : raw.count(c));
         r.endKdepth = medianOf(global);
         r.tip = 0;
-        stats_.poolReads += r.pool;
         if (!audit_.empty() && audit_[ri]) {
-            ++stats_.audited;
             const FixedCountTable& t = local_[ri];
             std::vector<uint32_t> wl, il;
             for (uint64_t c : window) wl.push_back(c == UINT64_MAX ? 0 : t.count(c));
@@ -532,7 +574,7 @@ void EndsAudit::finishTips(const FixedCountTable& raw, const std::string& poolSo
             r.poolKdepth = medianOf(wl);
             r.tip = tipFromCounts(il, r.poolKdepth);
         }
-    }
+    });
     // genome end depth: median end depth over the ends of records >= 5 kb (else over every end)
     std::vector<double> d5, dall;
     for (const EndRow& r : rows_) {
@@ -567,13 +609,30 @@ std::vector<std::string> lowercaseTips(const std::vector<std::string>& seqs, con
         const size_t n = std::min(r.tip, L);
         const size_t from = r.end == 'L' ? 0 : L - n;
         for (size_t p = from; p < from + n; ++p)
-            q[p] = static_cast<char>(std::tolower(static_cast<unsigned char>(q[p])));
+            if (q[p] != 'N') q[p] = static_cast<char>(std::tolower(static_cast<unsigned char>(q[p])));   // N is no letter that could be doubted
         r.lowercased = n;
         st.lowercasedBases += n;
         edits.push_back(names[r.record] + "\ttips_lowercase\tlowercase_" + (r.end == 'L' ? "left" : "right") +
                         "\t" + std::to_string(from) + "\t" + std::to_string(from + n) + "\t" + std::to_string(n));
     }
     return out;
+}
+
+size_t keepTipsSmall(std::vector<std::string>& texts, const std::vector<std::string>& names, const std::vector<std::string>& rows) {
+    std::unordered_map<std::string, size_t> at;
+    for (size_t i = 0; i < names.size() && i < texts.size(); ++i) at.emplace(names[i], i);
+    size_t changed = 0;
+    for (const std::string& row : rows) {                     // record, feature, operation, start, end, bases
+        std::vector<std::string> v(1);
+        for (const char c : row) { if (c == '\t') v.emplace_back(); else v.back() += c; }
+        if (v.size() < 6 || (v[1] != "tips_lowercase" && v[2] != "weak_tip")) continue;
+        const auto t = at.find(v[0]);
+        if (t == at.end()) continue;
+        std::string& q = texts[t->second];
+        for (size_t p = std::stoull(v[3]), to = std::min<size_t>(std::stoull(v[4]), q.size()); p < to; ++p)
+            if (q[p] >= 'A' && q[p] <= 'Z' && q[p] != 'N') { q[p] = static_cast<char>(q[p] - 'A' + 'a'); ++changed; }
+    }
+    return changed;
 }
 
 std::string endsTsv(const std::vector<EndRow>& rows, const std::vector<std::string>& names,

@@ -12,6 +12,7 @@
 // graph spells the chimeric adjacency. After it (mode 1/2) the junction is withheld, the
 // two true junctions survive, and a genuine thin read overlap -- the same zero-read
 // signature, but with no competing continuation -- is spared.
+#include "test_env.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -136,7 +137,7 @@ void show(const char* tag, const ts::CarryGateStats& s) {
 
 int main() {
     clearTesseractEnv();
-    char tmpl[] = "/tmp/tess_v3_carrygate.XXXXXX";
+    testenv::Scratch tmpl("tess_v3_carrygate");
     const char* d = mkdtemp(tmpl);
     if (!d) { std::printf("mkdtemp failed\n"); return 2; }
     tmpDir = d;

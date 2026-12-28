@@ -3,6 +3,7 @@
 // Pure part: Poisson limit against its definition; the likelihood ratio against an independent evaluation
 // (closed-form thinning integral, explicit double loop); refusals; a simulated library at 0.3x to 100x.
 // Resolver part: one and two crossing pairs join with the flag, not without; audit and 0 change nothing;
+// TESSERACT_ODDS_RIVAL_SUM: a join by 60 links is refused when 40 lead to a rival at either end;
 // MUST REFUSE a rival end, a rival inside a chain, a graph continuation, a ring, both sides of a short chain.
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,7 @@
 #include <map>
 #include <random>
 
+#include "rule_count.h"
 #include "steady_draws.h"
 #include "join_odds.h"
 #include "test_env.h"
@@ -376,6 +378,53 @@ void resolverTests() {
     }
 }
 
+// Four chains, each with a short unitig at either end, so that the release's count of links to a unitig sees nothing and the odds decide.
+// 60 links A-J, 40 A-K and L-J: the rivals are many times the number of ends, and the join is still 1e16 times likelier than they are.
+void rivalsAreAddedUp() {
+    Fixture fx({100, 19860, 100, 100, 19860, 100, 100, 19860, 100, 100, 19860, 100});
+    fx.pairs.clear();
+    std::mt19937 rng(7);
+    draws::normal_distribution<double> length{400, 50};
+    const auto frag = [&] { return static_cast<size_t>(std::clamp(length(rng), 210.0, 590.0)); };
+    std::vector<std::string> chain;
+    for (unsigned i = 0; i < 4; ++i) {
+        chain.push_back(dna(20000, 800 + i));
+        const std::string& x = chain.back();
+        fx.graph.nodes[3 * i].seq = x.substr(0, 100);
+        fx.graph.nodes[3 * i + 1].seq = x.substr(70, x.size() - 140);
+        fx.graph.nodes[3 * i + 2].seq = x.substr(x.size() - 100);
+        wpr::edge(fx.graph, 3 * i, 3 * i + 1);
+        wpr::edge(fx.graph, 3 * i + 1, 3 * i + 2);
+        for (size_t n = 0; n < x.size() / 10; ++n) { const size_t f = frag(); wpr::fragment(fx.pairs, x, rng() % (x.size() - f), f); }
+    }
+    for (int i = 0; i < 12; ++i) {        // false pairs, which the odds are calibrated on
+        const std::string a = chain[rng() % 4].substr(1200 + rng() % 17600, 100), b = chain[rng() % 4].substr(1200 + rng() % 17600, 100);
+        fx.pairs.push_back({rng() % 2 ? a : rc(a), rng() % 2 ? b : rc(b)});
+    }
+    const auto link = [&](const std::string& left, const std::string& right, int n) {   // no read lies on the short unitigs
+        const std::string hap = left + dna(20, 99) + right;
+        while (n > 0) {
+            const size_t f = frag(), x = 175 + rng() % 200;
+            if (f < x + 20 + 175) continue;
+            wpr::fragment(fx.pairs, hap, left.size() - x, f);
+            --n;
+        }
+    };
+    link(chain[0], chain[1], 60);
+    link(chain[0], chain[2], 40);
+    link(rc(chain[3]), chain[1], 40);
+    expect(verdict(fx.run("1"), "join"), "all places less the own one: the rivals of the join are lost, and it is made");
+    setFlag("TESSERACT_ODDS_RIVAL_SUM", "1");
+    const wpr::Run on = fx.run("1");
+    expect(on.stats.scaffoldJoins == 0 && !verdict(on, "join"), "MUST REFUSE: 60 links against 40 to a rival at either end, with the rivals added up");
+    const size_t told = ts::fired::count(ts::fired::OddsRivalSum);
+    expect(told > 0, "the log names the joins that the switch refuses");
+    Fixture two({6000, 6000, 6000, 6000});
+    two.link(0, 1, 2);
+    expect(two.run("1").stats.scaffoldJoins == 1 && ts::fired::count(ts::fired::OddsRivalSum) == told, "a join without a rival is made as before");
+    setFlag("TESSERACT_ODDS_RIVAL_SUM", nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -384,5 +433,6 @@ int main() {
     pureTests();
     levelTests();
     resolverTests();
+    rivalsAreAddedUp();
     return finish("test_join_odds");
 }

@@ -72,6 +72,7 @@ struct Pairing {
     bool exact = false;              // the distance is proven: every letter of the text is a letter of the genome or an N that stands for one
     int distance = 0;                // between the untrimmed ends; estimated unless exact
     double spread = 0, p = 0;
+    double pGap = 0;                 // of just this distance
     int molecules = 0, round = 0;
 };
 
@@ -79,6 +80,7 @@ struct Plan {
     Learned learned;
     vector<Place> places;            // everything that was looked at, by ends
     vector<Pairing> joins;
+    vector<Pairing> leaning;         // see Decided
     string idle;                     // why nothing was asked
 };
 
@@ -256,6 +258,7 @@ struct Solver {
     const State& s;
     const int threads;
     Law law;
+    std::unique_ptr<const certainty::Judge> judged;   // by law.column
     vector<Mol> mols;
     vector<Chain> chains;
     vector<Seat> seat;
@@ -411,7 +414,8 @@ struct Solver {
         Column c;
         c.reads = static_cast<int>(seen.size());
         if (!seen.empty()) {
-            const certainty::Evidence e = certainty::judge(seen, law.column);
+            vector<Observation> calls = seen;
+            const certainty::Evidence e = (*judged)(calls.data(), calls.data() + calls.size());
             const double all = e.of(0) + e.of(1) + e.of(2) + e.of(3);
             if (all > 0) for (size_t b = 0; b < 4; ++b) c.p[b] = e.of(b) / all;
         }
@@ -450,7 +454,7 @@ struct Solver {
         }
         if (top <= kNever) return false;
         risk = 1 - std::exp(top - all);
-        return best < t.out && risk <= kRisk;
+        return best < t.out && risk <= barRisk();
     }
     void draw(int e) {
         Tip& t = tips[e];
@@ -748,7 +752,7 @@ struct Solver {
             }
             out.push_back(std::move(c));
         }
-        parallel(out.size(), threads, [&](size_t i) { ask(out[i]); if (out[i].real > kRisk) compare(out[i]); });
+        parallel(out.size(), threads, [&](size_t i) { ask(out[i]); if (out[i].real > barRisk()) compare(out[i]); });
         return out;
     }
     bool finished(int chain) const { return s.contigs[chains[chain].items[0].contig].closed; }   // a circle or the spike-in: no ends
@@ -954,7 +958,7 @@ struct Solver {
             const long k = x.lo + static_cast<long>(i) + n - 1 - y.lo;    // y stands nearer than x lets it
             p += px * (1 - (k < 0 ? 0 : k >= static_cast<long>(y.below.size()) ? 1 : y.below[static_cast<size_t>(k)]));
         }
-        return p > kRisk;
+        return p > barRisk();
     }
 
     // ---- contigs that stand for more than one place ----
@@ -1081,7 +1085,8 @@ struct Solver {
         j.b = c.b;
         j.p = c.p;
         j.molecules = c.good;
-        j.exact = c.pMode * (1 - std::min(1.0, A.risk + B.risk)) >= 1 - kRisk;
+        j.pGap = c.pMode * (1 - std::min(1.0, A.risk + B.risk));
+        j.exact = j.pGap >= 1 - barRisk();
         j.spread = j.exact ? 0 : c.spread;
         if (c.bare && j.exact && c.mode < 0) {                         // the written letters of both, once
             j.distance = c.mode;
@@ -1188,7 +1193,7 @@ struct Solver {
             }
         }
         c.rivals = static_cast<int>(rivals[0].size() + rivals[1].size());
-        if (c.p > 1 - kRisk || c.real * sure <= 1 - kRisk) return c.p;
+        if (c.p > 1 - barRisk() || c.real * sure <= 1 - barRisk()) return c.p;
         // They can be copies of a stretch that ends before the innermost of their molecules, and only what reaches further in speaks for
         // this claim. How likely is it that none of theirs did although the stretch goes on?
         int keep[2] = {0, 0};
@@ -1212,10 +1217,10 @@ struct Solver {
         return c.p;
     }
     static string reason(const Claim& c) {
-        if (c.real <= 1 - kRisk) return "too few molecules";
-        if (c.copy >= kRisk) return "letters of a copy";
-        if (c.repeat >= kRisk) return "a repeat on the way";
-        if (c.both >= kRisk) return "both can stand for several places";
+        if (c.real <= 1 - barRisk()) return "too few molecules";
+        if (c.copy >= barRisk()) return "letters of a copy";
+        if (c.repeat >= barRisk()) return "a repeat on the way";
+        if (c.both >= barRisk()) return "both can stand for several places";
         return c.rivals ? "other neighbours" : "not sure enough";
     }
     void note(const Claim& c, int number, const string& why) {
@@ -1229,7 +1234,7 @@ struct Solver {
         x.expected = c.expected;
         x.odds = c.total;
         x.byMolecules = c.total - c.lettersOnly;
-        x.distance = c.pMode >= 1 - kRisk ? c.mode : c.mean;
+        x.distance = c.pMode >= 1 - barRisk() ? c.mode : c.mean;
         x.spread = c.spread;
         x.pDistance = c.pMode;
         x.written = c.bare;
@@ -1311,18 +1316,18 @@ size_t Solver::round(int number) {
     if (number == 1) for (int turn = 0; turn < 2; ++turn) { learnCopies(all); all = claims(); crowds(all); }
     for (Claim& c : all) c.copy = copied(c);
     vector<vector<uint32_t>> at(static_cast<size_t>(ends()));
-    for (uint32_t i = 0; i < all.size(); ++i) if (all[i].real > kRisk) { at[all[i].a].push_back(i); at[all[i].b].push_back(i); }
+    for (uint32_t i = 0; i < all.size(); ++i) if (all[i].real > barRisk()) { at[all[i].a].push_back(i); at[all[i].b].push_back(i); }
     // The next contig behind every end: the nearest claim that is sure. Two ends that name each other are joined.
     vector<double> p(all.size(), 0);
-    parallel(all.size(), threads, [&](size_t i) { if (all[i].real > kRisk) p[i] = decide(all, at, all[i]); });
+    parallel(all.size(), threads, [&](size_t i) { if (all[i].real > barRisk()) p[i] = decide(all, at, all[i]); });
     vector<int> next(static_cast<size_t>(ends()), -1);
     for (int e = 0; e < ends(); ++e)
         for (const uint32_t i : at[e])
-            if (p[i] > 1 - kRisk && (next[e] < 0 || std::tie(all[i].mean, i) < std::tie(all[next[e]].mean, next[e]))) next[e] = static_cast<int>(i);
+            if (p[i] > 1 - barRisk() && (next[e] < 0 || std::tie(all[i].mean, i) < std::tie(all[next[e]].mean, next[e]))) next[e] = static_cast<int>(i);
     vector<uint32_t> take;
     vector<string> why(all.size());
     for (uint32_t i = 0; i < all.size(); ++i) {
-        if (p[i] <= 1 - kRisk) why[i] = reason(all[i]);
+        if (p[i] <= 1 - barRisk()) why[i] = reason(all[i]);
         else if (next[all[i].a] != static_cast<int>(i) || next[all[i].b] != static_cast<int>(i)) why[i] = "another contig stands nearer";
         else take.push_back(i);
     }
@@ -1336,7 +1341,7 @@ size_t Solver::round(int number) {
         const Claim& c = all[i];
         const int x = root(c.a >> 1), y = root(c.b >> 1);
         // a chain that may stand for several places gets one neighbour at a time: the other one has to be tied to that neighbour too
-        const bool wait = (busy[c.a >> 1] && severalAll(c.a >> 1, c.b) > -std::log(kPrice)) || (busy[c.b >> 1] && severalAll(c.b >> 1, c.a) > -std::log(kPrice));
+        const bool wait = (busy[c.a >> 1] && severalAll(c.a >> 1, c.b) > -std::log(bar())) || (busy[c.b >> 1] && severalAll(c.b >> 1, c.a) > -std::log(bar()));
         Pairing j;
         lay(c, j);
         j.round = number;
@@ -1354,12 +1359,26 @@ size_t Solver::round(int number) {
         j.b = contigEnd(j.b);
         plan.joins.push_back(std::move(j));
     }
+    // The last round: what is not named, and would confirm another solver. Not where a sure neighbour stands nearer.
+    if (made.empty())
+        for (uint32_t i = 0; i < all.size(); ++i) {
+            const Claim& c = all[i];
+            if (p[i] <= 0.5 || p[i] > 1 - barRisk() || next[c.a] >= 0 || next[c.b] >= 0) continue;
+            Pairing j;
+            lay(c, j);
+            if (!j.exact || j.trimA >= outermost(c.a) || j.trimB >= outermost(c.b)) continue;
+            j.p = p[i];
+            j.a = contigEnd(j.a);
+            j.b = contigEnd(j.b);
+            plan.leaning.push_back(std::move(j));
+        }
     if (!made.empty()) merge(made);
     return made.size();
 }
 
 Plan Solver::run() {
     law.learn(s);
+    judged.reset(new certainty::Judge(law.column));
     if (law.learned.molecules < kPrice) {
         plan.learned = law.learned;
         plan.idle = "too few pairs inside the longest contigs to learn from";
@@ -1388,7 +1407,7 @@ Decided solve(const State& s, int threads) {
                         " several_short=%.3g,%.3g,%.3g several_long=%.3g,%.3g,%.3g several_ends=%.3g", l.molecules, l.median, l.reach, l.error, l.stray, l.strays, l.strayOf, l.places, l.telling, l.ends, l.copies[0], l.copies[1],
                         l.contigError, l.depth, l.scatter[0], l.scatter[1], l.several[0][0], l.several[0][1], l.several[0][2], l.several[1][0], l.several[1][1], l.several[1][2], l.tails));
     std::set<std::pair<int, int>> exact;
-    for (const Pairing& j : plan.joins) {
+    const auto written = [](const Pairing& j) {
         Join m;
         m.a = j.a;
         m.b = j.b;
@@ -1396,9 +1415,14 @@ Decided solve(const State& s, int threads) {
         m.exact = j.exact;
         m.spread = j.spread;
         m.p = j.p;
-        if (j.exact) { m.trimA = j.trimA; m.trimB = j.trimB; m.text = j.text; exact.insert(std::minmax(j.a, j.b)); }
-        (m.exact ? r.joins : r.links).push_back(std::move(m));
+        if (j.exact) { m.trimA = j.trimA; m.trimB = j.trimB; m.text = j.text; m.pGap = j.pGap; }
+        return m;
+    };
+    for (const Pairing& j : plan.joins) {
+        if (j.exact) exact.insert(std::minmax(j.a, j.b));
+        (j.exact ? r.joins : r.links).push_back(written(j));
     }
+    for (const Pairing& j : plan.leaning) r.leaning.push_back(written(j));
     for (const Place& x : plan.places)
         r.log.push_back(say("place a=%s b=%s round=%d molecules=%d good=%d expected=%.1f odds=%.1f without_letters=%.1f distance=%.0f spread=%.1f p_distance=%.4f hanging_reads=%s rivals=%d beyond=%d copy=%.2g repeat=%.2g both=%.2g p=%.6f",
                             s.endName(x.a).c_str(), s.endName(x.b).c_str(), x.round, x.molecules, x.good, x.expected, x.odds, x.byMolecules, x.distance, x.spread, x.pDistance, x.written ? "foreign" : "own", x.rivals, x.beyond, x.copy,

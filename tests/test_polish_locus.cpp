@@ -1,5 +1,6 @@
 // TESSERACT_POLISH_LOCUS: src/polish_locus.{h,cpp} and SequenceStore::asSequenced.
 #include "steady_draws.h"
+#include "counters.h"
 #include "polish_locus.h"
 #include "polish.h"
 #include "test_env.h"
@@ -9,6 +10,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <random>
+#include <thread>
 #include <unistd.h>
 
 using namespace ts;
@@ -217,7 +219,7 @@ struct Fastq {
     std::ofstream a, b;
     size_t n = 0;
     Fastq() {
-        char t[] = "/tmp/tesseract-locus-XXXXXX";
+        testenv::Scratch t("tesseract-locus");
         dir = mkdtemp(t);
         r1 = dir + "/1.fq"; r2 = dir + "/2.fq";
         a.open(r1); b.open(r2);
@@ -518,7 +520,23 @@ void testNoPairs() {
 
 }  // namespace
 
+void testCounters() {   // what goes beyond one byte and beyond two is not lost
+    ts::Counters far(3000);
+    for (int i = 0; i < 300; ++i) far.add(2999);
+    for (int i = 0; i < 255; ++i) far.add(2998);
+    for (int i = 0; i < 256; ++i) far.add(1023);
+    check(far[2999] == 300 && far[2998] == 255 && far[2997] == 0 && far[1023] == 256 && far[1024] == 0 && far[0] == 0, "counters go beyond 255");
+    ts::Counters n(4);
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 4; ++t) pool.emplace_back([&] {
+        for (int i = 0; i < 50000; ++i) { n.add(1); if (i < 16384) n.add(2); if (i == 7) n.add(3); }
+    });
+    for (std::thread& t : pool) t.join();
+    check(n[0] == 0 && n[1] == 200000 && n[2] == 65536 && n[3] == 4, "counters go beyond 65,535");
+}
+
 int main() {
+    testCounters();
     testenv::clearTesseractEnv();
     testPieces();
     testDecision();

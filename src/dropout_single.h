@@ -174,6 +174,8 @@
 #include <utility>
 #include <vector>
 
+#include "base_certainty.h"
+
 namespace ts {
 class SequenceStore;
 namespace dsingle {
@@ -439,6 +441,8 @@ struct Junction {
     std::vector<uint8_t> weak;
     std::vector<uint8_t> weakLeft, weakRight;
     uint32_t a = 0, b = 0;             // unitigs, for the log
+    std::string tell;                  // a word of the one record that is meant, where several hold the junction (empty: all of them),
+    int64_t tellAt = 0;                // ... and where it begins, from the first letter of `gap` on
     // Guard: the unsupported tip each end had before the join (p2_ends.h, unsupported_tip_bp). The join makes it
     // interior, where no later step looks at it. `overlap`: bases at the end of `left` that both ends hold.
     // The bridge counts the reads as the assembler holds them, corrected; the emission counts the raw ones too,
@@ -448,6 +452,10 @@ struct Junction {
     bool oneReadLength = false;        // guard: a tandem lies across it whose length one read tells
     const char* stage = "dropout_single";   // stage and name of its row in p2_edits.tsv
     const char* row = "one_read_bridge";
+    bool blank = false;                // `gap` is one letter: two genomes pass and either may own it (genomeLetters)
+    char other = 'N';                  // blank: the letter of the other genome (`gap` is one letter then),
+    double wrong = 1;                  // ... how likely the two are the other way round,
+    uint32_t reads = 0, otherReads = 0;    // ... and the independent reads behind either
 };
 
 constexpr double kChanged = 0.05;
@@ -482,7 +490,13 @@ void measureTips(std::vector<Junction>& junctions, size_t from, const SequenceSt
 //   record  dropout_single  weak_tip         start  end    bases
 MarkStats markWeak(const std::vector<std::string>& upper, const std::vector<std::string>& names,
                    const std::vector<Junction>& junctions, std::vector<std::string>& written,
-                   std::vector<std::string>& edits);
+                   std::vector<std::string>& edits, int threads = 1, bool quiet = false);
+
+// Where the letters of Junction::blank stand in `contigs` (upper case), and how sure they are there. They are written by the rule for all letters
+// (certainty::addGenomeLetters), not by markWeak. A junction is found by the letters around it, and there the two genomes may be alike: then it speaks
+// for the contig that shows its letter, and the other one has its own junction. Its chance holds for one contig with this letter: where a later step
+// has changed the letter, or two contigs have it, nothing is known (1).
+std::vector<certainty::GenomeLetter> genomeLetters(const std::vector<std::string>& contigs, const std::vector<Junction>& junctions, int threads = 1);
 
 }  // namespace dsingle
 }  // namespace ts

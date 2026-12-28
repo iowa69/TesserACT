@@ -125,7 +125,8 @@ struct MapPolishOptions {
     Mapper mapper = Mapper::None;
     std::string mapperDir;        // where to find the binaries, if not on PATH
     std::string workDir;          // scratch for the index and temporary FASTA
-    std::vector<std::string> reads1, reads2;
+    std::vector<std::string> reads1, reads2;        // files of mates: reads2[i] belongs to reads1[i]
+    std::vector<std::string> single, interleaved;   // files of single reads, and of pairs in one file
     int threads = 1;
     // A base is rewritten only when the pileup is both deep enough to mean
     // something and lopsided enough to be unambiguous. These defaults are

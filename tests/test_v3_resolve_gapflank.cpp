@@ -112,7 +112,8 @@ void gapCase(int k, long gap, bool bRc, bool swapNodes, Mode mode) {
     r.resolve(seqs, covs);
     const std::vector<std::string> resolverOut = seqs;
     // What the assembler does after gap filling (no filler here: every gap is open).
-    ts::restoreGapFlanks(seqs, r.gapFlankRecords());
+    std::vector<ts::GapNotes> notes;
+    ts::restoreGapFlanks(seqs, r.gapFlankRecords(), &notes);
     const std::string log = cap.stop();
     std::printf("[k=%d gap=%ld bRc=%d swap=%d | %s] contigs=%zu joins=%zu\n", k, gap, bRc, swapNodes,
                 modeName(mode), seqs.size(), r.stats().scaffoldJoins);
@@ -160,6 +161,7 @@ void gapCase(int k, long gap, bool bRc, bool swapNodes, Mode mode) {
         expect(s == expectRel, "release: k-1 real bases after the Ns are replaced by N");
         expect(spelled.size() == s.size() + ov, "release: the GFA P-line spells k-1 more bases than the scaffold");
         expect(field(line, "gaps") == 0, "release: [gapflank] gaps=0");
+        expect(r.stats().gapBases == static_cast<size_t>(gap + k - 1), "release: stats gapBases = the Ns the scaffold keeps");
         return;
     }
     // The fixed rule, computed independently from the genome.
@@ -187,12 +189,22 @@ void gapCase(int k, long gap, bool bRc, bool swapNodes, Mode mode) {
     }
     expect(field(line, "gaps") == 1 && field(line, "restorableBases") == static_cast<long long>(ov - from),
            "fix: [gapflank] gaps=1 restorableBases=k-1-L");
-    expect(r.stats().gapBases == static_cast<size_t>(gap + k - 1), "fix: stats gapBases = Ns the resolver wrote (release layout)");
+    expect(r.stats().gapBases == static_cast<size_t>(nN), "fix: stats gapBases = the Ns the scaffold keeps, " + std::to_string(r.stats().gapBases));
+    // What is known of the gap goes with it: unknown where 100 N stand for no number, an estimate of 100 is an estimate.
+    using Length = ts::GapNote::Length;
+    const Length kind = trim ? Length::Overlap : gap >= 1 ? Length::Estimated : Length::Unknown;
+    const auto tells = [&](const std::vector<ts::GapNotes>& v, size_t i, const std::string& text) {
+        return v.size() > i && v[i].size() == 1 && v[i][0].at == text.find('N') && v[i][0].length == static_cast<size_t>(nN) && v[i][0].kind == kind &&
+               v[i][0].measured && v[i][0].estimate == gap && v[i][0].repeat == -1;
+    };
+    expect(tells(notes, pi, seqs[pi]), "the note of the gap: its place, its N, and whether they are an estimate");
     // The same records applied to the reverse complement of the scaffold.
     {
         std::vector<std::string> rcv{rc(resolverOut[pi])};
-        ts::restoreGapFlanks(rcv, r.gapFlankRecords());
+        std::vector<ts::GapNotes> turned;
+        ts::restoreGapFlanks(rcv, r.gapFlankRecords(), &turned);
         expect(rcv[0] == rc(seqs[pi]), "fix: restoration works on the reverse-complemented scaffold");
+        expect(tells(turned, 0, rcv[0]), "the note of the gap, read from the other side");
     }
     // A gap the filler closed (the true locus, no N) is left alone.
     {
@@ -206,10 +218,38 @@ void gapCase(int k, long gap, bool bRc, bool swapNodes, Mode mode) {
                field(rr[0], "unmatchedRecords") == 1, "fix: a closed gap is left alone (unmatchedRecords=1)");
     }
 }
+
+// ResolveStats::readsMapped counts every read that has a place, also when its mate has none.
+void anchoredReads() {
+    releaseDefaults();
+    const std::string T = dna(6000, 21);
+    ts::UnitigGraph g;
+    g.setK(31);
+    g.nodes.resize(1);
+    g.nodes[0].seq = T;
+    g.nodes[0].coverage = 40;
+    const auto mapped = [&](bool first, bool second) {      // the other mate is random sequence
+        std::vector<Pair> pairs;
+        for (size_t p = 0; p + 300 <= T.size(); p += 50)
+            pairs.push_back({first ? T.substr(p, 100) : dna(100, 10000 + static_cast<unsigned>(p)),
+                             second ? rc(T.substr(p + 200, 100)) : dna(100, 20000 + static_cast<unsigned>(p))});
+        const ts::SequenceStore reads = store(pairs, "anchored");
+        StderrCapture cap;
+        cap.start();
+        ts::PairedResolver r(g, reads, 1, 2, 2.0, 0.10);
+        r.buildSupport();
+        cap.stop();
+        return r.stats().readsMapped;
+    };
+    const size_t both = mapped(true, true), one = mapped(true, false), two = mapped(false, true);
+    expect(both == 230 && one == 115 && two == 115,
+           "reads anchored: 230 with both mates, 115 each when the other mate is noise; got " + std::to_string(both) + " " + std::to_string(one) + " " + std::to_string(two));
+}
 }  // namespace
 
 int main() {
     testenv::clearTesseractEnv();
+    anchoredReads();
     struct C { int k; long gap; bool rcB, swap; };
     const C cases[] = {C{31, 100, false, false}, C{31, 0, false, false}, C{31, -20, false, false},
                        C{61, 50, false, false}, C{31, 100, true, false}, C{31, 100, false, true},

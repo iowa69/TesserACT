@@ -1,4 +1,5 @@
 #include "thin_cores.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -41,7 +42,7 @@ constexpr int kReach = 2000;     // no fragment is longer (see thin_pairs.cpp)
 
 template <typename Fn>
 void parallel(int threads, Fn&& fn) {
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 1; t < threads; ++t) pool.emplace_back(fn, t);
     fn(0);
     for (auto& th : pool) th.join();
@@ -590,27 +591,31 @@ std::vector<Core> judgeCores(const std::vector<std::string>& records, const Sequ
     return cores;
 }
 
-size_t cutCores(std::vector<std::string>& records, const std::vector<Core>& cores, std::vector<size_t>& origin, size_t minLength) {
+size_t cutCores(std::vector<std::string>& records, const std::vector<Core>& cores, std::vector<size_t>& origin, size_t minLength, std::vector<size_t>* start) {
     std::map<size_t, std::vector<uint32_t>> at;
     for (const Core& c : cores) if (!c.keep && c.cutAt > 0 && c.cutAt < records[c.record].size()) at[c.record].push_back(c.cutAt);
     origin.resize(records.size());
     for (size_t i = 0; i < origin.size(); ++i) origin[i] = i;
+    if (start) start->assign(records.size(), 0);
     size_t cuts = 0;
     for (auto& [r, v] : at) {
         ::steady::sort(v.begin(), v.end());
         v.erase(std::unique(v.begin(), v.end()), v.end());
         cuts += v.size();
         std::vector<std::string> kept;
+        std::vector<size_t> begins;
         std::string longest;
+        size_t longestAt = 0;
         for (size_t i = 0; i <= v.size(); ++i) {
             const uint32_t from = i ? v[i - 1] : 0, to = i < v.size() ? v[i] : static_cast<uint32_t>(records[r].size());
             std::string piece = records[r].substr(from, to - from);
-            if (piece.size() > longest.size()) longest = piece;
-            if (piece.size() >= minLength) kept.push_back(std::move(piece));
+            if (piece.size() > longest.size()) { longest = piece; longestAt = from; }
+            if (piece.size() >= minLength) { kept.push_back(std::move(piece)); begins.push_back(from); }
         }
-        if (kept.empty()) kept.push_back(std::move(longest));
+        if (kept.empty()) { kept.push_back(std::move(longest)); begins.push_back(longestAt); }
         records[r] = std::move(kept[0]);
         for (size_t i = 1; i < kept.size(); ++i) { records.push_back(std::move(kept[i])); origin.push_back(r); }
+        if (start) { (*start)[r] = begins[0]; start->insert(start->end(), begins.begin() + 1, begins.end()); }
     }
     return cuts;
 }

@@ -226,7 +226,7 @@ int main() {
             if (b != next[o] + 1) ++bad;
             next[o] = e;
             const std::string region = s.substr(b - 1, e - b + 1);
-            if (t == "N") {
+            if (t == "N" || t == "U") {
                 ++nRows;
                 if (line.find("align_genus") != std::string::npos) ++alignGenus;
                 if (region.find_first_not_of("Nn") != std::string::npos) ++bad;

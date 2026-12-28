@@ -52,6 +52,7 @@ struct Task {
     oneplace::Applied* placed = nullptr;               // what the joining steps before wrote
     std::vector<Piece>* behind = nullptr;              // the short pieces that would be written now; afterwards those that are needed then
     bool pieces = true;                                // false: the user has said how short a record may be, no piece is added
+    std::vector<char> out;                             // by segment of the graph: known not to belong behind the contigs (misread letters, a thin foreign organism); none is added
     const LabelDepth* label = nullptr;
     std::vector<certainty::Library> libraries;
     int threads = 1;

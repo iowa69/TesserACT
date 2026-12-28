@@ -98,8 +98,9 @@ struct CoreStats {
 std::vector<Core> judgeCores(const std::vector<std::string>& records, const SequenceStore& reads, int threads, CoreStats& stats);
 
 // Cuts every core that is not kept; returns the number of cuts. `origin[i]`: the record the new record i comes from.
-// Pieces shorter than `minLength` are left out, as any contig of that length is.
-size_t cutCores(std::vector<std::string>& records, const std::vector<Core>& cores, std::vector<size_t>& origin, size_t minLength = 0);
+// Pieces shorter than `minLength` are left out, as any contig of that length is. `start[i]`: where the new record i began in that one.
+size_t cutCores(std::vector<std::string>& records, const std::vector<Core>& cores, std::vector<size_t>& origin, size_t minLength = 0,
+                std::vector<size_t>* start = nullptr);
 
 int thinCoresMode();   // TESSERACT_THIN_CORES: 0 off, 1 act, 2 log only
 

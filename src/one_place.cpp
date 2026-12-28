@@ -4,8 +4,8 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -17,14 +17,20 @@
 #include <new>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
 
 #include "envflags.h"
+#include "read_ahead.h"
+#include "resolve.h"
+#include "rule_count.h"
 #include "util.h"
+#include "shares.h"
 #include "steady_sort.h"
+#include "word_places.h"
 
 namespace ts {
 namespace oneplace {
@@ -100,27 +106,8 @@ void words(const std::string& s, int k, int step, Fn fn) {
     }
 }
 
-// fn(i) for i in [0, n), on `threads` threads. What fn writes must depend on i alone.
-template <class Fn>
-void parallel(size_t n, int threads, Fn fn) {
-    std::atomic<size_t> next{0};
-    std::exception_ptr failed;
-    std::mutex m;
-    auto work = [&] {
-        try {
-            for (size_t i; (i = next.fetch_add(1)) < n;) fn(i);
-        } catch (...) {
-            std::lock_guard<std::mutex> l(m);
-            if (!failed) failed = std::current_exception();
-            next = n;
-        }
-    };
-    std::vector<std::thread> pool;
-    for (int t = 1; t < threads && static_cast<size_t>(t) < n; ++t) pool.emplace_back(work);
-    work();
-    for (auto& t : pool) t.join();
-    if (failed) std::rethrow_exception(failed);
-}
+using shares::inParts;
+using shares::parallel;
 
 struct Place {                       // read r of a molecule (rev: its reverse complement) lies on `contig`
     int8_t r;
@@ -133,6 +120,84 @@ struct Place {                       // read r of a molecule (rev: its reverse c
 struct Molecule {
     std::string s[2], q[2];
     std::vector<Place> at;
+};
+// The molecules in memory, one after the other in blocks. A letter and its quality are one byte (5 * quality + letter) where that says both
+// exactly, as it does for A, C, G, T and N with qualities up to 50, and a place takes 15 bytes; a molecule with anything else is kept as it is.
+class Molecules {
+public:
+    size_t size() const { return at_.size(); }
+    void add(const Molecule& m) {
+        const bool plain = fits(m);
+        const size_t letters = m.s[0].size() + m.s[1].size(), bytes = 13 + (plain ? letters + 15 * m.at.size() : 2 * letters + sizeof(Place) * m.at.size());
+        if (blocks_.empty() || used_ + bytes > room_) {
+            room_ = std::max(bytes, kBlock);
+            blocks_.emplace_back(new uint8_t[room_]);
+            used_ = 0;
+        }
+        at_.push_back(static_cast<uint64_t>(blocks_.size() - 1) << 32 | used_);
+        uint8_t* o = blocks_.back().get() + used_;
+        used_ += bytes;
+        *o++ = plain;
+        put(o, static_cast<uint32_t>(m.s[0].size()));
+        put(o, static_cast<uint32_t>(m.s[1].size()));
+        put(o, static_cast<uint32_t>(m.at.size()));
+        for (int r = 0; r < 2; ++r) {
+            const std::string &s = m.s[r], &q = m.q[r];
+            if (plain) for (size_t i = 0; i < s.size(); ++i) *o++ = static_cast<uint8_t>((q[i] - 33) * 5 + (s[i] == 'N' ? 4 : code(s[i])));
+            else { std::memcpy(o, s.data(), s.size()); std::memcpy(o + s.size(), q.data(), s.size()); o += 2 * s.size(); }
+        }
+        for (const Place& z : m.at) {
+            if (!plain) { put(o, z); continue; }
+            *o++ = static_cast<uint8_t>(z.r << 1 | (z.rev ? 1 : 0));
+            put(o, z.contig);
+            put(o, z.d);
+            put(o, static_cast<uint16_t>(z.words));
+            put(o, static_cast<uint16_t>(z.lo - z.d));
+            put(o, static_cast<uint16_t>(z.hi - z.d));
+        }
+    }
+    void get(size_t id, Molecule& m) const {
+        const uint8_t* o = blocks_[at_[id] >> 32].get() + (at_[id] & 0xFFFFFFFFu);
+        const bool plain = *o++ != 0;
+        uint32_t n[3];
+        for (uint32_t& x : n) take(o, x);
+        for (int r = 0; r < 2; ++r) {
+            std::string &s = m.s[r], &q = m.q[r];
+            s.resize(n[r]);
+            q.resize(n[r]);
+            if (plain) for (size_t i = 0; i < n[r]; ++i, ++o) { s[i] = "ACGTN"[*o % 5]; q[i] = static_cast<char>(33 + *o / 5); }
+            else { std::memcpy(&s[0], o, n[r]); std::memcpy(&q[0], o + n[r], n[r]); o += 2 * size_t{n[r]}; }
+        }
+        m.at.resize(n[2]);
+        for (Place& z : m.at) {
+            if (!plain) { take(o, z); continue; }
+            uint16_t words, lo, hi;
+            z.r = static_cast<int8_t>(*o >> 1);
+            z.rev = *o++ & 1;
+            take(o, z.contig);
+            take(o, z.d);
+            take(o, words);
+            take(o, lo);
+            take(o, hi);
+            z.words = words;
+            z.lo = z.d + lo;
+            z.hi = z.d + hi;
+        }
+    }
+
+private:
+    static constexpr size_t kBlock = size_t{1} << 22;
+    template <class T> static void put(uint8_t*& o, const T& x) { std::memcpy(o, &x, sizeof(T)); o += sizeof(T); }
+    template <class T> static void take(const uint8_t*& o, T& x) { std::memcpy(&x, o, sizeof(T)); o += sizeof(T); }
+    static bool fits(const Molecule& m) {
+        for (int r = 0; r < 2; ++r) for (size_t i = 0; i < m.s[r].size(); ++i) if ((code(m.s[r][i]) < 0 && m.s[r][i] != 'N') || m.q[r][i] < 33 || m.q[r][i] > 83) return false;
+        const auto small = [](int x) { return x >= 0 && x <= UINT16_MAX; };
+        for (const Place& z : m.at) if (!small(z.words) || !small(z.lo - z.d) || !small(z.hi - z.d)) return false;
+        return true;
+    }
+    std::vector<std::unique_ptr<uint8_t[]>> blocks_;
+    std::vector<uint64_t> at_;       // block and place in it
+    size_t used_ = 0, room_ = 0;
 };
 struct Seeds {                       // where the two reads of a pair lie
     bool plain = false;              // both in one place, facing each other in one contig
@@ -149,6 +214,7 @@ struct Evidence {
     double expect = 0, expectReads = 0, fit = 0;
     double peekX = 0, peekY = 0;     // reads that pass an end by a few bases only
     std::string H, plain;            // the text around the join, see Join::junction and Join::plain
+    std::vector<size_t> unknown;     // see Join::unknown
     int xU = 0, yU = 0;              // where X alone ends in it, and where Y alone begins
     bool agree = false;              // the two ends themselves say every word of the junction
 };
@@ -162,7 +228,7 @@ ShortWords shortWords(const std::string& H) {
     return w;
 }
 struct Fixed {                       // a molecule with one mate fixed in a single-copy flank
-    const std::string *s, *q;        // that mate
+    std::string s, q;                // that mate
     std::string mt, mq;              // the other one, as it reads along the version
     bool rev, left;
     int d;                           // left flank: start of the fixed mate; right flank: from its start to the end of the version
@@ -182,28 +248,15 @@ private:
     int n = 0, threads = 1;
     long total = 0, readBases = 0;
     std::vector<std::string> C, R;                 // both strands
-    struct Entry { uint64_t h; uint32_t at; };     // at: position in all contigs << 1 | strand of the smaller word
-    std::vector<Entry> index;
-    std::vector<uint32_t> bucket;
-    std::vector<long> start;
+    WordPlaces index;
     const std::string& text(int o) const { return (o & 1) ? R[o >> 1] : C[o >> 1]; }
     int len(int o) const { return static_cast<int>(C[o >> 1].size()); }
+    std::vector<size_t> sizes() const { std::vector<size_t> v; for (const std::string& c : C) v.push_back(c.size()); return v; }
     static uint64_t mix(uint64_t x) {
         x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
         x ^= x >> 27; x *= 0x94d049bb133111ebull;
         return x ^ (x >> 31);
     }
-    int contigAt(long g) const { return static_cast<int>(std::upper_bound(start.begin(), start.end(), g) - start.begin()) - 1; }
-    std::pair<uint32_t, uint32_t> find(uint64_t a, uint64_t b) const {   // entries of a word or its reverse complement
-        const uint64_t h = mix(std::min(a, b));
-        uint32_t i = bucket[h >> 42];
-        const uint32_t e = bucket[(h >> 42) + 1];
-        while (i < e && index[i].h < h) ++i;
-        uint32_t j = i;
-        while (j < e && index[j].h == h) ++j;
-        return {i, j};
-    }
-    void buildIndex();
     void place(const std::string& s, int r, int step, std::vector<Place>& out) const;
 
     // ---- what the reads teach
@@ -212,7 +265,7 @@ private:
     std::vector<double> copies;                    // of every contig, by depth
     std::vector<long> inserts;
     std::vector<double> pdf, beyond;               // of the insert length; chance of this length or more
-    std::vector<Molecule> kept;                    // near a contig end
+    Molecules kept;                                // near a contig end
     std::vector<std::vector<int>> atEnd;           // by oriented contig: molecules near its end
     float good[64], bad[64];
     long contrarySeen = 0, contraryBad = 0;
@@ -224,7 +277,7 @@ private:
         return c == h ? good[k] : bad[k];
     }
     void cover(const std::vector<Place>& v, const std::string& s, int step);
-    void keep(Molecule&& m);
+    void keep(const Molecule& m);
     void sampleContrary(const Pair& p, const Place& z);
     void turn(const Place& z, const Molecule& f, int o, bool& rev, int& d) const {   // the placement as it reads along oriented contig o
         if (o & 1) { rev = !z.rev; d = len(o) - (z.d + static_cast<int>(f.s[z.r].size())); }
@@ -279,7 +332,11 @@ Solver::Solver(const std::vector<std::string>& contigs, Graph graph, int nThread
         depth.emplace_back(C[i].size() / 100 + 1, 0.f);
         over.emplace_back(C[i].size() / 1000 + 2, 0);
     }
-    buildIndex();
+    std::vector<std::string> plain;                // small letters are in no word here
+    for (int i = 0; i < n; ++i)
+        if (std::any_of(C[i].begin(), C[i].end(), [](char c) { return c >= 'a' && c <= 'z'; })) { plain = C; break; }
+    for (std::string& s : plain) for (char& c : s) if (c >= 'a' && c <= 'z') c = 'N';
+    index = WordPlaces(plain.empty() ? C : plain, kWord, threads);
     inserts.assign(kMaxInsert + 1, 0);
     atEnd.resize(2 * static_cast<size_t>(n));
     segmentCopies();
@@ -290,30 +347,16 @@ Solver::Solver(const std::vector<std::string>& contigs, Graph graph, int nThread
     }
 }
 
-void Solver::buildIndex() {
-    start.assign(static_cast<size_t>(n) + 1, 0);
-    for (int i = 0; i < n; ++i) start[i + 1] = start[i] + static_cast<long>(C[i].size());
-    index.reserve(static_cast<size_t>(total));
-    for (int i = 0; i < n; ++i)
-        words(C[i], kWord, 1, [&](int p, uint64_t a, uint64_t b) {
-            index.push_back({mix(std::min(a, b)), static_cast<uint32_t>((start[i] + p) << 1 | (b < a ? 1 : 0))});
-        });
-    ::steady::sort(index.begin(), index.end(), [](const Entry& a, const Entry& b) { return a.h < b.h || (a.h == b.h && a.at < b.at); });
-    bucket.assign((1u << 22) + 1, 0);
-    for (const Entry& e : index) ++bucket[(e.h >> 42) + 1];
-    for (size_t i = 1; i < bucket.size(); ++i) bucket[i] += bucket[i - 1];
-}
-
 void Solver::place(const std::string& s, int r, int step, std::vector<Place>& out) const {
     out.clear();
     const int L = static_cast<int>(s.size());
     words(s, kWord, step, [&](int p, uint64_t a, uint64_t b) {
-        auto e = find(a, b);
+        auto e = index.find(std::min(a, b));
         if (e.first == e.second || e.second - e.first > 12) return;
-        for (uint32_t i = e.first; i < e.second; ++i) {
-            const long g = index[i].at >> 1;
-            const int c = contigAt(g), pos = static_cast<int>(g - start[c]);
-            const bool rev = ((index[i].at & 1) != 0) != (b < a);
+        for (; e.first != e.second; ++e.first) {
+            const uint64_t at = *e.first;
+            const int c = static_cast<int>(at >> 33), pos = static_cast<int>((at >> 1) & 0xFFFFFFFFu);
+            const bool rev = ((at & 1) != 0) != (b < a);
             const int d = rev ? pos - (L - kWord - p) : pos - p;
             bool known = false;
             for (Place& z : out)
@@ -381,10 +424,10 @@ void Solver::add(const Pair& p, const Seeds& s) {
     m.at.reserve(a.size() + b.size());
     m.at.insert(m.at.end(), a.begin(), a.end());
     m.at.insert(m.at.end(), b.begin(), b.end());
-    keep(std::move(m));
+    keep(m);
 }
 
-void Solver::keep(Molecule&& m) {
+void Solver::keep(const Molecule& m) {
     const int id = static_cast<int>(kept.size());
     auto note = [&](int o) { std::vector<int>& v = atEnd[o]; if (v.empty() || v.back() != id) v.push_back(id); };
     for (const Place& z : m.at) {
@@ -392,7 +435,7 @@ void Solver::keep(Molecule&& m) {
         if (e > L - kMaxReach) note(2 * z.contig);
         if (z.d < kMaxReach) note(2 * z.contig + 1);
     }
-    kept.push_back(std::move(m));
+    kept.add(m);
 }
 
 // Every read counts once; where its words lie in several places (repeat) it is shared between them.
@@ -460,17 +503,15 @@ void Solver::landmarks() {
     std::unordered_multimap<uint64_t, int> first;             // first word of a contig, its first k bases are compared below
     for (int o = 0; o < 2 * n; ++o)
         if (len(o) >= k) words(text(o).substr(0, kWord), kWord, 1, [&](int, uint64_t a, uint64_t) { first.insert({a, o}); });
-    for (int g = 0; g < 2 * m; ++g) {
-        const std::string& S = segment(g);
+    parallel(startsAt.size(), threads, [&](size_t g) {
+        const std::string& S = segment(static_cast<int>(g));
         words(S, kWord, 1, [&](int p, uint64_t a, uint64_t) {
             auto range = first.equal_range(a);
             for (auto it = range.first; it != range.second; ++it)
-                if (p + k <= static_cast<int>(S.size()) && S.compare(p, k, text(it->second), 0, k) == 0) {
-                    startsAt[g].push_back({it->second, p});
-                    begin[it->second] = {g, p};
-                }
+                if (p + k <= static_cast<int>(S.size()) && S.compare(p, k, text(it->second), 0, k) == 0) startsAt[g].push_back({it->second, p});
         });
-    }
+    });
+    for (int g = 0; g < 2 * m; ++g) for (const auto& t : startsAt[g]) begin[t.first] = {g, t.second};
     for (int x = 0; x < 2 * n; ++x) {
         const auto b = begin[x ^ 1];
         dead[x] = b.first < 0 || G.out[b.first ^ 1].empty();
@@ -479,49 +520,48 @@ void Solver::landmarks() {
     // Repeated words: twice in the contigs, or in a segment that stands in several places.
     std::vector<char> many(index.size(), 0);
     double twins = 0;                                         // pairs of places of this genome that share a word
-    for (size_t i = 0; i < index.size();) {
-        size_t j = i;
-        while (j < index.size() && index[j].h == index[i].h) ++j;
+    index.eachWord([&](size_t i, size_t j) {
         const double c = static_cast<double>(j - i);
-        if (c > 1) {
-            twins += c * (c - 1) / 2;
-            std::fill(many.begin() + static_cast<long>(i), many.begin() + static_cast<long>(j), 1);
-        }
-        i = j;
-    }
+        if (c < 2) return;
+        twins += c * (c - 1) / 2;
+        std::fill(many.begin() + static_cast<long>(i), many.begin() + static_cast<long>(j), 1);
+    });
     segTaken.assign(m, 0);
     segScrap.assign(m, 0);
-    for (int g = 0; g < m; ++g) {
-        std::vector<std::pair<uint32_t, uint32_t>> hits;
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> repeated(m);   // where the words of a segment stand that is in several places
+    parallel(static_cast<size_t>(m), threads, [&](size_t g) {
         std::map<std::tuple<int, bool, long>, int> line;      // words of the segment by the diagonal they lie on
         const int nw = static_cast<int>(G.seq[g].size()) - kWord + 1;
         words(G.seq[g], kWord, 1, [&](int p, uint64_t a, uint64_t b) {
-            const auto e = find(a, b);
-            if (e.second > e.first) hits.push_back(e);
-            for (uint32_t q = e.first; q < e.second && e.second - e.first <= 8; ++q) {
-                const bool rev = ((index[q].at & 1) != 0) != (b < a);
-                const long at = index[q].at >> 1;
-                ++line[{contigAt(at), rev, rev ? at + p : at - p}];
+            auto e = index.find(std::min(a, b));
+            if (segMany[g] && e.first != e.second) repeated[g].push_back({static_cast<uint32_t>(e.first.index()), static_cast<uint32_t>(e.second.index())});
+            if (e.second - e.first > 8) return;
+            for (; e.first != e.second; ++e.first) {
+                const bool rev = ((*e.first & 1) != 0) != (b < a);
+                const long at = static_cast<long>((*e.first >> 1) & 0xFFFFFFFFu);
+                ++line[{static_cast<int>(*e.first >> 33), rev, rev ? at + p : at - p}];
             }
         });
         int whole = 0, holder = 0;
         for (const auto& l : line) if (l.second > whole) { whole = l.second; holder = std::get<0>(l.first); }
         segTaken[g] = !segMany[g] && whole * 10 >= nw * 9 && whole >= nw - k;
         segScrap[g] = segTaken[g] && len(2 * holder) <= kMaxReach;   // its place is not known yet
-        if (segMany[g]) for (const auto& t : hits) std::fill(many.begin() + t.first, many.begin() + t.second, 1);
-    }
+    });
+    for (const auto& r : repeated) for (const auto& t : r) std::fill(many.begin() + t.first, many.begin() + t.second, 1);
     std::vector<std::vector<char>> wordMany(n);
     for (int i = 0; i < n; ++i) wordMany[i].assign(C[i].size(), 0);
-    for (size_t q = 0; q < index.size(); ++q)
-        if (many[q]) {
-            const long g = index[q].at >> 1;
-            const int c = contigAt(g);
-            wordMany[c][g - start[c]] = 1;
-        }
+    constexpr size_t kBlock = 1 << 16;
+    parallel((index.size() + kBlock - 1) / kBlock, threads, [&](size_t block) {   // every entry has a base of its own
+        for (size_t q = block * kBlock; q < std::min(index.size(), (block + 1) * kBlock); ++q)
+            if (many[q]) {
+                const uint64_t at = *index.at(q);
+                wordMany[at >> 33][(at >> 1) & 0xFFFFFFFFu] = 1;
+            }
+    });
     single.resize(n);
     repeatContig.assign(n, 0);
-    for (int i = 0; i < n; ++i) {
-        const int L = len(2 * i);
+    parallel(static_cast<size_t>(n), threads, [&](size_t i) {
+        const int L = len(2 * static_cast<int>(i));
         const std::vector<char>& w = wordMany[i];
         std::vector<char>& u = single[i];
         u.assign(L, 1);
@@ -529,7 +569,7 @@ void Solver::landmarks() {
         for (int p = 0; p < L; ++p)
             if (all || (p + kWord <= L && w[p]) || (p - kWord + 1 >= 0 && w[p - kWord + 1])) u[p] = 0;
         repeatContig[i] = std::count(u.begin(), u.end(), 1) < 40;
-    }
+    });
     for (int i = 0; i < n; ++i)
         if (copies[i] > 1.5) {
             const double c = std::round(copies[i]);
@@ -537,21 +577,33 @@ void Solver::landmarks() {
         }
     rate.twin = std::max(1.0, twins);
     std::vector<uint64_t> w;                                  // the same for words of 20
-    w.reserve(static_cast<size_t>(total));
-    for (const std::string& c : C) words(c, 20, 1, [&](int, uint64_t a, uint64_t b) { w.push_back(std::min(a, b)); });
-    ::steady::sort(w.begin(), w.end());
+    const std::vector<size_t> part = inParts(sizes(), threads, w, [&](size_t i, auto emit) {
+        words(C[i], 20, 1, [&](int, uint64_t a, uint64_t b) { emit(std::min(a, b)); });
+    }, [](uint64_t x) { return mix(x) >> 56; }, std::less<>());
+    std::vector<double> same(part.size() - 1, 0);             // whole numbers: their sum is the same in any order
+    parallel(same.size(), threads, [&](size_t p) {
+        for (size_t i = part[p]; i < part[p + 1];) {
+            size_t j = i;
+            while (j < part[p + 1] && w[j] == w[i]) ++j;
+            const double c = static_cast<double>(j - i);
+            same[p] += c * (c - 1) / 2;
+            i = j;
+        }
+    });
     double D = 0;
-    for (size_t i = 0; i < w.size();) {
-        size_t j = i;
-        while (j < w.size() && w[j] == w[i]) ++j;
-        const double c = static_cast<double>(j - i);
-        D += c * (c - 1) / 2;
-        i = j;
-    }
+    for (const double x : same) D += x;
     rate.twinShort = std::max(D, rate.twin);
 }
 
 // ---- candidates --------------------------------------------------------------------------------------------
+
+// fn(i, what it finds) for i in [0, n) on all threads; the finds in the order of i.
+template <class Fn>
+void gather(size_t n, int threads, std::vector<Candidate>& out, Fn fn) {
+    std::vector<std::vector<Candidate>> part(n);
+    parallel(n, threads, [&](size_t i) { fn(static_cast<int>(i), part[i]); });
+    for (std::vector<Candidate>& p : part) out.insert(out.end(), std::make_move_iterator(p.begin()), std::make_move_iterator(p.end()));
+}
 
 std::vector<Candidate> Solver::candidates() const {
     std::vector<Candidate> v;
@@ -571,17 +623,20 @@ std::vector<Candidate> Solver::candidates() const {
 void Solver::fromReads(std::vector<Candidate>& out) const {
     constexpr int W = 12;
     const int span = std::min(400, rate.reach);
-    std::unordered_multimap<uint32_t, std::pair<int, int>> heads;
-    for (int o = 0; o < 2 * n; ++o)
-        words(text(o).substr(0, span), W, 1, [&](int p, uint64_t a, uint64_t) { heads.insert({static_cast<uint32_t>(a), {o, p}}); });
-    std::set<std::tuple<int, int, int>> have;
-    auto vote = [&](int x, int y, int gap, const std::string& mid) {
-        if (gap < -span || gap > 400) return;
-        const bool other = std::make_pair(y ^ 1, x ^ 1) < std::make_pair(x, y);   // every join is seen from both strands
-        if (other) { std::swap(x, y); x ^= 1; y ^= 1; }
-        if (have.insert({x, y, gap}).second) out.push_back({x, y, gap, other ? turned(mid) : mid, Road::Read});
-    };
-    for (const Molecule& f : kept)
+    // The words of the contig starts: word w stands at the places (contig, position) heads[at[w]] .. heads[at[w + 1]].
+    std::vector<std::pair<int, int>> heads;
+    std::vector<uint32_t> at((size_t{1} << (2 * W)) + 2, 0);
+    for (int o = 0; o < 2 * n; ++o) words(text(o).substr(0, span), W, 1, [&](int, uint64_t a, uint64_t) { ++at[a + 2]; });
+    for (size_t w = 2; w < at.size(); ++w) at[w] += at[w - 1];
+    heads.resize(at.back());
+    for (int o = 0; o < 2 * n; ++o) words(text(o).substr(0, span), W, 1, [&](int p, uint64_t a, uint64_t) { heads[at[a + 1]++] = {o, p}; });
+    auto look = [&](const Molecule& f, std::vector<Candidate>& found) {
+        auto vote = [&](int x, int y, int gap, const std::string& mid) {
+            if (gap < -span || gap > 400) return;
+            const bool other = std::make_pair(y ^ 1, x ^ 1) < std::make_pair(x, y);   // every join is seen from both strands
+            if (other) { std::swap(x, y); x ^= 1; y ^= 1; }
+            found.push_back({x, y, gap, other ? turned(mid) : mid, Road::Read});
+        };
         for (int r = 0; r < 2; ++r) {
             std::set<std::tuple<int, int, int>> mine;
             for (int flip = 0; flip < 2; ++flip) {
@@ -618,9 +673,8 @@ void Solver::fromReads(std::vector<Candidate>& out) const {
                     const int from = std::max(0, endAt - 60);
                     words(s.substr(from), W, 1, [&](int p, uint64_t w, uint64_t) {
                         const int rp = p + from;
-                        auto range = heads.equal_range(static_cast<uint32_t>(w));
-                        for (auto it = range.first; it != range.second; ++it) {
-                            const int y = it->second.first, startAt = rp - it->second.second;
+                        for (uint32_t h = at[w]; h < at[w + 1]; ++h) {
+                            const int y = heads[h].first, startAt = rp - heads[h].second;
                             if (startAt > L - W || startAt < 8 - span) continue;
                             const int gap = startAt - endAt;
                             if (mine.count({a.o, y, gap})) continue;
@@ -636,23 +690,35 @@ void Solver::fromReads(std::vector<Candidate>& out) const {
                 }
             }
         }
-    for (int x = 0; x < 2 * n; ++x) {
+    };
+    // Of several molecules that propose the same the first one gives the text.
+    std::set<std::tuple<int, int, int>> have;
+    constexpr size_t kPart = 256, kWave = 1 << 18;
+    for (size_t first = 0; first < kept.size(); first += kWave) {
+        const size_t end = std::min(kept.size(), first + kWave);
+        std::vector<Candidate> found;
+        gather((end - first + kPart - 1) / kPart, threads, found, [&](int part, std::vector<Candidate>& v) {
+            Molecule f;
+            for (size_t i = first + static_cast<size_t>(part) * kPart; i < std::min(end, first + static_cast<size_t>(part + 1) * kPart); ++i) { kept.get(i, f); look(f, v); }
+        });
+        for (Candidate& c : found) if (have.insert({c.x, c.y, c.gap}).second) out.push_back(std::move(c));
+    }
+    gather(2 * static_cast<size_t>(n), threads, out, [&](int x, std::vector<Candidate>& v) {
         const std::string& X = text(x);
         const int lx = len(x), t0 = std::max(0, lx - span);
         std::set<std::pair<int, int>> done;
         words(X.substr(t0), W, 1, [&](int p, uint64_t w, uint64_t) {
-            auto range = heads.equal_range(static_cast<uint32_t>(w));
-            for (auto it = range.first; it != range.second; ++it) {
-                const int y = it->second.first, ov = lx - (t0 + p - it->second.second);
+            for (uint32_t h = at[w]; h < at[w + 1]; ++h) {
+                const int y = heads[h].first, ov = lx - (t0 + p - heads[h].second);
                 if (y == x || y == (x ^ 1) || ov < 16 || ov > span || ov >= len(y) || ov >= lx ||
                     std::make_pair(y ^ 1, x ^ 1) < std::make_pair(x, y) || !done.insert({y, ov}).second) continue;
                 const std::string& Y = text(y);
                 int differ = 0;
                 for (int i = 0; i < ov; ++i) differ += X[lx - ov + i] != Y[i];
-                if (differ * 12 <= ov) out.push_back({x, y, -ov, "", Road::Overlap});
+                if (differ * 12 <= ov) v.push_back({x, y, -ov, "", Road::Overlap});
             }
         });
-    }
+    });
 }
 
 // Every road through the graph from the end of one contig to the start of another.
@@ -660,10 +726,10 @@ void Solver::fromGraph(std::vector<Candidate>& out) const {
     if (G.seq.empty()) return;
     const int ov = G.overlap, k = ov + 1;
     const size_t enough = static_cast<size_t>(rate.reach) + 1;      // no longer gap is a candidate
-    for (int x = 0; x < 2 * n; ++x) {
-        if (repeatContig[x >> 1]) continue;
+    gather(2 * static_cast<size_t>(n), threads, out, [&](int x, std::vector<Candidate>& v) {
+        if (repeatContig[x >> 1]) return;
         const auto b = begin[x ^ 1];
-        if (b.first < 0) continue;
+        if (b.first < 0) return;
         const int g0 = b.first ^ 1, e0 = static_cast<int>(segment(g0).size()) - b.second;   // x ends at e0 of g0
         struct Step { int g; std::string walk; int at; bool scrap; };   // walk: bases after the end of x; at: start of g, from there
         std::vector<Step> todo{{g0, segment(g0).substr(e0, enough), -e0, false}};
@@ -678,7 +744,7 @@ void Solver::fromGraph(std::vector<Candidate>& out) const {
                 if (gap > rate.reach || std::make_pair(y ^ 1, x ^ 1) < std::make_pair(x, y)) continue;
                 if (gap < 0 && -gap >= std::min(len(x), len(y))) continue;
                 if (gap > static_cast<int>(u.walk.size())) continue;
-                out.push_back({x, y, gap, gap > 0 ? u.walk.substr(0, gap) : std::string(), u.scrap ? Road::Scrap : Road::Graph});
+                v.push_back({x, y, gap, gap > 0 ? u.walk.substr(0, gap) : std::string(), u.scrap ? Road::Scrap : Road::Graph});
             }
             const bool first = u.at == -e0;
             // A single-copy piece that already has its place cannot be walked through again.
@@ -688,7 +754,7 @@ void Solver::fromGraph(std::vector<Candidate>& out) const {
             for (int w : G.out[u.g])
                 todo.push_back({w, u.walk + segment(w).substr(std::min<size_t>(ov, segment(w).size()), enough - u.walk.size()), at, u.scrap || (!first && segScrap[u.g >> 1])});
         }
-    }
+    });
 }
 
 // ---- one candidate: what do the molecules of both ends say? ------------------------------------------------
@@ -745,10 +811,11 @@ Evidence Solver::judge(const Candidate& c) const {
         return p;
     };
     // First round: the bases the two ends disagree on, and those between them, are settled. Second: the molecules are counted.
+    Molecule f;
     for (int round = (cols.empty() && c.gap <= 0) ? 1 : 0; round < 2; ++round) {
         std::set<std::pair<int, int>> seen;
         for (const int id : ids) {
-            const Molecule& f = kept[id];
+            kept.get(static_cast<size_t>(id), f);
             Put best[2] = {};
             bool have[2] = {false, false};
             std::vector<Put> all[2];
@@ -896,6 +963,7 @@ Evidence Solver::judge(const Candidate& c) const {
                 else {
                     ++v.unsure;
                     if (c.road != Road::Graph) {
+                        if (v.plain[xEnd + g] == 'N' && *std::min_element(m.begin(), m.end()) == m[b]) v.unknown.push_back(static_cast<size_t>(xEnd + g));      // no read shows any
                         if (m[b] > second || v.plain[xEnd + g] == 'N') v.plain[xEnd + g] = "ACGT"[b];
                         H[xEnd + g] = 'N';
                     }
@@ -955,7 +1023,7 @@ double Solver::firm(const Molecule& f, const Place& z, int from, int to) const {
 
 Sight Solver::see(const Fixed& m, const std::string& H, const ShortWords& w, std::vector<int>* where) const {
     Sight o;
-    const std::string &s = *m.s, &q = *m.q;
+    const std::string &s = m.s, &q = m.q;
     const int hl = static_cast<int>(H.size()), ls = static_cast<int>(s.size()), lm = static_cast<int>(m.mt.size());
     const int x = m.left ? m.d : hl - m.d;
     double t = 0;
@@ -999,8 +1067,9 @@ std::vector<Fixed> Solver::witnesses(int x, int y, int deep, int tx, int ty) con
     std::set_union(A.begin(), A.end(), B.begin(), B.end(), std::back_inserter(ids));
     std::vector<Fixed> M;
     std::set<std::pair<int, std::string>> seen;
+    Molecule f;
     for (const int id : ids) {
-        const Molecule& f = kept[id];
+        kept.get(static_cast<size_t>(id), f);
         std::vector<double> whole;                            // what the mate weighs in each of its places
         for (const Place& z : f.at) whole.push_back(weightAt(f, z));
         bool done = false;
@@ -1020,7 +1089,7 @@ std::vector<Fixed> Solver::witnesses(int x, int y, int deep, int tx, int ty) con
                 bool here = true;
                 for (size_t q = 0; q < f.at.size() && here; ++q) here = q == p || f.at[q].r != r || whole[q] <= whole[p] - kSide;
                 if (!here) continue;
-                Fixed m{&f.s[r], &f.q[r], rev ? f.s[1 - r] : turned(f.s[1 - r]), f.q[1 - r], rev, side == 0, side ? ty - d : d - (lx - tx)};
+                Fixed m{f.s[r], f.q[r], rev ? f.s[1 - r] : turned(f.s[1 - r]), f.q[1 - r], rev, side == 0, side ? ty - d : d - (lx - tx)};
                 if (!rev) std::reverse(m.mq.begin(), m.mq.end());
                 const std::string tip = side ? m.mt.substr(0, 16) : m.mt.substr(m.mt.size() - std::min<size_t>(16, m.mt.size()));
                 if (seen.insert({m.d * 2 + side, tip}).second) M.push_back(std::move(m));
@@ -1057,7 +1126,7 @@ std::vector<double> Solver::fits(const std::vector<Fixed>& M, const std::vector<
             double p = foreign;
             for (const auto& z : now[i].at) p += z[1] * std::pow(10.0, z[0] - top);
             if (!m.left && last >= 0) {                       // given that its mate was not found in the left flank
-                const int reach = static_cast<int>(H[i].size()) - m.d + static_cast<int>(m.s->size()) - last;
+                const int reach = static_cast<int>(H[i].size()) - m.d + static_cast<int>(m.s.size()) - last;
                 p /= 1 - 0.998 * (reach <= 0 ? 1.0 : reach < static_cast<int>(beyond.size()) ? beyond[reach] : 0.0);
             }
             sum[i] += now[i].own + std::log10(p);
@@ -1142,7 +1211,7 @@ void Solver::prove(Row& r) const {
     };
     for (const Fixed& m : M) {
         const int at = m.left ? m.d : hl - m.d;
-        spelled(m.rev ? turned(*m.s) : *m.s, at);
+        spelled(m.rev ? turned(m.s) : m.s, at);
         const Sight o = see(m, H, w);
         double top = -1e9, all = 0, best = 0;
         for (const auto& z : o.at) top = std::max(top, z[0]);
@@ -1197,7 +1266,7 @@ void Solver::prove(Row& r) const {
     // our text to one place and go on at another. Two molecules that make the same jump propose the version that has it.
     std::map<std::pair<int, int>, int> jumps;                 // where the text is left, by how much it is resumed earlier
     for (const Fixed& m : M)
-        for (const std::string& s : {m.rev ? turned(*m.s) : *m.s, m.mt}) {
+        for (const std::string& s : {m.rev ? turned(m.s) : m.s, m.mt}) {
             const int L = static_cast<int>(s.size());
             std::map<int, int> lines;
             words(s, kShort, 1, [&](int i, uint64_t q, uint64_t) {
@@ -1250,8 +1319,9 @@ std::vector<int> Solver::bridges(int x, int y) const {
     std::vector<int> ids, parts;
     std::set_intersection(A.begin(), A.end(), B.begin(), B.end(), std::back_inserter(ids));
     std::set<std::pair<int, int>> seen;                       // copies of a molecule count once
+    Molecule f;
     for (const int id : ids) {
-        const Molecule& f = kept[id];
+        kept.get(static_cast<size_t>(id), f);
         std::vector<double> whole;
         for (const Place& z : f.at) whole.push_back(weightAt(f, z));
         auto fixed = [&](size_t p) {
@@ -1342,6 +1412,12 @@ bool Solver::settle(std::vector<Row>& v, Row& best) const {
     if (best.c.road == Road::Scrap) best.lengthOdds = -1;     // the road with a scrap in it fits best: not this join, not this length
     return true;
 }
+
+// TESSERACT_BARE_OVERLAP_OPEN: two ends that only share letters stay open. Their odds count one observation twice: the shared letters, and a pair that
+// crosses, weighed against the rate at which a pair crosses between two ends drawn at random (falsePair, 1.3e-7). Ends that share letters are no random
+// ends but relatives, the same stretch of two strains, and the pairs of one fit the other: on a sample of 128 genomes 61 % of the false neighbours that
+// share 20 letters have such a pair. The odds said 100 to 1 and more, the truth was 94 right to 11 wrong.
+bool bareOverlapOpen() { return env::on("TESSERACT_BARE_OVERLAP_OPEN", false); }
 
 // Odds of each candidate when every contig end has at most one neighbour: exact sum over all pairings, group by group.
 std::vector<double> Solver::matching(const std::vector<Row>& v, const std::vector<double>& w, const std::vector<double>& freeW) const {
@@ -1594,6 +1670,7 @@ std::vector<Join> Solver::solve(const std::vector<char>& finished, const std::ve
     // ---- all candidates together, against "none of them" and against "both are real"
     const std::vector<double> post = matching(pick, weight, freeW);
     std::vector<Join> J;
+    std::vector<size_t> onlyNeighbour;
     for (size_t i = 0; i < pick.size(); ++i) {
         const Row& r = pick[i];
         double odds = post[i];
@@ -1625,6 +1702,7 @@ std::vector<Join> Solver::solve(const std::vector<char>& finished, const std::ve
         j.lengthOdds = std::pow(10.0, std::min(300.0, r.lengthOdds));
         j.junction = r.e.H;
         j.plain = r.e.plain;
+        j.unknown = r.e.unknown;
         j.cut = r.e.xU;
         j.proof = r.proof;
         j.copyX = copies[r.c.x >> 1];
@@ -1647,14 +1725,29 @@ std::vector<Join> Solver::solve(const std::vector<char>& finished, const std::ve
                  : !walked ? "no molecule across"
                  : !words ? "words no read spells"
                  : !copies ? "number of copies" : "";
-        // Only the neighbour is proven: a scaffold may say so, if molecules cross and tell how far it is.
-        if (!j.made() && j.odds >= kLossRatio && (j.x >> 1) != (j.y >> 1) && !isFinished(j.x) && !isFinished(j.y) && !foreign[j.x >> 1] && !foreign[j.y >> 1]) {
-            const std::vector<int> parts = bridges(j.x, j.y);
-            j.bridges = static_cast<int>(parts.size());
-            j.link = j.reads > 0 || j.bridges > 0;
-            j.distance = j.reads > 0 ? j.gap : j.link ? distance(j.x, j.y, parts, j.gap) : 0;
-        }
         J.push_back(std::move(j));
+        if (!J[i].made() && J[i].odds >= kLossRatio && (J[i].x >> 1) != (J[i].y >> 1) && !isFinished(J[i].x) && !isFinished(J[i].y) &&
+            !foreign[J[i].x >> 1] && !foreign[J[i].y >> 1]) onlyNeighbour.push_back(i);
+    }
+    // Only the neighbour is proven: a scaffold may say so, if molecules cross and tell how far it is.
+    parallel(onlyNeighbour.size(), threads, [&](size_t i) {
+        Join& j = J[onlyNeighbour[i]];
+        const std::vector<int> parts = bridges(j.x, j.y);
+        j.bridges = static_cast<int>(parts.size());
+        j.link = j.reads > 0 || j.bridges > 0;
+        j.distance = j.reads > 0 ? j.gap : j.link ? distance(j.x, j.y, parts, j.gap) : 0;
+    });
+    if (bareOverlapOpen()) {
+        size_t left = 0;
+        for (Join& j : J) {
+            if (j.road != Road::Overlap) continue;
+            j.bare = true;
+            if (!j.made() && !j.link) continue;
+            j.open = "a bare overlap";
+            j.link = false;
+            ++left;
+        }
+        fired::add(fired::BareOverlapOpen, left);
     }
     return J;
 }
@@ -1688,7 +1781,7 @@ Answer solve(const std::vector<std::string>& contigs, const std::vector<char>& f
             return k;
         };
         for (size_t k = fill(now); k > 0;) {
-            std::future<size_t> ahead = std::async(std::launch::async, [&] { return k == kBlock ? fill(next) : size_t{0}; });
+            std::future<size_t> ahead = std::async(std::launch::async | std::launch::deferred, [&] { return k == kBlock ? fill(next) : size_t{0}; });
             parallel((k + 255) / 256, threads, [&](size_t b) {
                 for (size_t i = b * 256; i < std::min(k, (b + 1) * 256); ++i) seeds[i] = z.seed(now[i]);
             });
@@ -1757,6 +1850,84 @@ private:
     std::string head_, plus_;
 };
 
+// The pairs of a library that is held in memory, in their order: a few threads unpack the blocks that come next, whoever asks only takes them.
+class HeldAhead {
+public:
+    explicit HeldAhead(std::shared_ptr<const certainty::HeldPairs> from)
+        : from_(std::move(from)), blocks_((from_->pairs() + kBlock - 1) / kBlock), slot_(2 * kThreads) {
+        for (size_t t = 0; t < kThreads; ++t) try { thread_.emplace_back([this] { run(); }); } catch (const std::system_error&) { break; }
+    }
+    ~HeldAhead() {
+        { std::lock_guard<std::mutex> l(m_); stop_ = true; }
+        turn_.notify_all();
+        for (std::thread& t : thread_) t.join();
+    }
+    HeldAhead(const HeldAhead&) = delete;
+    HeldAhead& operator=(const HeldAhead&) = delete;
+    bool next(Pair& p) {
+        for (; now_ < blocks_; leave()) {
+            Slot& s = slot_[now_ % slot_.size()];
+            if (!open_) {
+                if (thread_.empty()) fill(s, now_);
+                else { std::unique_lock<std::mutex> l(m_); turn_.wait(l, [&] { return s.full; }); }
+                if (s.error) std::rethrow_exception(s.error);
+                open_ = true;
+                at_ = 0;
+            }
+            if (at_ == s.n) continue;
+            Pair& from = s.pairs[at_++];
+            for (int m = 0; m < 2; ++m) { p.seq[m].swap(from.seq[m]); p.qual[m].swap(from.qual[m]); }
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static constexpr size_t kBlock = certainty::HeldPairs::kBlock, kThreads = 3;
+    struct Slot { std::vector<Pair> pairs; size_t n = 0; bool full = false; std::exception_ptr error; };
+    void leave() {
+        open_ = false;
+        { std::lock_guard<std::mutex> l(m_); slot_[now_ % slot_.size()].full = false; ++now_; }
+        turn_.notify_all();
+    }
+    void fill(Slot& s, size_t block) const {
+        try {
+            s.n = std::min(kBlock, from_->pairs() - block * kBlock);
+            s.pairs.resize(kBlock);
+            size_t i = 0;
+            from_->each(block, s.n, [&](size_t m, const char* text, size_t n) {
+                Pair& p = s.pairs[i];
+                p.seq[m].assign(text, n);
+                p.qual[m].assign(text + n + 1, n);
+                i += m;
+            });
+        } catch (...) { s.error = std::current_exception(); }
+    }
+    void run() {
+        for (;;) {
+            size_t block;
+            {
+                std::unique_lock<std::mutex> l(m_);
+                turn_.wait(l, [&] { return stop_ || begun_ == blocks_ || begun_ < now_ + slot_.size(); });
+                if (stop_ || begun_ == blocks_) return;
+                block = begun_++;
+            }
+            Slot& s = slot_[block % slot_.size()];
+            fill(s, block);
+            { std::lock_guard<std::mutex> l(m_); s.full = true; }
+            turn_.notify_all();
+        }
+    }
+    const std::shared_ptr<const certainty::HeldPairs> from_;
+    const size_t blocks_;
+    std::vector<Slot> slot_;              // block b is unpacked into slot b % slots, when the one before it there has been read
+    size_t now_ = 0, begun_ = 0, at_ = 0; // the block that is read, the next one to unpack; the next pair of the one that is read
+    bool open_ = false, stop_ = false;
+    std::mutex m_;
+    std::condition_variable turn_;
+    std::vector<std::thread> thread_;
+};
+
 // The pairs of all libraries, one after the other. Single reads have no part in this.
 class PairFiles {
 public:
@@ -1765,11 +1936,16 @@ public:
     }
     bool any() const { return !libs_.empty(); }
     bool next(Pair& p) {
-        for (; at_ < libs_.size(); ++at_, a_.reset(), b_.reset()) {
+        for (; at_ < libs_.size(); ++at_, a_.reset(), b_.reset(), held_.reset()) {
             const certainty::Library& l = libs_[at_];
+            if (l.held) {
+                if (!held_) held_.reset(new HeldAhead(l.held));
+                if (held_->next(p)) return true;
+                continue;
+            }
             if (!a_) {
-                a_.reset(new ReadFile(l.r1));
-                if (!l.interleaved) b_.reset(new ReadFile(l.r2));
+                a_.reset(new ReadAhead<ReadFile>(l.r1));
+                if (!l.interleaved) b_.reset(new ReadAhead<ReadFile>(l.r2));
                 if (!a_->open() || (b_ && !b_->open())) { bad = true; continue; }
             }
             if (a_->next(p.seq[0], p.qual[0]) && (b_ ? *b_ : *a_).next(p.seq[1], p.qual[1])) return true;
@@ -1782,7 +1958,8 @@ public:
 private:
     std::vector<certainty::Library> libs_;
     size_t at_ = 0;
-    std::unique_ptr<ReadFile> a_, b_;
+    std::unique_ptr<ReadAhead<ReadFile>> a_, b_;
+    std::unique_ptr<HeldAhead> held_;
 };
 
 }  // namespace
@@ -1886,6 +2063,19 @@ std::string withGroup(const std::string& tag, size_t group) {
     return e == head.size() ? tag : head + std::to_string(group) + tag.substr(e);
 }
 
+std::vector<size_t> fileOrder(const std::vector<EmitPiece>& pieces, const std::vector<size_t>& blocks, const std::vector<int>& phases, p2::RecordStageResult* stage) {
+    std::vector<size_t> live, rank(pieces.size(), 0);
+    for (size_t i = 0; i < pieces.size(); ++i) if (!pieces[i].drop) live.push_back(i);
+    const auto key = [&](size_t i) {
+        const size_t s = pieces[i].scaffold;
+        return std::make_tuple(blocks[s], phases[s], phases[s] == 0 ? 0 : SIZE_MAX - pieces[i].length(), i);
+    };
+    ::steady::sort(live.begin(), live.end(), [&](size_t a, size_t b) { return key(a) < key(b); });
+    for (size_t j = 0; j < live.size(); ++j) rank[live[j]] = j;
+    if (stage) ::steady::sort(stage->rows.begin(), stage->rows.end(), [&](const p2::RecordRow& a, const p2::RecordRow& b) { return rank[a.piece] < rank[b.piece]; });
+    return live;
+}
+
 Applied apply(const std::vector<Join>& joins, Records& r) {
     Applied out;
     std::vector<EmitPiece>& P = *r.pieces;
@@ -1924,7 +2114,15 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
     for (int i = 0; i < n; ++i) if (!used[i]) walkFrom(2 * i);
 
     // ---- links: the neighbour is proven, the bases between are not. A scaffold says so with N, if both ends are free.
-    struct Tie { int x, y; size_t length; bool first; };
+    struct Tie { int x, y; size_t length; bool first; GapNote note; };
+    const auto noteOf = [](const Join& j) {
+        GapNote n = j.apart;
+        if (n.measured) return n;
+        n.measured = true;
+        n.estimate = j.distance;
+        n.kind = j.distance >= 1 ? GapNote::Length::Estimated : GapNote::Length::Unknown;
+        return n;
+    };
     std::vector<Tie> ties;
     std::vector<char> gone(P.size(), 0);                      // gaps (behind piece i) that a link with `first` puts aside
     {
@@ -1947,7 +2145,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
             if (taken[j.x] || taken[j.y ^ 1] || top(live[j.x >> 1]) == top(live[j.y >> 1]) || unwritten(j.x) || unwritten(j.y ^ 1)) { ++out.linksLeft; continue; }
             held[top(live[j.x >> 1])] = top(live[j.y >> 1]);
             taken[j.x] = taken[j.y ^ 1] = 1;
-            ties.push_back({j.x, j.y, static_cast<size_t>(std::max(1, j.distance)), true});
+            ties.push_back({j.x, j.y, static_cast<size_t>(std::max(1, j.distance)), true, noteOf(j)});
             out.linked.push_back(k);
         }
         if (!ties.empty())
@@ -1963,7 +2161,11 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
                 }
                 gone[i] = 1;
                 bool same = false;
-                for (const Tie& t : ties) same |= (t.x == a && t.y == b) || (t.x == b + 1 && t.y == a + 1);
+                for (Tie& t : ties)
+                    if ((t.x == a && t.y == b) || (t.x == b + 1 && t.y == a + 1)) {
+                        same = true;
+                        for (const GapNote& g : P[i + 1].gap) if (g.repeat >= 0) { t.note.repeat = g.repeat; t.note.copies = g.copies; }   // it is still between them
+                    }
                 ++(same ? out.renewed : out.displaced);
             }
         for (size_t i = 0; i + 1 < P.size(); ++i) {           // a gap of a scaffold is a claim already
@@ -1982,7 +2184,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
             if (taken[j.x] || taken[j.y ^ 1] || top(live[j.x >> 1]) == top(live[j.y >> 1])) { ++out.linksLeft; continue; }
             held[top(live[j.x >> 1])] = top(live[j.y >> 1]);
             taken[j.x] = taken[j.y ^ 1] = 1;
-            ties.push_back({j.x, j.y, static_cast<size_t>(std::max(1, j.distance)), false});
+            ties.push_back({j.x, j.y, static_cast<size_t>(std::max(1, j.distance)), false, noteOf(j)});
             out.linked.push_back(k);
         }
         out.links = ties.size();
@@ -2001,6 +2203,15 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
         for (size_t i = 0; i < named.size(); ++i) named[i].name = std::to_string(i);
         AgpGfaStats ignored;
         for (GfaPath& w : contigPathsV2(*r.scaffolds, paths, *r.graph, named, ignored)) P[std::stoul(w.name)].walk = std::move(w.oriented);
+        for (Tie& t : ties) {                                 // the repeat that parts the two, as in resolve.cpp
+            const auto walkOf = [&](int o) { const std::vector<uint64_t>& w = P[live[o >> 1]].walk; return (o & 1) ? turnedWalk(w) : w; };
+            const std::vector<uint64_t> x = walkOf(t.x), y = walkOf(t.y);
+            if (t.note.repeat >= 0 || x.empty() || y.empty()) continue;
+            const double slack = 3.0 * t.note.spread + 20.0;
+            const RepeatBetween f = repeatBetween(*r.graph, x.back(), y.front(), t.note.estimate - slack, t.note.estimate + slack);
+            t.note.repeat = f.unitig;
+            t.note.copies = f.copies;
+        }
     }
 
     std::vector<Element> E;
@@ -2052,7 +2263,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
         }
 
     // ---- the gaps of those scaffolds: kept between free ends, closed by a chain that runs across, cut where a join says otherwise
-    struct Gap { int to = -1; size_t length = 0; };           // to: 2 * element + (1: its back)
+    struct Gap { int to = -1; size_t length = 0; GapNotes notes; };   // to: 2 * element + (1: its back); notes: as EmitPiece::gap for who comes from there
     std::vector<Gap> gaps(2 * E.size());
     for (size_t i = 0; i + 1 < P.size(); ++i) {
         const EmitPiece &a = P[i], &b = P[i + 1];
@@ -2067,8 +2278,9 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
             ++out.gapsCut;
         } else {
             const int u = 2 * ea + (backOut[i] == 2), v = 2 * eb + (frontOut[i + 1] == 2);
-            gaps[u] = {v, b.objBegin - a.objEnd};
-            gaps[v] = {u, b.objBegin - a.objEnd};
+            const size_t length = b.objBegin - a.objEnd;
+            gaps[u] = {v, length, notesTurned(b.gap, length)};
+            gaps[v] = {u, length, b.gap};
         }
     }
     for (const Tie& t : ties) {                               // behind x, before y
@@ -2076,13 +2288,17 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
         const char ox = (t.x & 1) ? frontOut[a] : backOut[a], oy = (t.y & 1) ? backOut[b] : frontOut[b];
         const int u = 2 * holds[a] + (ox == 2), v = 2 * holds[b] + (oy == 2);
         size_t length = t.length;
+        GapNote note = t.note;
         if (t.first) {                                        // the scaffold shows the trimmed bases before and behind the N
             const EmitPiece &p = E[holds[a]].rec, &q = E[holds[b]].rec;
             const size_t shown = (ox == 2 ? p.cutBackSeq : p.cutFrontSeq).size() + (oy == 2 ? q.cutBackSeq : q.cutFrontSeq).size();
             if (shown > 0) length = std::max(std::min(length, kShortestGap), length > shown ? length - shown : 0);
+            note.estimate -= static_cast<int>(shown);
+            if (note.kind == GapNote::Length::Estimated && note.estimate < 1) note.kind = GapNote::Length::Unknown;
         }
-        gaps[u] = {v, length};
-        gaps[v] = {u, length};
+        note.at = note.length = length;
+        gaps[u] = {v, length, {note}};
+        gaps[v] = {u, length, {note}};
     }
 
     // ---- new scaffolds
@@ -2156,6 +2372,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
             const int in = 2 * static_cast<int>(v[i].first) + (v[i].second ? 1 : 0);
             x.between.push_back(i ? gaps[in].length : 0);
             if (v[i].second) turnElement(e);
+            e.rec.gap = i ? gaps[in].notes : GapNotes();
             x.text.append(x.between.back(), 'N');
             e.rec.objBegin = x.text.size();
             x.text += e.rec.cutFrontSeq + e.rec.seq + e.rec.cutBackSeq;
@@ -2272,6 +2489,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
         std::vector<certainty::Site> sites;
         std::vector<std::string> judged = scaffolds;
         for (size_t s = 0; s < nScaffolds && s < r.judged->size(); ++s) if (!touched[s]) judged[scaffoldNow[s]] = std::move((*r.judged)[s]);
+        std::set<std::pair<size_t, size_t>> unknown;          // where a junction stands in place of letters that nobody knew
         for (certainty::Site y : *r.uncertain) {
             if (y.record >= nScaffolds) continue;
             if (!touched[y.record]) { y.record = scaffoldNow[y.record]; sites.push_back(y); continue; }
@@ -2291,12 +2509,15 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
                     const bool outer = (at < 0) == (w.sign > 0) ? w.front : w.back;
                     if (!outer) break;
                 } else {
-                    if (at < w.from || at >= w.to) break;     // replaced by the junction
+                    if (at < w.from || at >= w.to) {          // replaced by the junction
+                        if (y.placeholder) unknown.insert({w.scaffold, static_cast<size_t>(w.sign * at + w.shift)});
+                        break;
+                    }
                     if ((at == 0 || at == l - 1) && y.action == certainty::Action::Mask) y.action = certainty::Action::Doubt;   // no contig ended with N
                 }
                 y.record = w.scaffold;
                 y.position = static_cast<size_t>(w.sign * at + w.shift);
-                if (w.sign < 0) { y.written = complement(y.written); y.best = complement(y.best); }
+                if (w.sign < 0) certainty::turn(y);
                 sites.push_back(y);
                 break;
             }
@@ -2314,6 +2535,8 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
                     y.written = scaffolds[y.record][y.position];
                     y.action = certainty::Action::Mask;
                     y.wrong = 0.5;
+                    const size_t inJoin = static_cast<size_t>(m.j->cut) + (m.turned ? t.size() - 1 - b : b);
+                    y.placeholder = std::find(m.j->unknown.begin(), m.j->unknown.end(), inJoin) != m.j->unknown.end() || unknown.count({y.record, y.position}) > 0;
                     sites.push_back(y);
                 }
             }
@@ -2380,7 +2603,7 @@ Applied apply(const std::vector<Join>& joins, Records& r) {
     for (const auto& x : joined)
         for (const Seam& m : x.second->seams) {
             const size_t l = static_cast<size_t>(m.j->bases());
-            out.spots.push_back({x.first, m.at, l, static_cast<size_t>(m.j - joins.data()), m.j->road == Road::Ends});
+            out.spots.push_back({x.first, m.at, l, static_cast<size_t>(m.j - joins.data()), m.j->road == Road::Ends, m.turned});
             out.editPieces.push_back(x.first);
             char sure[32];
             std::snprintf(sure, sizeof(sure), ":p=%.4f", m.j->p);
@@ -2421,7 +2644,8 @@ struct Saved {
     }
 };
 
-bool doubted(const certainty::Site& y) {
+// Shown as a letter in doubt, for whatever reason (certainty::inDoubt() asks for its chance).
+bool marked(const certainty::Site& y) {
     return y.action == certainty::Action::Mask || y.action == certainty::Action::Doubt || y.action == certainty::Action::Unseen;
 }
 
@@ -2438,7 +2662,7 @@ double usualDoubt(const Records& r, int near) {
     for (const auto& z : zones) for (const auto& v : z.second) bases += static_cast<double>(v.second - v.first);
     for (const certainty::Site& y : *r.uncertain) {
         const auto z = zones.find(y.record);
-        if (z == zones.end() || !doubted(y)) continue;
+        if (z == zones.end() || !certainty::inDoubt(y)) continue;
         for (const auto& v : z->second) if (y.position >= v.first && y.position < v.second) { ++doubts; break; }
     }
     return std::min(1.0, doubts / bases);
@@ -2446,30 +2670,102 @@ double usualDoubt(const Records& r, int near) {
 
 }  // namespace
 
-void renew(const Zones& zones, const std::vector<certainty::Site>& fresh, std::vector<certainty::Site>& uncertain, Review& v) {
+bool joinLetters() { return env::on("TESSERACT_JOIN_LETTERS", false); }
+bool agreedLetters() { return env::on("TESSERACT_LAYER_AGREED", false); }
+
+std::vector<certainty::Site> answered(const Zones& zones, std::vector<certainty::Site> fresh, Records& r, Review& v) {
+    std::vector<certainty::Site>& known = *r.uncertain;
+    std::map<size_t, std::vector<size_t>> piecesOf;           // by scaffold, those of a place that is asked
+    const auto open = [&](const certainty::Site& y) {
+        if (y.action != certainty::Action::Mask || (y.best != 'N' && !y.placeholder)) return false;
+        const auto z = zones.find(y.record);
+        if (z != zones.end()) for (const Zone& q : z->second) if (y.position >= q.from && y.position < q.to) return true;
+        return false;
+    };
+    for (const certainty::Site& y : known) if (open(y)) piecesOf[y.record];
+    for (size_t i = 0; i < r.pieces->size(); ++i) if (!(*r.pieces)[i].drop) if (const auto p = piecesOf.find((*r.pieces)[i].scaffold); p != piecesOf.end()) p->second.push_back(i);
+    std::vector<certainty::Site> stay;
+    for (const certainty::Site& y : known) {
+        if (open(y)) {
+            const auto now = std::lower_bound(fresh.begin(), fresh.end(), y, [](const certainty::Site& a, const certainty::Site& b) { return std::tie(a.record, a.position) < std::tie(b.record, b.position); });
+            if (now != fresh.end() && now->record == y.record && now->position == y.position) {
+                bool written = false;
+                if (certainty::agreed(*now))
+                    for (const size_t i : piecesOf[y.record]) {
+                        EmitPiece& p = (*r.pieces)[i];
+                        const size_t begin = p.objBegin + p.cutFrontSeq.size();
+                        if (y.position < begin || y.position >= begin + p.seq.size()) continue;
+                        p.seq[y.position - begin] = (*r.scaffolds)[y.record][y.position] = (*r.judged)[y.record][y.position] = now->best;
+                        now->action = certainty::Action::Keep;
+                        written = true;
+                        ++v.agreed;
+                        break;
+                    }
+                if (written) {
+                    stay.push_back(y);
+                    certainty::closeSite(stay.back(), *now);
+                    continue;
+                }
+                if (now->action == certainty::Action::Keep && y.placeholder) now->action = certainty::Action::Mask;
+                else if (now->action == certainty::Action::Keep && joinLetters()) {       // the letter that the solver guessed stands: the table names it
+                    stay.push_back(y);
+                    certainty::closeSite(stay.back(), *now);
+                    stay.back().kept = true;
+                    ++v.kept;
+                    continue;
+                }
+            }
+        }
+        stay.push_back(y);
+    }
+    known.swap(stay);
+    fresh.erase(std::remove_if(fresh.begin(), fresh.end(), [](const certainty::Site& y) { return y.action == certainty::Action::Keep; }), fresh.end());
+    if (v.agreed) std::fprintf(stderr, "[join-letters] open letters that two molecules or more agree on: %zu written\n", v.agreed);
+    if (v.kept) std::fprintf(stderr, "[join-letters] open letters that stand as guessed: %zu\n", v.kept);
+    return fresh;
+}
+
+void renew(const Zones& zones, const std::vector<certainty::Site>& fresh, std::vector<certainty::Site>& uncertain, Review& v, bool ask) {
     auto inZone = [&](const certainty::Site& y) {
         const auto z = zones.find(y.record);
         if (z != zones.end()) for (const Zone& q : z->second) if (y.position >= q.from && y.position < q.to) return true;
         return false;
     };
-    std::map<std::pair<size_t, size_t>, certainty::Site> now;
+    const bool held = certainty::smallLetters() == 2;
+    std::map<std::pair<size_t, size_t>, certainty::Site> now, own;
     for (const certainty::Site& y : uncertain) {
         if (!inZone(y)) { now[{y.record, y.position}] = y; continue; }
-        if (y.best == 'N') now[{y.record, y.position}] = y;   // the reads across did not settle this base
+        // The reads across did not settle this base; or it is an A that holds the place of an unknown one, whatever a judgement before this one found there.
+        if (y.best == 'N' || y.placeholder) (ask || (held && y.placeholder) ? own : now)[{y.record, y.position}] = y;
+        else if (y.closed) now[{y.record, y.position}] = y;   // its row stays, unless the reads doubt it now
     }
     for (certainty::Site y : fresh) {
         if (!inZone(y)) continue;
         const auto old = now.find({y.record, y.position});
-        if (old != now.end()) { if (!doubted(y)) continue; y.action = certainty::Action::Mask; }
+        if (old != now.end() && !old->second.closed) {
+            if (!marked(y)) continue;
+            if (y.action == certainty::Action::Unseen) y.wrong = old->second.wrong;
+            y.action = certainty::Action::Mask;
+            y.placeholder = old->second.placeholder;          // what holds the place is no letter because it was judged once more
+        }
+        if (const auto open = own.find({y.record, y.position}); open != own.end() && (certainty::inDoubt(y) || (open->second.placeholder && y.forWritten == 0))) {
+            if (y.action == certainty::Action::Unseen) y.wrong = open->second.wrong;
+            y.action = certainty::Action::Mask;
+            y.placeholder = open->second.placeholder;
+            ++v.open;
+        }
         now[{y.record, y.position}] = y;
         ++v.sites;
-        v.masked += y.action == certainty::Action::Mask;
+        v.masked += y.action == certainty::Action::Mask && certainty::inDoubt(y);
     }
+    v.asked += own.size();
+    if (!own.empty()) std::fprintf(stderr, "[join-letters] asked=%zu open=%zu\n", v.asked, v.open);
     uncertain.clear();
     for (const auto& y : now) uncertain.push_back(y.second);
 }
 
 std::vector<size_t> review(const Applied& done, Records& r, const std::vector<certainty::Site>& fresh, int near, double usual, Review& v) {
+    const bool small = certainty::smallLetters() != 0;
     std::vector<size_t> refused;
     Zones zones;
     auto from = [&](size_t s, const std::vector<certainty::Site>& all) {
@@ -2482,9 +2778,10 @@ std::vector<size_t> review(const Applied& done, Records& r, const std::vector<ce
         std::set<size_t> open, own;                           // of the bases between the two contigs; those the join itself leaves open
         bool blank = false;
         for (auto y = from(p.scaffold, *r.uncertain); y != r.uncertain->end() && y->record == p.scaffold; ++y)
-            if (y->position >= a && y->position < b && y->best == 'N' && doubted(*y)) (t.weighed ? own : open).insert(y->position);
+            if (y->position >= a && y->position < b && y->best == 'N' && certainty::inDoubt(*y)) (t.weighed ? own : open).insert(y->position);
         for (auto y = from(p.scaffold, fresh); y != fresh.end() && y->record == p.scaffold; ++y) {
-            if (y->position < a || y->position >= b || !doubted(*y) || own.count(y->position)) continue;
+            if (y->position < a || y->position >= b || !certainty::inDoubt(*y) || own.count(y->position)) continue;
+            if (small && certainty::borne(*y)) continue;      // the solver knows what the letters of one molecule are worth, and no read speaks against them
             blank |= y->action == certainty::Action::Unseen;
             if (!t.weighed || y->action != certainty::Action::Doubt) open.insert(y->position);
         }
@@ -2499,7 +2796,8 @@ std::vector<size_t> review(const Applied& done, Records& r, const std::vector<ce
         const size_t at = p.objBegin + p.cutFrontSeq.size() + t.at;
         zones[p.scaffold].push_back({at, at + 1});
     }
-    renew(zones, fresh, *r.uncertain, v);
+    if (agreedLetters()) renew(zones, answered(zones, fresh, r, v), *r.uncertain, v, joinLetters());
+    else renew(zones, fresh, *r.uncertain, v, joinLetters());
     return refused;
 }
 
@@ -2525,14 +2823,14 @@ void follow(Applied& before, const std::vector<std::vector<Applied::Moved>>& mov
     before.editPieces.swap(pieces);
 }
 
-Written written(const Records& r) {
+Written written(const Records& r, int letters) {
     Written w;
     for (const EmitPiece& p : *r.pieces) {
         if (p.drop) continue;
         w.depths.push_back(p.cov);
         w.texts.push_back(p.seq);
         if (r.uncertain && !r.uncertain->empty())
-            certainty::applyMask(w.texts.back(), "", *r.judged, *r.uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), nullptr);
+            certainty::applyMask(w.texts.back(), "", *r.judged, *r.uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), nullptr, letters);
         w.finished.push_back(p.tag.find("_circular") != std::string::npos || p.tag.find("_spikein") != std::string::npos);
     }
     return w;
@@ -2542,6 +2840,7 @@ Answer ask(const Records& r, const Written& now, const std::vector<certainty::Li
     PairFiles files(libraries);
     Answer a;
     if (!files.any()) { a.idle = "no read pairs"; return a; }
+    util::giveBackMemory();
     try {
         a = solve(now.texts, now.finished, r.graph ? fromUnitigs(*r.graph) : Graph(), [&](Pair& p) { return files.next(p); }, threads, now.depths);
     } catch (const std::bad_alloc&) {
@@ -2549,6 +2848,7 @@ Answer ask(const Records& r, const Written& now, const std::vector<certainty::Li
         a.idle = "not enough memory";
     }
     if (files.bad) { a.joins.clear(); a.idle = "a read file could not be read to its end"; }
+    if (!a.idle.empty() && (files.bad || a.idle == "not enough memory")) util::leftOut("one-place", a.idle);
     return a;
 }
 
@@ -2558,7 +2858,7 @@ Applied carry(std::vector<Join>& joins, Records& r, const std::vector<certainty:
               const std::function<void(Applied&)>& edit) {
     Applied out;
     size_t made = 0, links = 0;
-    for (const Join& j : joins) { made += j.made(); links += j.link; }
+    for (Join& j : joins) { j.link &= r.links; made += j.made(); links += j.link; }
     if (made + links == 0) return out;
     const bool judge = made > 0 && r.uncertain && r.judged && certainty::mode() == 1;
     std::unique_ptr<Saved> before(judge ? new Saved(r) : nullptr);
@@ -2568,7 +2868,8 @@ Applied carry(std::vector<Join>& joins, Records& r, const std::vector<certainty:
         if (edit && out.joins > 0) edit(out);
         if (!judge || out.joins == 0) break;
         std::vector<certainty::Site> fresh;
-        const certainty::Stats st = certainty::run(*r.scaffolds, libraries, threads, 1, fresh);
+        const std::vector<certainty::Site> held = certainty::smallLetters() == 2 ? certainty::heldPlaces(*r.uncertain) : std::vector<certainty::Site>();
+        const certainty::Stats st = certainty::run(*r.scaffolds, libraries, threads, 1, fresh, nullptr, nullptr, nullptr, joinLetters() || agreedLetters() ? r.uncertain : held.empty() ? nullptr : &held, agreedLetters());
         ++v.rounds;
         if (!st.idle.empty()) { v.idle = st.idle; break; }
         const std::vector<size_t> refused = review(out, r, fresh, reach, usual, v);
@@ -2576,7 +2877,7 @@ Applied carry(std::vector<Join>& joins, Records& r, const std::vector<certainty:
         for (const size_t k : refused) {
             Join& j = joins[k];
             j.open = "bases in doubt";
-            j.link = j.reads + j.pairs > 0 || j.road == Road::Ends;
+            j.link = r.links && (j.reads + j.pairs > 0 || j.road == Road::Ends);
             j.distance = j.gap;
             ++v.refused;
         }
@@ -2588,7 +2889,7 @@ Applied carry(std::vector<Join>& joins, Records& r, const std::vector<certainty:
 }
 
 void log(const Answer& a, const Written& now, const Applied& out, int mode, double seconds) {
-    // Contigs by their number before joining, as contigs.fasta would have named them.
+    // Contigs by their number before joining, in the order of the scaffolds.
     auto name = [&](int o) { return std::to_string((o >> 1) + 1) + ((o & 1) ? "-" : "+"); };
     size_t made = 0, neighbour = 0;
     for (const Join& j : a.joins) {

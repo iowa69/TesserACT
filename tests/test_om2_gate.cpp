@@ -4,6 +4,7 @@
 // Pair evidence is exercised end to end: read pairs are simulated from a known genome,
 // written as FASTQ, loaded into a SequenceStore and anchored by PairIndex, and the graph is
 // built independently -- so the two sources can be made to agree or to contradict.
+#include "test_env.h"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -344,11 +345,11 @@ void caseCloseGapsAndTsv() {
         ctx->afterCloseGaps(after, mode ? 1 : 0);
         check(ctx->audit()[1].closedByGapfill && !ctx->audit()[0].closedByGapfill, "closure attributed to junction 1");
         if (mode == 1) {
-            char tpl[] = "/tmp/om2tsvXXXXXX";
+            testenv::Scratch tpl("om2tsv");
             const int fd = mkstemp(tpl);
             if (fd >= 0) close(fd);
             std::string err;
-            const bool w = ctx->writeTsv(tpl, {reverseComplement(seqs[0])}, {"NODE_1_length_x"}, err);
+            const bool w = ctx->writeTsv(tpl.path(), {reverseComplement(seqs[0])}, {"NODE_1_length_x"}, err);
             std::ifstream in(tpl);
             std::stringstream ss;
             ss << in.rdbuf();
@@ -388,11 +389,11 @@ void caseRepeatBoundedLocate() {
     std::vector<uint8_t> allow;
     ctx->beforeCloseGaps(seqs, allow);
     check(ctx->counters.closegapsSeen == 2, "both N-runs mapped to their own junction by the far probes");
-    char tpl[] = "/tmp/om2locXXXXXX";
+    testenv::Scratch tpl("om2loc");
     const int fd = mkstemp(tpl);
     if (fd >= 0) close(fd);
     std::string err;
-    ctx->writeTsv(tpl, seqs, {"REC_A", "REC_B"}, err);
+    ctx->writeTsv(tpl.path(), seqs, {"REC_A", "REC_B"}, err);
     std::ifstream in(tpl);
     std::stringstream ss;
     ss << in.rdbuf();

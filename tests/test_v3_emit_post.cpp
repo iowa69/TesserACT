@@ -25,6 +25,7 @@
 #include "graph.h"
 #include "report.h"
 #include "steady_sort.h"
+#include "base_certainty.h"
 #include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
 namespace {
@@ -404,6 +405,17 @@ void testSplitPost() {
         for (const auto& p : pieces) tinyOn += (!p.drop && p.seq.size() <= 3);
         check(tinyOff == 2 && tinyOn == 0 && on.droppedShort == 2, "fix 25 on: the 1-bp and 3-bp records are gone");
     }
+    // Case D: no shortest contig was asked for (0). What no other record holds stays, however short; what one holds goes.
+    {
+        const std::string A = dna(400), B = dna(400), own = dna(120);
+        const std::string sc = A + "NNNN" + own + "N" + A.substr(7, 3) + "NN" + B;
+        auto pieces = ts::splitAtGaps({sc}, {"_unk"}, {10.0});
+        ts::SplitPostStats on;
+        on.enabled = true;
+        ts::splitPostprocess(pieces, {sc}, {ts::GfaPath()}, nullptr, {0}, 0, on);
+        check(pieces.size() == 4 && !pieces[0].drop && !pieces[1].drop && pieces[1].seq == own && pieces[2].drop == 2 && !pieces[3].drop && on.droppedShort == 0,
+              "fix 25 on, no --min-contig: every letter of the scaffold stands in some record");
+    }
 }
 
 // Parses an AGP and checks every row against the scaffolds and the written records.
@@ -494,6 +506,133 @@ void testAgpV2() {
                   ": every W row names a written record and matches it base for base; the trimmed "
                   "overlap points at the record still holding it");
     }
+    // The scaffolds give the trimmed ends up: letters go at an outer end and become part of the gap at an inner one, the tables follow,
+    // no contig changes, and no base of a contig stands in the file twice.
+    {
+        const std::string A = dna(700), B = dna(900), C = dna(800), f(30, 'N');
+        auto cut = [](std::string s, size_t front, size_t back) { return s.substr(front, s.size() - front - back); };
+        std::vector<std::string> given{A + f + B + f + C, C + f + A, B}, texts = given, judged = given;
+        judged[2] += "A";                                     // judged as another text: this one stays as it is
+        auto pieces = ts::splitAtGaps(texts, {"", "", ""}, {1.0, 1.0, 1.0});
+        const std::vector<std::pair<size_t, size_t>> trims{{100, 40}, {0, 0}, {25, 60}, {0, 50}, {70, 0}, {10, 10}};
+        std::vector<std::string> contigs;
+        std::map<std::string, std::string> records;
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            ts::EmitPiece& p = pieces[i];
+            p.cutFrontSeq = p.seq.substr(0, trims[i].first);
+            p.cutBackSeq = p.seq.substr(p.seq.size() - trims[i].second);
+            p.seq = cut(p.seq, trims[i].first, trims[i].second);
+            p.name = "C" + std::to_string(i);
+            contigs.push_back(p.seq);
+            records[p.name] = p.seq;
+        }
+        std::vector<ts::certainty::Site> sites;
+        const std::vector<std::pair<size_t, size_t>> at{{0, 99}, {0, 100}, {0, 659}, {0, 660}, {0, 1000}, {0, 2399}, {1, 749}, {1, 750}, {1, 1529}, {2, 5}};
+        for (const auto& x : at) {
+            ts::certainty::Site y;
+            y.record = x.first;
+            y.position = x.second;
+            y.written = given[x.first][x.second];
+            sites.push_back(y);
+        }
+        const size_t changed = ts::giveUpHeldTwice(pieces, texts, judged, sites);
+        bool fine = changed == 2 && texts[2] == B && judged[2] == B + "A" && judged[0] == texts[0] && judged[1] == texts[1];
+        fine = fine && texts[0] == cut(A, 100, 40) + std::string(70, 'N') + B + std::string(55, 'N') + cut(C, 25, 60);
+        fine = fine && texts[1] == cut(C, 0, 50) + std::string(150, 'N') + cut(A, 70, 0);
+        for (size_t i = 0; i < 5; ++i)
+            fine = fine && pieces[i].seq == contigs[i] && pieces[i].cutFrontSeq.empty() && pieces[i].cutBackSeq.empty() &&
+                   texts[pieces[i].scaffold].substr(pieces[i].objBegin, pieces[i].objEnd - pieces[i].objBegin) == contigs[i];
+        check(fine, "trimmed ends: a scaffold is its contigs and its gaps, the contigs are what they were");
+        std::vector<std::pair<size_t, size_t>> left;
+        bool letters = true;
+        for (const ts::certainty::Site& y : sites) { left.push_back({y.record, y.position}); letters = letters && texts[y.record][y.position] == y.written; }
+        check(letters && left == std::vector<std::pair<size_t, size_t>>({{0, 0}, {0, 559}, {0, 900}, {0, 2299}, {1, 749}, {1, 1529}, {2, 5}}),
+              "trimmed ends: the judged bases move with their letters, those of the trimmed letters go");
+        check(ts::giveUpHeldTwice(pieces, texts, judged, sites) == 0 && sites.size() == 7, "trimmed ends: once is enough");
+        const std::string file = (std::filesystem::temp_directory_path() / ("v3emit-cut-" + std::to_string(getpid()) + ".agp")).string();
+        ts::AgpGfaStats st;
+        std::string err;
+        const bool ok = ts::writeAgpV2(file, {texts[0], texts[1]}, {"S0", "S1"}, std::vector<ts::EmitPiece>(pieces.begin(), pieces.begin() + 5), "paired-ends", st, err);
+        const AgpCheck c = checkAgp(file, {texts[0], texts[1]}, {"S0", "S1"}, records);
+        std::filesystem::remove(file);
+        check(ok && c.badSeq == 0 && c.badTile == 0 && c.unknownComp == 0 && c.w == 5 && c.n == 3 && st.wPartner == 0 && st.wUnlisted == 0,
+              "trimmed ends: every contig stands once in the AGP");
+    }
+    // The pieces that are no record because another one holds them go the same way: at an outer end with the gap that led to them (two
+    // letters are enough to be held by chance), between two gaps into one gap; a scaffold of nothing else goes, and the others move up.
+    // One whose letters no record shows any more stays.
+    for (int threads = 1; threads <= 3; threads += 2) {
+        const std::string A = dna(900), B = dna(700), C = dna(1200), D = dna(300), f(20, 'N'), x = A.substr(200, 150), y = rc(C.substr(300, 180)), two = B.substr(8, 2);
+        std::vector<std::string> given{x + f + y, A + f + y, two + f + B + f + x + f + C, C.substr(0, 90) + D + f + D.substr(0, 250)}, texts = given, judged = given;
+        auto pieces = ts::splitAtGaps(texts, {"", "", "", ""}, {1.0, 1.0, 1.0, 1.0});
+        const std::vector<int> drop{2, 2, 0, 2, 2, 0, 2, 0, 0, 2};
+        std::map<std::string, std::string> records;
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            pieces[i].drop = static_cast<uint8_t>(drop[i]);
+            pieces[i].name = "C" + std::to_string(i);
+        }
+        pieces[8].seq = pieces[8].seq.substr(0, 200);         // opened by a later step: nobody holds the last piece now
+        pieces[8].cutBackSeq = given[3].substr(200, 190);
+        for (const ts::EmitPiece& p : pieces) if (!p.drop) records[p.name] = p.seq;
+        std::vector<ts::certainty::Site> sites;
+        const std::vector<std::pair<size_t, size_t>> at{{0, 3}, {1, 899}, {1, 925}, {2, 1}, {2, 22}, {2, 21 + 700}, {2, 22 + 700 + 25}, {2, given[2].size() - 1}, {3, 0}, {3, 415}};
+        for (const auto& p : at) { ts::certainty::Site q; q.record = p.first; q.position = p.second; q.written = given[p.first][p.second]; sites.push_back(q); }
+        const size_t changed = ts::giveUpHeldTwice(pieces, texts, judged, sites, threads);
+        const std::vector<size_t> kept = ts::dropEmptyScaffolds(pieces, texts, sites);
+        check(changed == 4 && texts[0].empty() && kept == std::vector<size_t>({1, 2, 3}), "held twice: a scaffold of held pieces alone goes");
+        ts::keepOnly(kept, texts);
+        ts::keepOnly(kept, judged);
+        const std::string last = given[3].substr(0, 200) + std::string(210, 'N') + D.substr(0, 250);
+        check(texts == std::vector<std::string>({A, B + std::string(20 + 150 + 20, 'N') + C, last}) && judged == texts,
+              "held twice: a piece that another record holds goes at an end and is gap between two; one that nobody holds stays");
+        std::vector<std::pair<size_t, size_t>> left;
+        bool letters = true;
+        for (const auto& q : sites) { left.push_back({q.record, q.position}); letters = letters && texts[q.record][q.position] == q.written; }
+        check(letters && left == std::vector<std::pair<size_t, size_t>>({{0, 899}, {1, 0}, {1, 699}, {1, texts[1].size() - 1}, {2, 0}, {2, 415}}), "held twice: the judged bases follow");
+        check(ts::giveUpHeldTwice(pieces, texts, judged, sites, threads) == 0, "held twice: once is enough");
+        const std::string file = (std::filesystem::temp_directory_path() / ("v3emit-held-" + std::to_string(getpid()) + ".agp")).string();
+        ts::AgpGfaStats st;
+        std::string err;
+        const std::vector<std::string> names{"S0", "S1", "S2"};
+        const bool ok = ts::writeAgpV2(file, texts, names, pieces, "paired-ends", st, err, threads);
+        const AgpCheck c = checkAgp(file, texts, names, records);
+        std::filesystem::remove(file);
+        check(ok && c.badSeq == 0 && c.badTile == 0 && c.w == 5 && c.n == 2 && st.wPartner == 0 && st.wUnlisted == 1, "held twice: every contig stands once in the AGP, a gap is one row");
+    }
+    // A shared piece whose owners have it as their own copy (drop 4): its scaffold gives up the letters that are the end of an arm, and the AGP
+    // shows the rest in the copy. The contig of the arm is used once, letter by letter, whichever end the molecules come in by.
+    for (int turned = 0; turned < 2; ++turned) {
+        const size_t shared = 98;
+        const std::string arm = dna(700), piece = arm.substr(arm.size() - shared) + dna(450), f(20, 'N'), D = dna(300), one = turned ? rc(piece) : piece;
+        std::vector<std::string> texts{arm, turned ? D + f + one : one + f + D}, judged = texts;
+        auto pieces = ts::splitAtGaps(texts, {"", ""}, {1.0, 1.0});
+        const size_t x = turned ? 2 : 1;
+        for (size_t i = 0; i < pieces.size(); ++i) pieces[i].name = "C" + std::to_string(i);
+        pieces[0].ownBack = piece.substr(shared);
+        pieces[x].drop = 4;
+        (turned ? pieces[x].cutBackSeq : pieces[x].cutFrontSeq) = turned ? one.substr(one.size() - shared) : one.substr(0, shared);
+        std::vector<ts::certainty::Site> sites(1);
+        sites[0].record = 1;
+        sites[0].position = turned ? 5 : texts[1].size() - 5;
+        sites[0].written = texts[1][sites[0].position];
+        const size_t changed = ts::giveUpHeldTwice(pieces, texts, judged, sites);
+        const std::string rest = turned ? rc(piece.substr(shared)) : piece.substr(shared);
+        check(changed == 1 && texts[0] == arm && texts[1] == (turned ? D + f + rest : rest + f + D) && judged == texts && sites.size() == 1 && texts[1][sites[0].position] == sites[0].written,
+              "own copy instead of a record: the scaffold keeps all but the end of the arm");
+        std::map<std::string, std::string> records{{"C0", arm + piece.substr(shared)}, {pieces[3 - x].name, D}};
+        const std::string file = (std::filesystem::temp_directory_path() / ("v3emit-spare-" + std::to_string(getpid()) + ".agp")).string();
+        ts::AgpGfaStats st;
+        std::string err;
+        const bool ok = ts::writeAgpV2(file, texts, {"S0", "S1"}, pieces, "paired-ends", st, err);
+        const AgpCheck c = checkAgp(file, texts, {"S0", "S1"}, records);
+        std::filesystem::remove(file);
+        check(ok && c.badSeq == 0 && c.badTile == 0 && c.unknownComp == 0 && c.w == 3 && c.n == 1 && st.wPartner == 1 && st.wUnlisted == 0, "own copy instead of a record: the AGP shows it in the contig that has it");
+    }
+    {   // The circles stand in the order of the texts, and the pieces that are no record are not among them.
+        auto pieces = ts::splitAtGaps({dna(300), dna(400), dna(500), dna(600)}, {"", "_plas_circular", "_chr_circular", ""}, {1.0, 1.0, 1.0, 1.0});
+        pieces[2].drop = 2;
+        check(ts::circlesOf(pieces, {3, 1, 0}) == std::vector<char>({0, 1, 0}) && ts::circlesOf(pieces, {1, 0, 3}) == std::vector<char>({1, 0, 0}), "circles are named in the order of the texts");
+    }
     // P-lines: a piece that is exactly its own gap-free walk gets one, named as the record.
     {
         const int kp = 31;
@@ -523,6 +662,78 @@ void testAgpV2() {
     }
 }
 
+// The bases no record of their own holds: every row names the first record that has them, as they are or else turned -- as a plain
+// search from record to record says, for any number of threads.
+void testAgpLost() {
+    size_t found = 0, turned = 0, unlisted = 0, brief = 0, twice = 0, wrong = 0, differ = 0;
+    const std::string file = (std::filesystem::temp_directory_path() / ("v3emit-lost-" + std::to_string(getpid()) + ".agp")).string();
+    for (int round = 0; round < 200; ++round) {
+        std::vector<std::string> pool, sc, names;
+        for (int i = 0; i < 6; ++i) pool.push_back(dna(1 + rng() % (i < 2 ? 40 : 300)));
+        auto text = [&](size_t n) { std::string x; while (x.size() < n) { const std::string& u = pool[rng() % pool.size()]; x += rng() % 3 ? rng() % 2 ? u : rc(u) : dna(1 + rng() % 120); } return x; };
+        for (int i = 0; i < 12; ++i) {
+            std::string x = text(1 + rng() % 500);
+            while (rng() % 3) x += std::string(1 + rng() % 30, 'N') + text(1 + rng() % 400);
+            sc.push_back(x);
+            names.push_back("S" + std::to_string(i));
+        }
+        auto pieces = ts::splitAtGaps(sc, std::vector<std::string>(sc.size(), "_chr"), std::vector<double>(sc.size(), 1.0));
+        std::vector<std::string> lost;             // in the order of the rows
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            auto& q = pieces[i];
+            q.name = "P" + std::to_string(i);
+            if (rng() % 3 == 0) { q.drop = 1; lost.push_back(q.seq); continue; }
+            const size_t f = rng() % 3 ? 0 : rng() % q.seq.size(), b = rng() % 3 ? 0 : rng() % (q.seq.size() - f);
+            q.cutFrontSeq = q.seq.substr(0, f);
+            q.cutBackSeq = q.seq.substr(q.seq.size() - b);
+            q.seq = q.seq.substr(f, q.seq.size() - f - b);
+            if (f) lost.push_back(q.cutFrontSeq);
+            if (b) lost.push_back(q.cutBackSeq);
+        }
+        std::vector<std::string> want;             // record, first base, strand; "-" when no record has them
+        for (const std::string& x : lost) {
+            std::string row = "-";
+            size_t places = 0;
+            for (int minus = 0; minus < 2 && row == "-"; ++minus) for (const auto& q : pieces) {
+                const size_t at = q.drop ? std::string::npos : q.seq.find(minus ? rc(x) : x);
+                if (at == std::string::npos) continue;
+                if (!places++) row = q.name + " " + std::to_string(at + 1) + (minus ? " -" : " +");
+            }
+            want.push_back(row);
+            brief += x.size() < 32; twice += places > 1; unlisted += row == "-"; found += row.back() == '+'; turned += row != "-" && row.back() == '-';
+        }
+        std::string first;
+        for (const int threads : {1, 3, 8}) {
+            ts::AgpGfaStats st;
+            std::string err, l, all;
+            if (!ts::writeAgpV2(file, sc, names, pieces, "paired-ends", st, err, threads)) ++wrong;
+            std::ifstream in(file);
+            size_t next = 0;
+            while (std::getline(in, l)) {
+                all += l + "\n";
+                std::istringstream is(l);
+                std::string o, b, e, part, type, comp, from, to, strand;
+                is >> o >> b >> e >> part >> type >> comp >> from >> to >> strand;
+                if (l[0] == '#' || type != "W") continue;
+                const bool none = comp.find("_unlisted_") != std::string::npos;
+                const auto& own = none ? pieces[0] : pieces[std::stoul(comp.substr(1))];
+                const size_t begin = std::stoul(b) - 1;
+                if (!none && names[own.scaffold] == o && own.objBegin + own.cutFrontSeq.size() == begin) continue;   // the record itself
+                const std::string row = none ? "-" : comp + " " + from + " " + strand;
+                wrong += next >= want.size() || row != want[next];
+                ++next;
+            }
+            wrong += next != want.size();
+            if (threads == 1) first = all; else differ += all != first;
+        }
+    }
+    std::filesystem::remove(file);
+    std::printf("     lost texts: found %zu, turned %zu, in no record %zu; under 32 bases %zu, in several records %zu\n", found, turned, unlisted, brief, twice);
+    check(wrong == 0, "fix 26 on: lost bases point at the first record that holds them, " + std::to_string(wrong) + " rows do not");
+    check(differ == 0, "fix 26 on: the same rows for 1, 3 and 8 threads");
+    check(found > 100 && turned > 100 && unlisted > 100 && brief > 100 && twice > 100, "fix 26 on: every kind of lost text was there");
+}
+
 void testStats() {
     ts::AssemblyReport rep;
     ts::computeContigStats({"ACGT", "ACGT", "AAAA", "CCC"}, {"ACGTNACGT", "AAAANNNNNNNNNNNCCC"}, rep);
@@ -541,6 +752,7 @@ int main() {
     testCopyGuard();
     testSplitPost();
     testAgpV2();
+    testAgpLost();
     testStats();
     std::printf("test_v3_emit_post: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

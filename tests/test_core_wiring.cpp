@@ -5,6 +5,7 @@
 #include <random>
 #include <set>
 
+#include "rule_count.h"
 #include "steady_draws.h"
 #include "core_wiring.h"
 #include "test_env.h"
@@ -220,6 +221,57 @@ void splitting() {
     expect(std::fabs(cov - 60) < 1e-9, "the core's depth is shared out, not duplicated");
 }
 
+// One genome with two copies in a row, X C p C Z (one K. pneumoniae isolate, 204 letters from copy to copy): fragments hold X and Z, which look
+// tied to each other. Cut that way the genome loses a copy and p becomes a ring.
+void copiesInARow() {
+    for (const size_t unit : {size_t{104}, size_t{3000}}) {
+        const std::string X = Genome::dna(5000, 1) + "A", Z = "G" + Genome::dna(5000, 3), c = Genome::dna(100, 5);
+        std::string p = "T" + Genome::dna(unit, 9) + "C", q = p;
+        q[unit / 2] = q[unit / 2] == 'A' ? 'C' : 'A';                            // a second version of p: its two ends are two unitigs
+        const size_t ov = Genome::k - 1, mid = unit / 2;
+        const std::string whole = X + c + p + c + Z, other = X + c + q + c + Z;
+        UnitigGraph g;
+        g.setK(Genome::k);
+        auto add = [&](const std::string& s, double cov) { Unitig u; u.seq = s; u.coverage = cov; g.nodes.push_back(u); };
+        const size_t a = X.size() + c.size();                                    // where p begins
+        const std::string far = Genome::dna(30000, 7) + p + Genome::dna(30000, 8);  // p elsewhere too: its words prove nothing
+        add(whole.substr(0, X.size() + ov), 30);                                 // 0 X
+        add(c, 60);                                                              // 1 the core
+        add(whole.substr(a - ov, mid + ov), 30);                                 // 2 p up to the version
+        add(whole.substr(a + mid - ov, 2 * ov + 1), 15);                         // 3, 4 the versions
+        add(other.substr(a + mid - ov, 2 * ov + 1), 15);
+        add(whole.substr(a + mid + 1, p.size() - mid - 1 + ov), 30);             // 5 p after it
+        add(whole.substr(a + p.size() + c.size() - ov), 30);                     // 6 Z
+        add(far, 30);                                                            // 7 calibrates
+        for (const auto& e : std::vector<std::pair<unsigned, unsigned>>{{0, 1}, {5, 1}, {1, 2}, {1, 6}, {2, 3}, {2, 4}, {3, 5}, {4, 5}}) wpr::edge(g, e.first, e.second);
+        expect(g.validate().empty(), "copies in a row: a valid graph");
+        expect(corewire::comesBack(g, 1, 700) == (unit < 700), "a way out leads back into the core within a fragment, or not");
+        std::vector<wpr::Pair> r;
+        Genome::sample(r, whole, 15);
+        Genome::sample(r, other, 15);
+        Genome::sample(r, far, 30);
+        const auto reads = v3r::store(r, "core-row");
+        const size_t before = g.liveCount();
+        const corewire::Stats st = corewire::run(g, reads, 2, true, false, true);
+        std::printf("copies in a row, unit %zu: split=%zu asked=%zu not asked=%zu\n", unit, st.split, st.chains, st.inRow);
+        const std::string lost = X.substr(X.size() - 100) + c + Z.substr(0, 100);
+        bool cut = false;
+        for (const Unitig& u : g.nodes) cut = cut || (!u.deleted && (u.seq.find(lost) != std::string::npos || reverseComplement(u.seq).find(lost) != std::string::npos));
+        expect(!cut, "no copy is cut out of a row");
+        expect(unit > 700 || g.liveCount() == before, "a row within one fragment is left whole");
+        expect(st.inRow == (unit < 700 ? 1u : 0u), "and counted");
+    }
+    // 999 fragments of 400 letters and one false pair of 30,000: the false one must not make a row of everything
+    const std::vector<std::pair<int, double>> lengths{{400, 0.999}, {30000, 0.001}};
+    expect(corewire::rowReach(lengths, 0.1, 0, 8) == 0, "no templates: nothing a row could explain");
+    const size_t few = corewire::rowReach(lengths, 0.1, 1, 8), some = corewire::rowReach(lengths, 0.1, 12, 8), many = corewire::rowReach(lengths, 0.1, 25, 8);
+    std::printf("a row explains 1 template up to %zu letters, 12 up to %zu, 25 up to %zu\n", few, some, many);
+    expect(few > 1000 && some > 150 && some < 400 && many < some, "the more templates, the nearer the two copies must lie");
+    expect(corewire::rowReach(lengths, 0.1, 500, 8) == 0, "more than one place can give: no row explains them");
+    Genome G(30, 30);
+    expect(!corewire::comesBack(G.g, 2, 100000) && !corewire::comesBack(G.g, 5, 100000), "two copies at two places do not come back");
+}
+
 // A third real path, entry 0 -> exit 1, thinner than the two pairs. 300 cores a row.
 void thinPaths() {
     Calibration c = calibrated(1, 8, 1500);
@@ -236,6 +288,18 @@ void thinPaths() {
     expect(corewire::hidesThinPath(square(2, {150, 0, 9, 160}, 150), own, 0.004), "in either cell");
     expect(!corewire::hidesThinPath(square(3, {150, 0, 0, 0, 160, 0, 0, 0, 0}, 150), own, 0.004), "an empty rest is not a path");
     expect(!corewire::hidesThinPath(square(2, {30, 0, 0, 30}, 30), own, 1e-9), "no template against the pairs: nothing to hide");
+    // One template in twenty goes a third way, at any depth; at a rate of 2 % that is no noise, 2 % are.
+    int blind = 0, seen = 0, noise = 0;
+    for (const bool deep : {false, true}) {
+        if (deep) setenv("TESSERACT_DEEP_THIN_PATH", "1", 1);
+        for (const double m : {3e3, 1e4, 3e4, 1e5, 1e6}) {
+            (deep ? seen : blind) += corewire::hidesThinPath(square(2, {m, 0.05 * m, 0, m}, m), own, 0.02);
+            if (deep) noise += corewire::hidesThinPath(square(2, {m, 0.04 * m, 0.04 * m, m}, m), own, 0.02);
+        }
+    }
+    unsetenv("TESSERACT_DEEP_THIN_PATH");
+    expect(blind == 2 && seen == 5 && noise == 0, "a thin path is seen in a core of a million templates too");
+    expect(fired::count(fired::DeepThinPath) == 3, "and the log names the three that were overlooked");
     std::printf("third path   templates per copy   share   split before   split now\n");
     for (const double m : {0.3, 1.0, 10.0, 40.0, 100.0, 300.0}) for (const double f : {0.0, 0.03, 0.1, 0.3}) {
         int before = 0, now = 0;
@@ -285,6 +349,19 @@ void fragmentLength() {
     for (size_t x = 80; x < 400; ++x) facing[x] += 50;
     const size_t tail = corewire::longestFragmentBin(facing, parallel);
     expect(tail >= 385 && tail < 410, "a real tail beyond 1500 bases is kept");
+    {   // a library of 200 to 360 letters, and 13 kb that one of two genomes lacks
+        std::vector<uint64_t> f(1700, 0);
+        for (size_t x = 25; x < 46; ++x) f[x] = 6000 - 700 * static_cast<uint64_t>(std::abs(static_cast<int>(x) - 34) / 2);
+        const size_t alone = corewire::lastFragmentBin(f);
+        for (size_t x : {150, 151, 210, 211, 212, 360, 1636, 1637, 1638, 1640, 1645}) f[x] += 3;
+        const size_t with = corewire::lastFragmentBin(f);
+        std::printf("the last fragment: %zu without far pairs, %zu with them\n", alone, with);
+        expect(alone >= 45 && alone <= 47 && with >= 44 && with <= 47, "pairs over a piece that one genome lacks are no fragments of 13 kb");
+        std::vector<uint64_t> slow(400, 0);
+        for (size_t x = 30; x < 400; ++x) slow[x] = static_cast<uint64_t>(100000 * std::exp(-0.02 * static_cast<double>(x - 30)));
+        expect(corewire::lastFragmentBin(slow) > 330, "a library with a long tail keeps it");
+        expect(corewire::lastFragmentBin({}) == 0, "no pairs: no length");
+    }
     expect(corewire::longestFragmentBin({}, {}) == 0 && corewire::longestFragmentBin({1, 0, 0}, {}) == 0, "no pairs, or one: no length");
 }
 
@@ -319,6 +396,39 @@ void longFragmentsAndThreads() {
     }
 }
 
+// The two halves are k - 1 letters long: no word of k is shared, and the pieces meet in nothing but the overlap (TESSERACT_STRAIN_CHAIN, 1).
+void sharedStretchWithoutAPiece() {
+    for (const auto& d : std::vector<std::pair<double, double>>{{30, 30}, {40, 15}, {0.3, 0.3}}) for (const char* flag : {"0", "1"}) {
+        Genome G(d.first, d.second, Genome::k - 1);
+        for (const uint32_t u : {2u, 5u}) {
+            const std::vector<Link> in = G.g.nodes[u].ends[0], out = G.g.nodes[u].ends[1];
+            G.g.deleteNode(u);
+            for (const Link& a : in) for (const Link& b : out) {
+                G.g.nodes[a.to].ends[a.toEnd].push_back(b);
+                G.g.nodes[b.to].ends[b.toEnd].push_back(a);
+            }
+        }
+        G.g.removeDeleted();
+        const size_t before = G.g.liveCount();
+        std::vector<wpr::Pair> p;
+        Genome::sample(p, G.copy1, d.first);
+        Genome::sample(p, G.copy2, d.second);
+        Genome::sample(p, G.longer, d.first);
+        const auto reads = v3r::store(p, "core-wiring");
+        setenv("TESSERACT_STRAIN_CHAIN", flag, 1);
+        const corewire::Stats st = corewire::run(G.g, reads, 2, true, false, true);
+        unsetenv("TESSERACT_STRAIN_CHAIN");
+        const bool deep = d.first > 1, on = flag[0] == '1';
+        expect(G.g.validate().empty(), "stretches of k - 1 letters: the graph is valid afterwards");
+        expect(st.bare == (on ? 2u : 0u), "stretches of k - 1 letters: both are found, and only with the switch");
+        if (on && deep) expect(G.holds(G.copy1) && G.holds(G.copy2) && st.bareLeft == 0, "stretches of k - 1 letters: both copies come out whole");
+        else if (!deep) expect(G.g.liveCount() == before && st.split == 0, "stretches of k - 1 letters: untouched without reads");
+        // Without the switch the arm between two such stretches has two ways in and two out and passes for a shared piece: each genome gets
+        // a copy of either letter, one of them false.
+        else expect(G.g.liveCount() > before - 3, "stretches of k - 1 letters: not solved without the switch");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -328,10 +438,12 @@ int main() {
     simulatedErrorRate();
     splitting();
     graphRule();
+    copiesInARow();
     thinPaths();
     thinPathOnGraph();
     fragmentLength();
     longFragmentsAndThreads();
+    sharedStretchWithoutAPiece();
     std::printf("test_core_wiring: %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

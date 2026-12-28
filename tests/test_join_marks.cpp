@@ -317,7 +317,7 @@ int main() {
         unsetenv("TESSERACT_TIPS");
         check(gone && same, "bases and qualities as sequenced are back, and hidden from the other stages");
         check(kept, "the corrected and masked reads are not touched");
-        check(after < before, "packed: " + std::to_string(after) + " bytes instead of " + std::to_string(before));
+        check(after == before && after <= a.totalBases() * 9 / 8 + 24, "both packed: " + std::to_string(after) + " bytes for " + std::to_string(a.totalBases()) + " bases");
         check(refused, "files that hold other reads now are refused");
     }
     {   // ---- error rates: an N is no error; and the index that measures them has to fit the memory budget

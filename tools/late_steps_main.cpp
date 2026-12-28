@@ -12,7 +12,9 @@
 //   * the corrected reads: the ends of new contigs are not audited, so ends.tsv, p2_self_qa.*, the reports, and the lower case of unsupported
 //     bases at an end that is new are missing. Lower case at an end that stays is taken over;
 //   * the walk of a circle before its ends were closed: found again in the graph. Where that fails the claim stays, and the log says so;
-//   * the letters under an N in the few bases of a scaffold that the terminal trim took from its contigs: they count as open.
+//   * the letters under an N in the few bases of a scaffold that the terminal trim took from its contigs: they count as open;
+//   * what a corrected letter was before. Letters that TESSERACT_GENE_WITNESS or --meta chose cannot be read back: such a run is refused.
+// How uncertain letters are written (N or small) is taken from the run, unless TESSERACT_SMALL_LETTERS says it.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -24,10 +26,13 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "envflags.h"
 #include "gfa.h"
 #include "late_steps.h"
+#include "p2_ends.h"
 #include "rules.h"
 #include "seqio.h"
+#include "util.h"
 
 using namespace ts;
 using std::string;
@@ -146,7 +151,23 @@ vector<uint64_t> walkOf(const string& s, size_t n, const UnitigGraph& g) {
     return {};
 }
 
-Run readRun(const string& dir) {
+// "reads A 4.42:1, gene against it 796:1", and the chance that both make, each printed short: odds within what was printed that give all three again.
+void oddsOf(const vector<string>& row, certainty::Site& y) {
+    double reads = 0, gene = 0;
+    if (std::sscanf(row.back().c_str(), "reads %*c %lf:1, gene against it %lf:1", &reads, &gene) != 2 || reads <= 0) throw std::runtime_error("base_certainty.tsv: no odds in a row \"breaks_gene\"");
+    const auto shown = [](const char* how, double x) { char t[32]; std::snprintf(t, sizeof(t), how, x); return string(t); };
+    for (int step = 0; step <= 50; ++step) {
+        const double turn = (step % 2 ? 1e-4 : -1e-4) * ((step + 1) / 2);
+        y.readOdds = static_cast<float>(reads * (1 + turn));
+        y.geneOdds = static_cast<float>(gene * (1 - turn));
+        const double against = static_cast<double>(y.geneOdds) / static_cast<double>(y.readOdds);
+        if (shown("%.4g", against / (1 + against)) == row.at(5) && shown("%.3g", static_cast<double>(y.readOdds)) == shown("%.3g", reads) && shown("%.3g", static_cast<double>(y.geneOdds)) == shown("%.3g", gene)) return;
+    }
+    y.readOdds = static_cast<float>(reads);
+    y.geneOdds = static_cast<float>(gene);
+}
+
+Run readRun(const string& dir, bool asked) {                  // asked: the caller has said how uncertain letters are written
     Run r;
     vector<string> names, texts;
     fasta(dir + "/contigs.fasta", names, texts);
@@ -156,7 +177,7 @@ Run readRun(const string& dir) {
     const string window = between(report, "\"r3\"", "\"window\": [", "]");                    // "80, 873"
     r.stage.st.verify.windowHi = window.find(',') == string::npos ? 0 : std::stoi(window.substr(window.find(',') + 1));
     const bool model = between(report, "\"organism_model\"", "\"run\": ", ",}\n") == "true" || between(report, "\"layout\"", "\"run\": ", ",}\n") == "true";
-    if (model) r.gapEvidence = "unspecified";
+    if (model) r.gapEvidence = "align_genus";
 
     // ---- contigs, and behind them the short pieces of the graph
     vector<vector<char>> weak;                                // lower case
@@ -179,7 +200,7 @@ Run readRun(const string& dir) {
     names.resize(contigs);
     texts.resize(contigs);
 
-    // ---- the letters under N
+    // ---- the letters under N, and those that are small because the reads do not prove them
     struct Row { size_t contig, at; certainty::Site site; };
     vector<Row> rows;
     r.certain = there(dir + "/base_certainty.tsv");
@@ -187,23 +208,58 @@ Run readRun(const string& dir) {
         std::ifstream f = file(dir + "/base_certainty.tsv");
         string l;
         std::getline(f, l);
-        while (std::getline(f, l)) {
-            const vector<string> v = fields(l);
+        vector<vector<string>> table;
+        while (std::getline(f, l)) table.push_back(fields(l));
+        // How the run wrote uncertain letters: small ones have names of their own, and an N for which a read speaks is only left where not all are small.
+        bool little = false, open = false;
+        for (const vector<string>& v : table) {
+            const string& how = v.at(2);
+            if (how == "strain" || how == "mixed" || how == "weighed" || how.compare(0, 5, "gene_") == 0)
+                throw std::runtime_error("base_certainty.tsv names letters that were chosen by TESSERACT_GENE_WITNESS or with --meta: its rows do not hold what this program would need");
+            little = little || how == "lone" || how == "guess" || how == "second_look" || how == "bridge" || how == "weak_end" || how == "breaks_gene";
+            open = open || (how == "masked" && v.at(6) != "0" && (v.at(3) != "N" || (v.at(4) != "N" && v.at(8) != "0")));
+        }
+        const int mode = little ? (open ? 1 : 2) : open ? 0 : certainty::smallLetters();
+        if (!asked) setenv("TESSERACT_SMALL_LETTERS", std::to_string(mode).c_str(), 1);        // written as the run wrote them, unless the caller wants it otherwise
+        for (const vector<string>& v : table) {
+            const string& how = v.at(2);
             Row x;
             x.contig = contig.at(v.at(0));
             x.at = std::stoul(v.at(1));
             certainty::Site& y = x.site;
-            y.written = v.at(3)[0];
-            y.action = v[2] == "masked" ? certainty::Action::Mask : v[2] == "doubtful" ? certainty::Action::Doubt : certainty::Action::Unseen;
+            char& letter = texts[x.contig].at(x.at);
+            const bool small = weak[x.contig].at(x.at) == 1;
+            y.written = v.at(3).at(0);
+            y.action = how == "unseen" ? certainty::Action::Unseen : how == "agreed" || how == "kept" || how == "bridge" || how == "weak_end" ? certainty::Action::Keep : how == "doubtful" ? certainty::Action::Doubt : certainty::Action::Mask;
+            y.closed = how == "agreed" || how == "kept";
+            y.kept = how == "kept";
+            y.again = how == "second_look";
+            y.weak = how == "bridge" ? 'b' : how == "weak_end" ? 'e' : 0;       // small already, for what a step said of it
             y.best = y.written;
-            if (y.action != certainty::Action::Unseen) {
+            if (y.weak && v.at(4) == "NA") y.wrong = 0.75;
+            else if (y.action != certainty::Action::Unseen) {
                 y.best = v.at(4)[0];
                 y.wrong = std::stod(v.at(5));
                 y.fragments = static_cast<uint32_t>(std::stoul(v.at(6)));
                 y.forWritten = static_cast<uint32_t>(std::stoul(v.at(7)));
                 y.forBest = static_cast<uint32_t>(std::stoul(v.at(8)));
             }
-            if (y.action == certainty::Action::Mask) texts[x.contig].at(x.at) = y.written;
+            if (how == "breaks_gene") {                       // the letter that was taken back, and both odds
+                letter = y.best = y.written;
+                y.gene = 'n';
+                oddsOf(v, y);
+            } else if (how == "masked") {
+                y.placeholder = y.written == 'N';             // nobody knew one
+                letter = y.placeholder ? 'A' : y.written;
+            } else if (how == "corrected") {                  // which letter stood there before is not in the files: any other one
+                y.replaced = true;
+                y.agree = y.forBest;
+                y.chance[static_cast<size_t>(string("ACGT").find(y.best))] = static_cast<float>(1.0 - y.wrong);
+                y.written = letter = y.best == 'A' ? 'C' : 'A';
+            } else if (how == "guess" && certainty::lone(y)) y.action = certainty::Action::Doubt;      // another letter stood there: not one that its read alone made
+            y.oneMolecule = how == "doubtful" && small && mode > 0;
+            if (how == "lone" || how == "guess" || how == "second_look" || y.oneMolecule || (how == "corrected" && small))
+                weak[x.contig][x.at] = 2;                     // small for its row, not for the end it stands at
             rows.push_back(x);
         }
     }
@@ -220,7 +276,7 @@ Run readRun(const string& dir) {
         vector<vector<Part>> parts(scaffoldNames.size());
         std::ifstream f = file(dir + "/scaffolds.agp");
         vector<char> gap(scaffoldNames.size(), 1);
-        size_t next = 0;                                      // the contigs stand in the order of the file
+        vector<char> found(contigs, 0);
         for (string l; std::getline(f, l);) {
             if (l.empty() || l[0] == '#') continue;
             const vector<string> v = fields(l);
@@ -229,13 +285,34 @@ Run readRun(const string& dir) {
             if (gap[s]) { parts[s].push_back({from, to, -1, from, from}); gap[s] = 0; }
             Part& p = parts[s].back();
             p.end = to;
-            if (p.own < 0 && next < contigs && v.at(5) == names[next] && v.at(6) == "1" && std::stoul(v.at(7)) == texts[next].size() && v.at(8) == "+") {
-                p.own = static_cast<int>(next++);
+            const auto c = contig.find(v.at(5));
+            if (p.own < 0 && c != contig.end() && !found[c->second] && v.at(6) == "1" && std::stoul(v.at(7)) == texts[c->second].size() && v.at(8) == "+") {
+                found[c->second] = 1;
+                p.own = static_cast<int>(c->second);
                 p.from = from;
                 p.to = to;
             }
         }
-        if (next != contigs) throw std::runtime_error("scaffolds.agp does not hold the contigs in their order");
+        if (std::count(found.begin(), found.end(), 1) != static_cast<long>(contigs)) throw std::runtime_error("scaffolds.agp does not hold every contig");
+        vector<GapNotes> known(scaffoldNames.size());         // by the letters of the scaffold
+        if (there(dir + "/gaps.tsv")) {
+            std::ifstream g = file(dir + "/gaps.tsv");
+            string l;
+            std::getline(g, l);
+            while (std::getline(g, l)) {
+                const vector<string> v = fields(l);           // scaffold, start, end, component_type, gap_type, length_is, estimate, standard_deviation, repeat_contig, _segment, _length, _copies
+                if (v.at(5) == "counted") continue;
+                GapNote n;
+                n.at = std::stoul(v.at(1)) - 1;
+                n.length = std::stoul(v.at(2)) - n.at;
+                n.kind = v[5] == "estimated" ? GapNote::Length::Estimated : v[5] == "unknown" ? GapNote::Length::Unknown : v[5] == "overlap" ? GapNote::Length::Overlap : GapNote::Length::Unrecorded;
+                n.measured = v.at(6) != "-";
+                if (n.measured) n.estimate = std::stoi(v[6]);
+                if (v.at(7) != "-") n.spread = std::stod(v[7]);
+                if (v.at(9) != "-") { n.repeat = std::stoi(v[9]); n.copies = std::stod(v.at(11)); }
+                known[scaffold.at(v[0])].push_back(n);
+            }
+        }
         for (size_t s = 0; s < parts.size(); ++s) {
             double depth = 0;
             string tag, text(shown[s].size(), 'N');
@@ -251,7 +328,7 @@ Run readRun(const string& dir) {
                 e.tag = tag;
                 e.cov = depth;
                 string whole = shown[s].substr(p.begin, p.end - p.begin);
-                for (char& c : whole) if (c == 'N') c = 'A';   // a trimmed base in doubt: its letter is not in the files
+                for (char& c : whole) c = c == 'N' ? 'A' : upper(c);   // a trimmed base in doubt: its letter is not in the files
                 if (p.own < 0) { e.drop = 1; e.seq = whole; }
                 else {
                     const size_t c = static_cast<size_t>(p.own);
@@ -263,6 +340,8 @@ Run readRun(const string& dir) {
                     e.cutBackSeq = whole.substr(p.to - p.begin);
                     whole = e.cutFrontSeq + e.seq + e.cutBackSeq;
                 }
+                if (k > 0) e.gap = notesWithin(known[s], parts[s][k - 1].end, p.begin);
+                for (GapNote& n : e.gap) n.at = p.begin - parts[s][k - 1].end - n.at;
                 text.replace(p.begin, whole.size(), whole);
                 r.pieces.push_back(std::move(e));
             }
@@ -278,9 +357,9 @@ Run readRun(const string& dir) {
         r.covs = depths;
     }
     r.paths.resize(r.scaffolds.size());
-    vector<size_t> pieceOf;
+    vector<size_t> pieceOf(contigs);                          // the contigs stand in the order of the file, the pieces in that of the scaffolds
     std::map<string, size_t> byName;
-    for (size_t i = 0; i < r.pieces.size(); ++i) if (!r.pieces[i].drop) { byName[r.pieces[i].name] = i; pieceOf.push_back(i); }
+    for (size_t i = 0; i < r.pieces.size(); ++i) if (!r.pieces[i].drop) { byName[r.pieces[i].name] = i; pieceOf[contig.at(r.pieces[i].name)] = i; }
 
     r.judged = r.scaffolds;
     for (Row& x : rows) {
@@ -357,6 +436,7 @@ Run readRun(const string& dir) {
                 p2::ClosureResult again = p2::closeWalk(s, walk, r.graph);
                 // The way that closes the circle may be one that the reads chose (closureRoutes): what the graph says at the ends must agree.
                 if (!walk.empty() && again.outLast == c.outLast && again.inFirst == c.inFirst && again.alts == c.alts) {
+                    if (!again.closed && env::on("TESSERACT_RING_PROOF_ROUTES", false)) { again.closed = true; again.seq = text; }   // closed by the reads
                     p2::lookForTurns(again, walk, r.graph);
                     c.turn = again.turn;
                     c.turnAt = again.turnAt;
@@ -392,7 +472,7 @@ Run readRun(const string& dir) {
         while (left < n && weak[i][left]) ++left;
         while (right > left && weak[i][right - 1]) --right;
         for (size_t k = 0; k < n; ++k)
-            if (weak[i][k]) {
+            if (weak[i][k] == 1 || (weak[i][k] && (k < left || k >= right))) {
                 r.placed.editRows.push_back(string(k < left || k >= right ? "weak-end" : "weak") + "\t-\t" + std::to_string(k) + "\t" + std::to_string(k + 1) + "\t1");
                 r.placed.editPieces.push_back(pieceOf[i]);
             }
@@ -423,20 +503,30 @@ void must(bool good, const string& error) { if (!good) throw std::runtime_error(
 // As assembler.cpp writes them.
 void write(Run& r, const string& dir) {
     string error;
+    giveUpHeldTwice(r.pieces, r.scaffolds, r.judged, r.uncertain);        // a run of long ago may still show them
+    const vector<size_t> kept = dropEmptyScaffolds(r.pieces, r.scaffolds, r.uncertain);
+    keepOnly(kept, r.scaffolds);
+    keepOnly(kept, r.tags);
+    keepOnly(kept, r.covs);
+    keepOnly(kept, r.paths);
+    keepOnly(kept, r.blocks);
+    keepOnly(kept, r.phases);
+    keepOnly(kept, r.judged);
     vector<string> scaffoldNames, texts = r.scaffolds;
     bool gaps = false;
     for (size_t s = 0; s < texts.size(); ++s) {
         scaffoldNames.push_back(named(s + 1, texts[s], r.covs[s], r.tags[s]));
         gaps = gaps || texts[s].find('N') != string::npos;
-        certainty::applyMask(texts[s], scaffoldNames[s], r.judged, r.uncertain, s, 0, nullptr);
+        certainty::applyMask(texts[s], scaffoldNames[s], r.judged, r.uncertain, s, 0, nullptr, certainty::smallLetters());
     }
     if (gaps) must(writeFasta(dir + "/scaffolds.fasta", texts, scaffoldNames, 80, error), error);
 
-    vector<size_t> live;
-    for (size_t i = 0; i < r.pieces.size(); ++i) {
-        if (r.pieces[i].drop) continue;
-        live.push_back(i);
-        r.pieces[i].name = named(live.size(), r.pieces[i].seq, r.pieces[i].cov, r.pieces[i].tag);
+    const vector<size_t> live = oneplace::fileOrder(r.pieces, r.blocks, r.phases, &r.stage);
+    vector<size_t> rank(r.pieces.size(), 0);
+    for (size_t j = 0; j < live.size(); ++j) {
+        rank[live[j]] = j;
+        EmitPiece& p = r.pieces[live[j]];
+        p.name = named(j + 1, p.seq, p.cov, p.tag);
     }
     vector<vector<char>> weak(r.pieces.size()), weakEnd(r.pieces.size());
     for (const size_t i : live) { weak[i].assign(r.pieces[i].seq.size(), 0); weakEnd[i] = weak[i]; }
@@ -456,7 +546,7 @@ void write(Run& r, const string& dir) {
         while (right > left && (weak[i][right - 1] || weakEnd[i][right - 1])) --right;
         for (size_t k = 0; k < n; ++k) if (weakEnd[i][k] && (k < left || k >= right)) weak[i][k] = 1;
     }
-    std::stable_sort(tips.begin(), tips.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::stable_sort(tips.begin(), tips.end(), [&](const auto& a, const auto& b) { return rank[a.first] < rank[b.first]; });
     for (const auto& t : tips) {
         const size_t from = std::stoul(t.second.at(2)), to = std::stoul(t.second.at(3)), n = r.pieces[t.first].seq.size();
         if (from != 0 && to != n) continue;
@@ -467,6 +557,7 @@ void write(Run& r, const string& dir) {
     rows.insert(rows.end(), others.begin(), others.end());
     must(p2::writeEditLog(dir + "/p2_edits.tsv", rows, error), error);
 
+    const vector<string> edits = std::move(rows);
     vector<string> names;
     texts.clear();
     rows.clear();
@@ -474,21 +565,28 @@ void write(Run& r, const string& dir) {
         const EmitPiece& p = r.pieces[i];
         string t = p.seq;
         for (size_t k = 0; k < t.size(); ++k) if (weak[i][k]) t[k] = static_cast<char>(t[k] - 'A' + 'a');
-        certainty::applyMask(t, p.name, r.judged, r.uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), &rows);
+        certainty::applyMask(t, p.name, r.judged, r.uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), &rows, certainty::smallLetters());
         names.push_back(p.name);
         texts.push_back(std::move(t));
     }
+    p2::keepTipsSmall(texts, names, edits);
     for (const late::Piece& p : r.behind) { names.push_back(named(names.size() + 1, p.text, p.depth, "_short")); texts.push_back(p.text); }
     must(writeFasta(dir + "/contigs.fasta", texts, names, 80, error), error);
     if (r.certain || !rows.empty()) {                         // letters may be left open here for the first time
         std::ofstream o(dir + "/base_certainty.tsv");
-        o << certainty::tableHeader() << '\n';
-        for (const string& x : rows) o << x << '\n';
+        const auto taken = [](const string& x) { return x.find("\tbreaks_gene\t") != string::npos; };
+        const bool genes = std::any_of(rows.begin(), rows.end(), taken);      // then every row has one field more
+        o << certainty::tableHeader() << (genes ? "\treads_and_gene" : "") << '\n';
+        for (const string& x : rows) o << x << (genes && !taken(x) ? "\t." : "") << '\n';
         must(static_cast<bool>(o.flush()), "cannot write " + dir + "/base_certainty.tsv");
     }
     if (r.replicons) must(p2::writeRepliconsTsv(dir + "/replicons.tsv", r.stage, r.pieces, error), error);
     AgpGfaStats st;
-    if (gaps) must(writeAgpV2(dir + "/scaffolds.agp", r.scaffolds, scaffoldNames, r.pieces, r.gapEvidence, st, error), error);
+    if (gaps) {
+        vector<GapRow> table;
+        must(writeAgpV2(dir + "/scaffolds.agp", r.scaffolds, scaffoldNames, r.pieces, r.gapEvidence, st, error, 1, &table), error);
+        must(writeGapTable(dir + "/gaps.tsv", table, scaffoldNames, r.pieces, r.graph, [](const string& contig, size_t, size_t) { return contig; }, error), error);
+    }
     size_t segments = 0, links = 0;
     must(writeGfa(dir + "/assembly_graph.gfa", r.graph, contigPathsV2(r.scaffolds, r.paths, r.graph, r.pieces, st), segments, links, error), error);
 }
@@ -504,13 +602,15 @@ int main(int argc, char** argv) {
                              "  --rewrite: write the files anew even when nothing changes, instead of copies (a test of the reader)\n");
         return 2;
     }
+    const bool asked = std::getenv("TESSERACT_SMALL_LETTERS") != nullptr;
     rules::apply();
     for (const char* v : {"TESSERACT_MOSAIC", "TESSERACT_SECOND_LAYER", "TESSERACT_RING_PROOF"}) setenv(v, "1", 0);
     try {
         const string in = argv[1], out = argv[4];
         if (there(out) && !std::filesystem::is_empty(out)) throw std::runtime_error(out + " holds files already");
+        for (const char* f : {argv[2], argv[3]}) if (!std::ifstream(f)) throw std::runtime_error(string("cannot read ") + f);
         const late::Modes modes = late::modes();
-        Run r = readRun(in);
+        Run r = readRun(in, asked);
         oneplace::Records rec;
         rec.pieces = &r.pieces; rec.scaffolds = &r.scaffolds; rec.tags = &r.tags; rec.covs = &r.covs; rec.paths = &r.paths;
         rec.blocks = &r.blocks; rec.phases = &r.phases; rec.groups = r.groups; rec.graph = &r.graph;
@@ -527,9 +627,10 @@ int main(int argc, char** argv) {
         t.pieces = r.addPieces;
         t.pairs = r.pairs;
         const late::Done d = late::run(t, modes);
+        for (const auto& l : util::stepsLeftOut()) throw std::runtime_error(l.first + ": " + l.second);   // a copy would look like a result
         std::filesystem::create_directories(out);
         if (d.wrote() || rewrite) write(r, out);
-        else for (const char* f : {"contigs.fasta", "scaffolds.fasta", "scaffolds.agp", "assembly_graph.gfa", "base_certainty.tsv", "replicons.tsv", "p2_edits.tsv"})
+        else for (const char* f : {"contigs.fasta", "scaffolds.fasta", "scaffolds.agp", "gaps.tsv", "assembly_graph.gfa", "base_certainty.tsv", "replicons.tsv", "p2_edits.tsv"})
             if (there(in + "/" + f)) std::filesystem::copy_file(in + "/" + f, out + "/" + f);
         std::fprintf(stderr, "[late-steps] opened=%zu rewritten=%zu joins=%zu links=%zu circles_taken_back=%zu%s\n", d.opened.opened, d.opened.rewritten, d.layer.joins, d.layer.links, d.circles,
                      d.wrote() ? "" : " nothing changed, the files are copies");

@@ -462,6 +462,41 @@ void markTests() {
         expect(st.ambiguous == 1 && st.located == 1 && written[0] == written[1] && written[0].substr(400, 10) == "acGTtGCAAc" && edits.size() == 2,
                "a junction found twice is marked at both places");
     }
+    {   // The letter of one of two genomes, and how likely it is that of the other one.
+        ds::Junction open = j;
+        open.gap = "C";
+        open.other = 'A';
+        open.reads = 20;
+        open.otherReads = 33;
+        open.blank = true;
+        open.wrong = 0.02;
+        ds::Junction partner = open;               // the two genomes have the same letters around the place: each junction is found in both contigs
+        partner.gap = "A";
+        partner.other = 'C';
+        std::swap(partner.reads, partner.otherReads);
+        // for each contig (the first one is turned) the letter that is said to be its own; "?" where nothing is known of it, "-" where nothing was said
+        const auto said = [&](const std::string& first, const std::string& second, const std::vector<ds::Junction>& all) {
+            const std::vector<std::string> now = {ts::reverseComplement(A + first + B), A + second + B};
+            std::string out = "--";
+            for (const ts::certainty::GenomeLetter& l : ds::genomeLetters(now, all)) {
+                const bool back = l.record == 0;
+                expect(l.record < 2 && l.position == 400 && l.written == now[l.record][400], "the place and the letter that stands there");
+                expect(back ? (l.best == 'T' && l.other == 'G') || (l.best == 'G' && l.other == 'T') : (l.best == 'A' && l.other == 'C') || (l.best == 'C' && l.other == 'A'), "both letters, on the strand of the contig");
+                expect((l.best == (back ? 'G' : 'C')) == (l.reads == 20) && l.reads + l.otherReads == 53, "the reads behind either");
+                if (l.wrong < 1) expect(l.wrong == 0.02 && l.best == l.written, "the chance speaks of the letter that stands there");
+                char& at = out[l.record];
+                at = at == '?' || l.wrong >= 1 ? '?' : l.best;
+            }
+            return out;
+        };
+        expect(said("A", "C", {open, partner}) == "TC" && said("C", "A", {open, partner}) == "GA", "each junction speaks for the contig that shows its letter, in either order");
+        expect(said("A", "A", {open, partner}) == "??" && said("C", "C", {open, partner}) == "??", "both contigs show the same letter: one of them has been changed, nothing is known");
+        expect(said("A", "T", {open, partner}) == "??", "a letter that neither genome has");
+        expect(said("A", "C", {open}) == "-C", "one junction, one contig");
+        const std::vector<std::string> one = {std::string(600, 'G'), A + "A" + B};
+        const auto alone = ds::genomeLetters(one, {open});
+        expect(alone.size() == 1 && alone[0].record == 1 && alone[0].wrong == 1, "the only contig found shows the letter of the other genome: nothing is known");
+    }
     {   // Flank bases the crossing read contradicts: the base next to the gap on the left, the third behind it on the right.
         ds::Junction f = j;
         f.weakLeft.assign(60, 0);
@@ -1520,7 +1555,7 @@ void guardTests() {
 
 int main() {
     testenv::clearTesseractEnv();
-    char templ[] = "/tmp/tesseract-dropout-single-XXXXXX";
+    testenv::Scratch templ("tesseract-dropout-single");
     const char* tmp = mkdtemp(templ);
     if (!tmp) { std::fprintf(stderr, "FAIL: temporary directory\n"); return 1; }
     directory = tmp;

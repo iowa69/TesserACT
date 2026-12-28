@@ -2,6 +2,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -9,6 +11,7 @@
 
 #include <sys/stat.h>
 
+#include "rule_count.h"
 #include "rules.h"
 #include "assembler.h"
 #include "defaults.h"
@@ -57,7 +60,8 @@ void usage() {
         "  tesseract-asm -s single.fq.gz -o OUTDIR\n"
         "\n"
         "INPUT\n"
-        "  -1, --read1 FILE        forward reads (FASTQ/FASTA, optionally gzipped)\n"
+        "  -1, --read1 FILE        forward reads (FASTQ/FASTA, optionally gzipped; qualities\n"
+        "                          in Phred+33)\n"
         "  -2, --read2 FILE        reverse reads\n"
         "      --12 FILE           interleaved paired reads in one file\n"
         "  -s, --single FILE       unpaired reads\n"
@@ -65,6 +69,36 @@ void usage() {
         "OUTPUT\n"
         "  -o, --out DIR           output directory (default: tesseract_out)\n"
         "      --min-contig N      minimum contig length to report (default: 2*k)\n"
+        "\n"
+        "METAGENOMES\n"
+        "      --meta              the sample is a mixture of organisms: assemble it as a\n"
+        "                          metagenome. Never chosen by the program; without this\n"
+        "                          option every sample is treated as one isolate\n"
+        "\n"
+        "UNCERTAIN LETTERS\n"
+        "      --uncertain-letters N|single-read|lower\n"
+        "                          how a letter is written that the reads do not prove.\n"
+        "                          lower (default): the most probable letter, always in\n"
+        "                          lower case. An N then means: no read shows a letter\n"
+        "                          there, or (in an isolate) the most probable letter is\n"
+        "                          uncertain and would have broken a gene. In an isolate\n"
+        "                          all reads are asked about these letters once more, on\n"
+        "                          the finished text. N: every such letter as N\n"
+        "                          (default with --mode conservative, but not with\n"
+        "                          --meta). single-read: in lower case when one read\n"
+        "                          shows it and none contradicts, otherwise N.\n"
+        "                          base_certainty.tsv lists them all, with the chance that\n"
+        "                          the letter is wrong\n"
+        "      --cut-at-n          cut every contig at each N and leave the N out (default:\n"
+        "                          off), for isolates and with --meta: contigs.fasta then\n"
+        "                          holds none. Letters in lower case are not cut at: with\n"
+        "                          --uncertain-letters N every letter that the reads do not\n"
+        "                          prove is a cut. The pieces keep the number of their contig\n"
+        "                          and are counted, ..._cut1, ..._cut2; a circle that is cut\n"
+        "                          is linear. Pieces shorter than --min-contig (without it:\n"
+        "                          2*k, but the longest piece of a contig always stays) are\n"
+        "                          left out. scaffolds.fasta keeps every letter and every N;\n"
+        "                          cut_at_n.tsv lists all pieces, the N and what was left out\n"
         "\n"
         "ORGANISM MODEL\n"
         "      --organism NAME     use the bundled model for this organism, the file\n"
@@ -114,9 +148,22 @@ void usage() {
         "                          is an error, not a warning.\n"
         "\n"
         "MODES\n"
-        "      --mode NAME         fast | standard (default) | careful | aggressive\n"
+        "      --mode NAME         conservative | normal (default) | bold: how far a contig\n"
+        "                          may go, for isolates and with --meta\n"
+        "                          conservative  shorter contigs, fewer wrong joins: open\n"
+        "                                     ends are joined from 100 to 1 on; the steps\n"
+        "                                     that join on a few read pairs and a short\n"
+        "                                     overlap, or lengthen an end by one molecule,\n"
+        "                                     are off. In an isolate a letter that the\n"
+        "                                     reads do not prove is N, not in lower case\n"
+        "                          normal     balanced; what the benchmarks use, also called\n"
+        "                                     standard\n"
+        "                          bold       goes on where the evidence is thin: longer\n"
+        "                                     contigs, and more errors in them\n"
+        "                          A switch that is set by hand wins over its mode; the log\n"
+        "                          says how many rules of its own the mode has. Or one of\n"
+        "                          the older modes: fast | careful | aggressive\n"
         "                          fast       fewer k values, no polishing\n"
-        "                          standard   balanced; what the benchmarks use\n"
         "                          careful    denser k ladder, more simplification, 2 polish\n"
         "                                     passes; its tie ratio (1.4) is below the 1.4.0\n"
         "                                     standard default (3.0), so it is no longer the\n"
@@ -175,7 +222,9 @@ void usage() {
         "\n"
         "GENERAL\n"
         "  -t, --threads N         worker threads (default: all cores)\n"
-        "      --max-memory GB     abort cleanly above this much RAM (default: 80%% of total)\n"
+        "      --max-memory GB     stop when the counting of k-mers goes above this much RAM\n"
+        "                          (default: 80%% of total); the other steps are not stopped,\n"
+        "                          a warning says when the run went above it\n"
         "  -q, --quiet             suppress progress output\n"
         "  -v, --version           print version\n"
         "  -h, --help              print this message\n"
@@ -266,8 +315,18 @@ static bool sameFile(const std::string& a, const std::string& b) {
 }
 
 int main(int argc, char** argv) {
+    ts::util::keepLittleFreed();
     // One button: the rules of this version act unless the user says otherwise (rules.h).
-    ts::rules::apply();
+    // A metagenome only on request: the option is looked for here because the rules have to be set before anything
+    // reads them, and it is read again with the others below.
+    bool metaWord = false;
+    for (int i = 1; i < argc; ++i) metaWord = metaWord || std::strcmp(argv[i], "--meta") == 0;
+    const char* modeWord = "normal";    // of --mode; the last one counts, as below
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) modeWord = argv[i + 1];
+        if (std::strcmp(argv[i], "--aggressive") == 0) modeWord = "aggressive";
+    }
+    ts::rules::apply(metaWord, modeWord);
     // Recorded verbatim so the reports can say what produced them.
     std::string invocation;
     for (int i = 0; i < argc; ++i) {
@@ -423,11 +482,22 @@ int main(int argc, char** argv) {
         else if (a == "--simplify-rounds") { opt.simplifyRounds = static_cast<int>(intInRange(needValue(i, "--simplify-rounds"), "--simplify-rounds", 1, 200)); opt.userSetRounds = true; }
         else if (a == "--polish-passes") { opt.polishPasses = static_cast<int>(intInRange(needValue(i, "--polish-passes"), "--polish-passes", 0, 100)); opt.userSetPolishPasses = true; }
         else if (a == "--aggressive") opt.mode = RunMode::Aggressive;
+        else if (a == "--meta") opt.metagenome = true;
+        else if (a == "--cut-at-n") ::setenv("TESSERACT_CUT_AT_N", "1", 1);
+        else if (a == "--uncertain-letters") {
+            const std::string w = needValue(i, "--uncertain-letters");
+            const char* v = w == "N" || w == "n" ? "0" : w == "single-read" ? "1" : w == "lower" ? "2" : nullptr;
+            if (!v) {
+                std::fprintf(stderr, "error: unknown value '%s' for --uncertain-letters (expected N, single-read or lower)\n", w.c_str());
+                return 1;
+            }
+            ::setenv("TESSERACT_SMALL_LETTERS", v, 1);
+        }
         else if (a == "--mode") {
             const std::string m = needValue(i, "--mode");
             if (!parseRunMode(m, opt.mode)) {
                 std::fprintf(stderr,
-                             "error: unknown mode '%s' (expected fast, standard, careful or aggressive)\n",
+                             "error: unknown mode '%s' (expected conservative, normal, bold, fast, careful or aggressive)\n",
                              m.c_str());
                 return 1;
             }
@@ -470,6 +540,32 @@ int main(int argc, char** argv) {
     if (organismForce && !detectCli) {
         std::fprintf(stderr, "error: unknown option '--organism-force'\nRun 'tesseract-asm --help' for usage.\n");
         return 1;
+    }
+    if (opt.metagenome != metaWord) {   // "-o --meta": the word was the value of another option
+        std::fprintf(stderr, "error: '--meta' was read as the value of another option\n");
+        return 2;
+    }
+    if (opt.metagenome && !opt.organism.empty()) {
+        std::fprintf(stderr, "error: --meta and --organism cannot be used together: a model describes one organism, a metagenome holds many\n");
+        return 2;
+    }
+    RunMode asked = RunMode::Standard;
+    if (!parseRunMode(modeWord, asked) || asked != opt.mode) {
+        std::fprintf(stderr, "error: '--mode' or '--aggressive' was read as the value of another option\n");
+        return 2;
+    }
+    if (const char* set = env::text("TESSERACT_RULES")) if ((opt.mode == RunMode::Conservative || opt.mode == RunMode::Bold) && std::strcmp(set, "release") == 0) {
+        std::fprintf(stderr, "error: --mode %s needs the rules of this version; TESSERACT_RULES=%s switches them off\n", runModeName(opt.mode), set);
+        return 2;
+    }
+    if (opt.mode == RunMode::Conservative || opt.mode == RunMode::Bold) {
+        size_t count = 0;
+        rules::modeTable(runModeName(opt.mode), count, opt.metagenome);
+        std::fprintf(stderr, "[mode] name=%s rules=%zu in_force=%zu\n", runModeName(opt.mode), count, rules::modeInForce(runModeName(opt.mode), opt.metagenome));
+    }
+    if (const char* set = env::text("TESSERACT_RULES")) if (opt.metagenome && std::strcmp(set, "release") == 0) {
+        std::fprintf(stderr, "error: --meta needs the rules of this version; TESSERACT_RULES=%s switches them off\n", set);
+        return 2;
     }
     // Every TESSERACT_* flag is checked against its declared kind and range before any
     // work starts, and each one that is set is recorded as "[config] NAME=<parsed value>".
@@ -588,7 +684,16 @@ int main(int argc, char** argv) {
     opt.commandLine = invocation;
     Assembler asmb(std::move(opt));
     std::string error;
-    if (!asmb.run(error)) {
+    bool finished = false;
+    try {
+        finished = asmb.run(error);
+    } catch (const std::bad_alloc&) {
+        error = "not enough memory: a step asked for more than this process may have; " + util::humanBytes(static_cast<double>(util::peakMemoryBytes())) + " were in use at most";
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    fired::log();
+    if (!finished) {
         std::fprintf(stderr, "error: %s\n", error.c_str());
         return 1;
     }

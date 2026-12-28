@@ -3,6 +3,8 @@
 #include "assembler.h"
 #include "thin_cores.h"
 #include "late_steps.h"
+#include "thin_places.h"
+#include "depth_flow.h"
 #include "defaults.h"
 #include "polish_quality.h"
 
@@ -12,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
+#include <functional>
 #include <memory>
 #include <ctime>
 #include <system_error>
@@ -22,16 +26,22 @@
 
 #include "carry_gate.h"
 #include "correct.h"
+#include "last_witness.h"
+#include "letter_rates.h"
+#include "memory_plan.h"
 #include "deep_norm.h"
+#include "deep_own.h"
 #include "dev_fork_batch.h"
 #include "emit_fixflags.h"
 #include "emit_post.h"
 #include "dropout_bridge.h"
 #include "tip_overlap.h"
 #include "counter.h"
+#include "cut_at_n.h"
 #include "ec_fit.h"
 #include "end_stage.h"
 #include "envflags.h"
+#include "error_pieces.h"
 #include "fill_check.h"
 #include "evaluate.h"
 #include "gapfill.h"
@@ -39,6 +49,8 @@
 #include "gapfill_thread.h"
 #include "gap_evidence.h"
 #include "gap_posterior.h"
+#include "gene_veto.h"
+#include "gene_witness.h"
 #include "mappolish.h"
 #include "om2_clonal.h"
 #include "om2_close.h"
@@ -48,15 +60,18 @@
 #include "p2_emit.h"
 #include "p2_emitb.h"
 #include "one_place.h"
+#include "own_copy.h"
 #include "pairends.h"
 #include "replicon.h"
 #include "core_wiring.h"
+#include "shared_flow.h"
 #include "gfa.h"
 #include "graph_fix_flags.h"
 #include "dm_audit.h"
 #include "ledger.h"
 #include "polish.h"
 #include "polish_locus.h"
+#include "rule_count.h"
 #include "short_pieces.h"
 #include "thin_organism.h"
 #include "base_certainty.h"
@@ -69,8 +84,12 @@
 #include "report_graph.h"
 #include "report_graph_view.h"
 #include "util.h"
+#include "weak_letters.h"
 #include "v18_flags.h"
 #include "version.h"
+#include "wiring_dump.h"
+#include "word_places.h"
+#include "second_layer_parallel.h"
 #include "steady_sort.h"
 
 namespace ts {
@@ -83,13 +102,17 @@ const char* runModeName(RunMode m) {
         case RunMode::Standard:   return "standard";
         case RunMode::Careful:    return "careful";
         case RunMode::Aggressive: return "aggressive";
+        case RunMode::Conservative: return "conservative";
+        case RunMode::Bold:       return "bold";
     }
     return "standard";
 }
 
 bool parseRunMode(const std::string& s, RunMode& out) {
     if (s == "fast")       { out = RunMode::Fast; return true; }
-    if (s == "standard")   { out = RunMode::Standard; return true; }
+    if (s == "standard" || s == "normal") { out = RunMode::Standard; return true; }
+    if (s == "conservative") { out = RunMode::Conservative; return true; }
+    if (s == "bold")       { out = RunMode::Bold; return true; }
     if (s == "careful")    { out = RunMode::Careful; return true; }
     if (s == "aggressive") { out = RunMode::Aggressive; return true; }
     return false;
@@ -104,6 +127,8 @@ void AssemblyOptions::applyMode() {
             if (!userSetPolishPasses) polishPasses = 0;
             break;
         case RunMode::Standard:
+        case RunMode::Conservative:   // what these two change stands in rules.cpp and is set before the options are read
+        case RunMode::Bold:
             break;
         case RunMode::Careful:
             // More simplification passes and stricter joins: fewer but better
@@ -127,18 +152,63 @@ void AssemblyOptions::applyMode() {
     if (polishPasses <= 0) polish = false;
 }
 
+// Keeps the reads of these libraries in memory for the steps that go through them again and again, where there is room beside these steps; else
+// their files are read again each time, which changes nothing but the time. total: memory of the machine, half of which may be used; 0 = only
+// what the run has needed before.
+static void keepReads(std::vector<certainty::Library>& of, double letters, double single, const SequenceStore& reads, long long total, const char* steps) {
+    const double n = static_cast<double>(reads.size()), bases = static_cast<double>(reads.totalBases()), GB = 1073741824.0;
+    const long long now = util::currentMemoryBytes(), free = util::freeMemoryBytes();
+    const size_t room = memplan::roomForReads(letters, n, bases, now, util::peakMemoryBytes(), total, free, single);
+    certainty::hold(of, room);
+    size_t held = 0;
+    for (const certainty::Library& f : of) if (f.held) held += f.held->bytes();
+    std::fprintf(stderr, "[memory] reads kept for %s: %.1f MB%s (in use %.2f GB, free %.2f GB%s, the steps need %.2f GB, room for reads %.2f GB)\n", steps, static_cast<double>(held) / 1048576.0,
+                 held ? "" : "; their files are read again for each of them", static_cast<double>(now) / GB, static_cast<double>(free) / GB, free > 0 ? "" : " = unknown",
+                 memplan::lastSteps(letters, n, bases, single) / GB, static_cast<double>(room) / GB);
+}
+
 Assembler::Assembler(AssemblyOptions opt) : opt_(std::move(opt)) {
     if (opt_.threads <= 0) {
         unsigned hc = std::thread::hardware_concurrency();
         opt_.threads = hc ? static_cast<int>(hc) : 4;
     }
     opt_.applyMode();
-    if (opt_.maxMemoryBytes <= 0) {
+    memoryAsked_ = opt_.maxMemoryBytes > 0;
+    util::allowMemory(opt_.maxMemoryBytes);
+    if (!memoryAsked_) {
         // Leave headroom for the graph and the read store, which live alongside
         // the counting tables.
         const long long total = util::totalMemoryBytes();
         opt_.maxMemoryBytes = total > 0 ? static_cast<long long>(total * 0.8) : 0;
     }
+}
+
+bool Assembler::foretellMemory_(const CountingStats& counted, std::string& error) {
+    memplan::Sample s;
+    s.reads = static_cast<double>(reads_.size());
+    s.bases = static_cast<double>(reads_.totalBases());
+    const double originals = static_cast<double>(reads_.originalQualityBytes());
+    s.store = 0.5 * s.bases + 8 * s.reads + (reads_.originalsHidden() ? 0 : originals);
+    s.early = reads_.originalsHidden() ? originals : 0;
+    // Where words seen once stay in the graph, correction still takes nearly all of those away that are errors.
+    const double twice = static_cast<double>(counted.distinctKmers) - (counted.histogram.size() > 1 ? static_cast<double>(counted.histogram[1]) : 0.0);
+    s.counted = static_cast<double>(counted.distinctKmers);
+    s.twice = twice;
+    s.threads = opt_.threads;
+    s.words = env::integer("TESSERACT_ONCE_WORDS", 0) > 0 ? std::min(static_cast<double>(counted.distinctKmers), 1.1 * twice) : static_cast<double>(counted.solidKmers);
+    s.letters = 1.25 * std::min(twice, static_cast<double>(counted.solidKmers));      // close genomes share words of this length that they no longer share at the last rung
+    // The words seen once do not tell the letters under one molecule from errors. Those seen three times are hardly ever errors, and there are somewhat
+    // more of them than of such letters (a simulated metagenome: 6.1 million and 4.5; a small one: 1.0 and 0.55).
+    const double thrice = counted.histogram.size() > 3 ? static_cast<double>(counted.histogram[3]) : 0.0;
+    s.single = lettersOfOne_ = certainty::smallLetters() != 0 ? thrice : 0;
+    const long long free = util::availableMemoryBytes(), now = util::currentMemoryBytes();
+    std::vector<memplan::Step> steps = memplan::forecast(s);
+    steps.insert(steps.begin(), {"so far", static_cast<double>(util::peakMemoryBytes())});
+    const memplan::Verdict v = memplan::judge(steps, opt_.maxMemoryBytes, memoryAsked_, free > 0 ? free + now : 0);
+    std::fprintf(stderr, "%s\n[memory] counted words=%.0f twice=%.0f solid=%llu reads=%.0f bases=%.0f originals=%.0f MB thrice=%.0f\n", v.line.c_str(), static_cast<double>(counted.distinctKmers), twice,
+                 static_cast<unsigned long long>(counted.solidKmers), s.reads, s.bases, originals / 1048576.0, thrice);
+    if (v.stop) error = "this sample needs far more memory than --max-memory allows: " + v.line;
+    return !v.stop;
 }
 
 // Drop rungs off the TOP of the ladder whose k-mer coverage will be too thin to assemble.
@@ -341,123 +411,196 @@ struct GapProbeRollKmer {
     static uint64_t hash(const Key& x) { return kmerHash(x); }
 };
 
-// An open-addressing map from a probe k-mer to a 64-bit value, with the three operations the
-// nominator used on its std::unordered_map: emplace (insert unless the key is present), find and
-// size. It is never iterated, so nothing depends on where a key lands. It doubles when a new key
-// would take it past half full and has no upper bound. A slot is free while its value is kFree,
-// which the nominator never stores: its values are a tip or a placement, (unitig << 1) | bit with
-// a 32-bit unitig id, or its "ambiguous" marker UINT64_MAX - 1.
+// The index of the probes of one 64-bit word: where they stand in the neighbourhoods, 10 bytes for a letter. Of an assembled
+// metagenome nearly every unitig is one, and the map below takes 32 to 64 bytes for a letter. find() gives what the map holds.
+class GapPlaceIndex {
+public:
+    static constexpr uint64_t kNone = UINT64_MAX, kAmbiguous = UINT64_MAX - 2;   // as GapProbeIndex and its caller have them
+
+    // `nodes`: whose words these are, one after the other. With the fix a word stands for its placement in a node, or for
+    // kAmbiguous where it has two; without it for the first of the nodes, by its rank.
+    void build(const UnitigGraph& g, const std::vector<uint32_t>& nodes, bool fix, int k, int threads, size_t& indexed, size_t& ambiguous) {
+        nodes_ = &nodes; fix_ = fix; k_ = k;
+        std::vector<const std::string*> texts;
+        texts.reserve(nodes.size());
+        for (const uint32_t u : nodes) texts.push_back(&g.nodes[u].seq);
+        words_ = WordPlaces(texts, k, threads);
+        constexpr size_t kPart = 1 << 14;
+        std::atomic<size_t> all{0}, doubled{0};
+        secondlayer::parallel((words_.buckets() + kPart - 1) / kPart, threads, [&](size_t part) {
+            size_t a = 0, d = 0;
+            words_.eachWord(part * kPart, std::min(words_.buckets(), (part + 1) * kPart), [&](size_t i, size_t j) {
+                if (fix_ && ownReverse(*texts[*words_.at(i) >> 33], (*words_.at(i) >> 1) & 0xFFFFFFFFULL)) return;
+                ++a;
+                d += fix_ && placement(i, j) == kAmbiguous;
+            });
+            all += a;
+            doubled += d;
+        });
+        indexed = all;
+        ambiguous = doubled;
+    }
+
+    uint64_t find(const GapProbeRoll64& w) const {
+        if (fix_ && w.palindrome()) return kNone;
+        const auto at = words_.find(w.canonical());
+        if (at.first == at.second) return kNone;
+        return fix_ ? placement(at.first.index(), at.second.index()) : *at.first >> 33;
+    }
+
+private:
+    uint64_t placement(size_t i, size_t j) const {
+        const auto of = [&](size_t x) { const uint64_t p = *words_.at(x); return static_cast<uint64_t>((*nodes_)[p >> 33]) << 1 | (p & 1); };
+        const uint64_t first = of(i);
+        while (++i < j) if (of(i) != first) return kAmbiguous;
+        return first;
+    }
+    bool ownReverse(const std::string& s, size_t at) const {
+        if (k_ % 2 != 0) return false;
+        for (size_t i = 0, n = static_cast<size_t>(k_); i < n / 2; ++i) if (baseCode(s[at + i]) != 3 - baseCode(s[at + n - 1 - i])) return false;
+        return true;
+    }
+
+    WordPlaces words_;
+    const std::vector<uint32_t>* nodes_ = nullptr;
+    bool fix_ = false;
+    int k_ = 0;
+};
+
+// An open-addressing map from a probe k-mer to a 64-bit value, filled by several threads at once: emplace, then seal, then find.
+// It is never iterated, so nothing depends on where a key lands. reserve() makes room for every key that may come, at most half
+// of the places taken. A place holds the value plus two; 0 is free, 1 is being written.
 //
 // In front of the table is a one-bit-per-bucket filter, addressed by the high bits of the hash
-// the table addresses by its low bits. emplace sets the bit of every key it stores and seal()
-// rebuilds the filter from the table, so at every moment each key in the table has its bit set:
-// a clear bit proves the key absent and a set bit only sends the lookup on to the table. The
-// filter cannot change an answer, in any order of emplace, seal and find. Until seal() it is 64
-// one-bits, so every lookup goes to the table. seal() sizes it to at least eight buckets per key,
-// which is what keeps a read that lies outside every tip neighbourhood, the common case, out of
-// a table larger than the cache.
+// the table addresses by its low bits. seal() makes it from the table, at least eight buckets per key: a clear bit proves the
+// key absent and a set bit only sends the lookup on to the table. That is what keeps a read that lies outside every tip
+// neighbourhood, the common case, out of a table larger than the cache.
 template <class Roll>
 class GapProbeIndex {
 public:
     using Key = typename Roll::Key;
-    static constexpr uint64_t kFree = UINT64_MAX;
 
-    GapProbeIndex() : slots_(1024, Slot{Key(), kFree}), filter_(1, ~uint64_t{0}), filterShift_(58) {}
-
-    size_t size() const { return size_; }
-
-    // The value held under `key`, after storing `val` there if the key was absent.
-    uint64_t& emplace(const Key& key, uint64_t val, bool& inserted) {
-        const uint64_t h = Roll::hash(key);
-        size_t i = probe(key, h);
-        inserted = slots_[i].val == kFree;
-        if (inserted) {
-            // Only a new key needs room: a key that is already present never grows the table.
-            if ((size_ + 1) * 2 > slots_.size()) {
-                grow();
-                i = probe(key, h);
-            }
-            slots_[i].key = key;
-            slots_[i].val = val;
-            ++size_;
-            const uint64_t f = h >> filterShift_;
-            filter_[f >> 6] |= uint64_t{1} << (f & 63);
-        }
-        return slots_[i].val;
+    void reserve(size_t keys) {
+        size_t n = 1024;
+        while (n < keys * 2) n *= 2;
+        slots_ = ZeroedArray<Slot>(n);
     }
 
-    // Sizes the filter for the keys now in the table: call it once the table is filled. Lookups
-    // are right without it, and after a later emplace too, because emplace keeps the filter
-    // complete; they are only slower.
-    void seal() {
-        int bits = 10;
-        while (bits < 62 && (size_t{1} << bits) < size_ * 8) ++bits;
-        const int shift = 64 - bits;
-        std::vector<uint64_t> filter((size_t{1} << bits) / 64, 0);
-        for (const Slot& s : slots_) {
-            if (s.val == kFree) continue;
-            const uint64_t f = Roll::hash(s.key) >> shift;
-            filter[f >> 6] |= uint64_t{1} << (f & 63);
-        }
-        filter_.swap(filter);
-        filterShift_ = shift;
-    }
-
-    const uint64_t* find(const Key& key) const {
-        const uint64_t h = Roll::hash(key);
-        const uint64_t f = h >> filterShift_;
-        if (!((filter_[f >> 6] >> (f & 63)) & 1)) return nullptr;
+    // Stores `val` (below UINT64_MAX - 1) under `key`; true if the key was absent. Else what stands there becomes
+    // both(held, val), which must not depend on who came first.
+    template <class Both>
+    bool emplace(const Key& key, uint64_t val, Both&& both) {
         const size_t mask = slots_.size() - 1;
-        for (size_t i = static_cast<size_t>(h) & mask;; i = (i + 1) & mask) {
-            if (slots_[i].val == kFree) return nullptr;
-            if (slots_[i].key == key) return &slots_[i].val;
+        for (size_t i = static_cast<size_t>(Roll::hash(key)) & mask;; i = (i + 1) & mask) {
+            Slot& s = slots_[i];
+            uint64_t held = __atomic_load_n(&s.held, __ATOMIC_ACQUIRE);
+            if (held == 0 && __atomic_compare_exchange_n(&s.held, &held, uint64_t{1}, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+                s.key = key;
+                __atomic_store_n(&s.held, val + 2, __ATOMIC_RELEASE);
+                return true;
+            }
+            while (held == 1) held = __atomic_load_n(&s.held, __ATOMIC_ACQUIRE);
+            if (!(s.key == key)) continue;
+            while (!__atomic_compare_exchange_n(&s.held, &held, both(held - 2, val) + 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            return false;
         }
     }
+
+    void seal(size_t keys, int threads) {
+        int bits = 10;
+        while (bits < 62 && (size_t{1} << bits) < keys * 8) ++bits;
+        filterShift_ = 64 - bits;
+        filter_ = ZeroedArray<uint64_t>((size_t{1} << bits) / 64);
+        constexpr size_t kPart = 1 << 15;
+        secondlayer::parallel((slots_.size() + kPart - 1) / kPart, threads, [&](size_t part) {
+            for (size_t i = part * kPart, end = std::min(slots_.size(), i + kPart); i < end; ++i) {
+                if (slots_[i].held == 0) continue;
+                const uint64_t f = Roll::hash(slots_[i].key) >> filterShift_;
+                __atomic_fetch_or(&filter_[f >> 6], uint64_t{1} << (f & 63), __ATOMIC_RELAXED);
+            }
+        });
+    }
+
+    // Every window of the nodes' texts, with what GapPlaceIndex says it stands for.
+    void build(const UnitigGraph& g, const std::vector<uint32_t>& nodes, bool fix, int k, int threads, size_t& indexedOut, size_t& ambiguousOut) {
+        constexpr uint64_t kAmbiguous = GapPlaceIndex::kAmbiguous;
+        size_t places = 0;   // windows, each a key at most
+        for (const uint32_t u : nodes) places += std::max(g.nodes[u].seq.size() + 1, static_cast<size_t>(k)) - static_cast<size_t>(k);
+        reserve(places);
+        std::atomic<size_t> indexed{0}, ambiguous{0};
+        secondlayer::parallel(nodes.size(), threads, [&](size_t rank) {
+            const uint32_t u = nodes[rank];
+            const std::string& seq = g.nodes[u].seq;
+            if (static_cast<int>(seq.size()) < k) return;
+            Roll w(k);
+            int valid = 0;
+            size_t added = 0, doubled = 0;
+            for (size_t p = 0; p < seq.size(); ++p) {
+                const int c = baseCode(seq[p]);
+                if (c < 0) { valid = 0; w.reset(); continue; }
+                w.push(c);
+                if (++valid < k) continue;
+                if (fix) {
+                    if (w.palindrome()) continue;
+                    bool second = false;   // set anew at every try: what is held may have changed in between
+                    added += emplace(w.canonical(), (static_cast<uint64_t>(u) << 1) | (w.rcSmaller() ? 1u : 0u), [&](uint64_t held, uint64_t val) {
+                        second = held != val && held != kAmbiguous;
+                        return second ? kAmbiguous : held;
+                    });
+                    doubled += second;
+                } else {
+                    added += emplace(w.canonical(), rank, [](uint64_t held, uint64_t val) { return std::min(held, val); });
+                }
+            }
+            indexed += added;
+            ambiguous += doubled;
+        });
+        indexedOut = indexed;
+        ambiguousOut = ambiguous;
+        if (indexed > 0) seal(indexed, threads);
+    }
+
+    // The value held under the word of a window, kNone if there is none.
+    static constexpr uint64_t kNone = UINT64_MAX;
+    uint64_t find(const Roll& w) const { return find(w.canonical()); }
 
 private:
-    struct Slot {
-        Key key;
-        uint64_t val;
-    };
-
-    // The slot holding `key` (whose hash is `h`), or the free slot where it belongs. The table
-    // is never more than half full, so the walk ends.
-    size_t probe(const Key& key, uint64_t h) const {
+    uint64_t find(const Key& key) const {
+        const uint64_t h = Roll::hash(key);
+        const uint64_t f = h >> filterShift_;
+        if (!((filter_[f >> 6] >> (f & 63)) & 1)) return kNone;
         const size_t mask = slots_.size() - 1;
-        size_t i = static_cast<size_t>(h) & mask;
-        while (slots_[i].val != kFree && !(slots_[i].key == key)) i = (i + 1) & mask;
-        return i;
-    }
-
-    void grow() {
-        std::vector<Slot> old(slots_.size() * 2, Slot{Key(), kFree});
-        old.swap(slots_);
-        for (const Slot& s : old) {
-            if (s.val != kFree) slots_[probe(s.key, Roll::hash(s.key))] = s;
+        for (size_t i = static_cast<size_t>(h) & mask;; i = (i + 1) & mask) {
+            if (slots_[i].held == 0) return kNone;
+            if (slots_[i].key == key) return slots_[i].held - 2;
         }
     }
 
-    std::vector<Slot> slots_;        // a power of two
-    size_t size_ = 0;
-    std::vector<uint64_t> filter_;   // one bit per bucket; holds the bit of every key in slots_
-    int filterShift_;
+    struct Slot {
+        Key key;
+        uint64_t held;
+    };
+
+    ZeroedArray<Slot> slots_;        // a power of two
+    ZeroedArray<uint64_t> filter_;   // one bit per bucket
+    int filterShift_ = 0;
 };
 
 // The index over the tip neighbourhoods and the scan of every read pair against it: the second
 // half of nominateGapJoins, on either window type.
 //
-// The index is built on one thread, in the order it always was. With the fix the result depends
-// only on the set of placements of each k-mer; without it the first writer wins, in tipOf's
-// iteration order, and that order is the unordered_map's own -- so that loop is left as it was.
+// Both are parallel. In the index the result depends, with the fix, only on the set of placements of each
+// k-mer; without it the first writer wins, in tipOf's iteration order, and that order is the
+// unordered_map's own -- so there the index holds the rank in that order, and the least one stays.
 //
-// The scan is parallel. What one pair contributes -- one vote for one end-pair, or one strand
+// In the scan, what one pair contributes -- one vote for one end-pair, or one strand
 // reject, or nothing -- is a function of that pair's two reads and of `idx` and `tipOf`, which no
 // thread writes during the scan. Every pair is taken by exactly one worker (the shared cursor
 // hands out disjoint blocks). Each worker counts into its own map and its own reject counter, and
 // the totals are sums of those: unsigned addition, modulo 2^32 for a vote count exactly as the
 // serial `++votes[...]` was, so the std::map the nominations are read from holds the same keys
 // and the same counts whatever the thread count and whichever worker took which block.
-template <class Roll>
+template <class Roll, class Index>
 std::set<std::pair<uint64_t, uint64_t>> nominateOverTipIndex(
     const UnitigGraph& g, const SequenceStore& reads,
     const std::unordered_map<uint64_t, uint64_t>& tipOf, int nomFix, int probeK, uint32_t minVotes,
@@ -466,54 +609,22 @@ std::set<std::pair<uint64_t, uint64_t>> nominateOverTipIndex(
 
     // A k-mer index over the tip neighbourhood only. A read that lands anywhere else is
     // invisible, which is how SPAdes restricts attention without a filtering pass.
-    GapProbeIndex<Roll> idx;
+    Index idx;
     // Fix: the value is a placement (node << 1) | canonical-is-reverse, indexed over the
     // neighbourhood nodes in node order; a k-mer seen at two placements is ambiguous.
-    constexpr uint64_t kAmbiguous = UINT64_MAX - 1;
+    constexpr uint64_t kAmbiguous = GapPlaceIndex::kAmbiguous;
+    std::vector<uint32_t> nodesSorted;   // fix: every node once; without it: the node of every entry of tipOf, as they come
+    std::vector<uint64_t> tipAt;         // without it: the tip of the same entry
+    nodesSorted.reserve(tipOf.size());
+    for (const auto& kv : tipOf) nodesSorted.push_back(static_cast<uint32_t>(kv.first >> 1));
     if (nomFix) {
-        std::vector<uint32_t> nodesSorted;
-        nodesSorted.reserve(tipOf.size());
-        for (const auto& kv : tipOf) nodesSorted.push_back(static_cast<uint32_t>(kv.first >> 1));
         ::steady::sort(nodesSorted.begin(), nodesSorted.end());
         nodesSorted.erase(std::unique(nodesSorted.begin(), nodesSorted.end()), nodesSorted.end());
-        for (uint32_t u : nodesSorted) {
-            const std::string& seq = g.nodes[u].seq;
-            if (static_cast<int>(seq.size()) < probeK) continue;
-            Roll w(probeK);
-            int valid = 0;
-            for (size_t p = 0; p < seq.size(); ++p) {
-                const int c = baseCode(seq[p]);
-                if (c < 0) { valid = 0; w.reset(); continue; }
-                w.push(c);
-                if (++valid < probeK || w.palindrome()) continue;
-                const uint64_t val = (static_cast<uint64_t>(u) << 1) | (w.rcSmaller() ? 1u : 0u);
-                bool inserted = false;
-                uint64_t& held = idx.emplace(w.canonical(), val, inserted);
-                if (!inserted && held != val && held != kAmbiguous) {
-                    held = kAmbiguous;
-                    ++ns.ambiguousKmers;
-                }
-            }
-        }
-    } else
-    for (const auto& kv : tipOf) {
-        const uint32_t u = static_cast<uint32_t>(kv.first >> 1);
-        const std::string& seq = g.nodes[u].seq;
-        if (static_cast<int>(seq.size()) < probeK) continue;
-        Roll w(probeK);
-        int valid = 0;
-        for (size_t p = 0; p < seq.size(); ++p) {
-            const int c = baseCode(seq[p]);
-            if (c < 0) { valid = 0; w.reset(); continue; }
-            w.push(c);
-            if (++valid < probeK) continue;
-            bool inserted = false;
-            idx.emplace(w.canonical(), kv.second, inserted);   // first writer wins
-        }
+    } else {
+        for (const auto& kv : tipOf) tipAt.push_back(kv.second);
     }
-    ns.indexedKmers = idx.size();
-    if (idx.size() == 0) return out;
-    idx.seal();
+    idx.build(g, nodesSorted, nomFix != 0, probeK, threads, ns.indexedKmers, ns.ambiguousKmers);
+    if (ns.indexedKmers == 0) return out;
 
     auto tipForRead = [&](size_t r, size_t& strandRejects) -> uint64_t {
         const uint32_t len = reads.length(r);
@@ -525,14 +636,14 @@ std::set<std::pair<uint64_t, uint64_t>> nominateOverTipIndex(
             if (c < 0) { valid = 0; w.reset(); continue; }
             w.push(c);
             if (++valid < probeK) continue;
-            const uint64_t* hit = idx.find(w.canonical());
-            if (!hit) continue;
-            if (!nomFix) return *hit;
-            if (*hit == kAmbiguous) continue;
+            const uint64_t hit = idx.find(w);
+            if (hit == Index::kNone) continue;
+            if (!nomFix) return tipAt[hit];
+            if (hit == kAmbiguous) continue;
             // The read runs toward the node's 3' end when it agrees with the stored strand;
             // it may vote only for a tip that end faces.
-            const uint32_t node = static_cast<uint32_t>(*hit >> 1);
-            const bool readReverse = (w.rcSmaller() ? 1u : 0u) != (*hit & 1);
+            const uint32_t node = static_cast<uint32_t>(hit >> 1);
+            const bool readReverse = (w.rcSmaller() ? 1u : 0u) != (hit & 1);
             auto t = tipOf.find((static_cast<uint64_t>(node) << 1) | (readReverse ? 0u : 1u));
             if (t == tipOf.end()) { ++strandRejects; return UINT64_MAX; }
             return t->second;
@@ -720,13 +831,13 @@ std::set<std::pair<uint64_t, uint64_t>> nominateGapJoins(const UnitigGraph& g,
     if (tipOf.size() < 2) return out;
 
     // A1: the index over these neighbourhoods and the scan of the read pairs against it are in
-    // nominateOverTipIndex. A probe k that fits one 64-bit word (31 at both call sites) rolls
+    // nominateOverTipIndex. A probe k of 31 letters at most (31 at both call sites) rolls
     // there; any other value keeps the multiword Kmer.
-    if (probeK >= 1 && probeK <= 32) {
-        return nominateOverTipIndex<GapProbeRoll64>(g, reads, tipOf, nomFix, probeK, minVotes,
+    if (probeK >= 1 && probeK <= 31) {
+        return nominateOverTipIndex<GapProbeRoll64, GapPlaceIndex>(g, reads, tipOf, nomFix, probeK, minVotes,
                                                     votedOut, ns, threads);
     }
-    return nominateOverTipIndex<GapProbeRollKmer>(g, reads, tipOf, nomFix, probeK, minVotes,
+    return nominateOverTipIndex<GapProbeRollKmer, GapProbeIndex<GapProbeRollKmer>>(g, reads, tipOf, nomFix, probeK, minVotes,
                                                   votedOut, ns, threads);
 }
 
@@ -1048,6 +1159,13 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     // count IS the coverage, so a k-mer admitted at the cutoff reads as error-level to
     // every rule downstream and is pruned. TESSERACT_TRUSTED_CARRY=1 selects it anyway.
     const bool kCarryWeighted = !env::on("TESSERACT_TRUSTED_CARRY", false);
+    if (mateWords_.any() && env::integer("TESSERACT_MATE_JOIN", 0) == 1) {
+        SequenceStore molecules = mateWords_.texts(reads_, k, opt_.threads);
+        std::fprintf(stderr, "  k=%-3d [mate-words] molecules=%zu words=%zu\n", k, molecules.size(),
+                     static_cast<size_t>(molecules.totalBases()) - molecules.size() * static_cast<size_t>(k - 1));
+        counter.setMolecules(std::move(molecules));
+        counter.setWitnesses(&mateWords_);
+    }
     if (kCarryWeighted) {
         counter.count(reads_, carryOver, carryWeight);
         if (env::integer("TESSERACT_LABEL_READS_ONLY", 0) == 1) labelDepth_.setCarried(carryOver, k, carryWeight);
@@ -1066,9 +1184,10 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
         return false;
     }
 
-    KmerTable solid;
+    KmerTable solid;   // given back as soon as the graph is built
     counter.setWeakKmers(&reads_, weakKmerMode(), weakErrorRates_);
-    counter.extractSolid(opt_.forcedCutoff, solid);
+    counter.setTableByReference(true);
+    counter.extractSolid(opt_.forcedCutoff ? opt_.forcedCutoff : (k <= onceWords_ ? 1u : 0u), solid);
     if (weakErrorRates_.all <= 0) weakErrorRates_ = counter.weakErrorRates();   // --no-correct: the first rung measures them
     const CountingStats& cs = counter.stats();
     if (wantReadsOnly) readsOnlyHist = cs.readsOnlyHistogram;
@@ -1091,7 +1210,7 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
                 judge = [&](const std::vector<CarryRun>& runs) {
                     return ladder::judge(reads_, carryOver, runs, k, finalK_, opt_.threads, learnMode == 1, opt_.verbose, ladderModel_);
                 };
-            gs = gateCarryOnlyJunctions(carryOver, solid, k, carryWeight, cs.cutoff, gateMode, judge);
+            gs = gateCarryOnlyJunctions(carryOver, solid, k, carryWeight, cs.cutoff, gateMode, judge, opt_.threads);
         }
         if (opt_.verbose) {
             std::fprintf(stderr,
@@ -1153,7 +1272,9 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
 
     t.reset();
     graph = UnitigGraph::build(solid, k, opt_.threads);
+    solid = KmerTable();
     graph.compact();
+    util::giveBackMemory();
     it.graphSeconds = t.elapsed();
     it.unitigsBuilt = graph.liveCount();
     it.lengthBuilt = graph.totalLength();
@@ -1383,11 +1504,21 @@ bool Assembler::iterate(int k, const std::vector<std::string>& carryOver, Unitig
     return true;
 }
 
+void Assembler::noteMemory(const char* step) {
+    const long long peak = util::peakMemoryBytes();
+    if (memoryNoted_ || opt_.maxMemoryBytes <= 0 || peak <= opt_.maxMemoryBytes) return;
+    memoryNoted_ = true;
+    std::fprintf(stderr, "      warning: memory limit: %s were in use up to %s, more than the %s of --max-memory. Only "
+                         "the counting of k-mers is stopped by the limit, so the run goes on\n",
+                 util::humanBytes(static_cast<double>(peak)).c_str(), step, util::humanBytes(static_cast<double>(opt_.maxMemoryBytes)).c_str());
+}
+
 bool Assembler::run(std::string& error) {
     util::Timer total;
     selfcal::resetReport();   // v1.8 SC: nothing of an earlier run in this process
     report_.version = ts::kVersion;
     report_.mode = runModeName(opt_.mode);
+    report_.metagenome = opt_.metagenome;
     report_.threads = opt_.threads;
     {
         std::time_t tt = std::time(nullptr);
@@ -1433,6 +1564,11 @@ bool Assembler::run(std::string& error) {
         error = "cannot create output directory " + opt_.outDir;
         return false;
     }
+    const util::DirHold hold(opt_.outDir);
+    if (hold.refused()) {
+        error = "another run is writing into " + opt_.outDir + ": choose another output directory";
+        return false;
+    }
     // The model, panel and site table are not consulted until stage 4b, by which
     // point a real isolate has cost several minutes of read loading, correction
     // and de Bruijn iteration. A path that cannot be opened is knowable now.
@@ -1474,8 +1610,11 @@ bool Assembler::run(std::string& error) {
     // not opened under the developer fork batch: a stream open across fork() would be flushed
     // once per child.
     struct LedgerScope {
-        bool on = false;
-        ~LedgerScope() {
+        bool on = false, closed = false;
+        ~LedgerScope() { close(); }
+        void close() {
+            if (closed) return;
+            closed = true;
             // v1.8 SC: the decision-matrix audit writes through the ledger, so it closes first.
             const std::string dmLine = dmaudit::close();
             if (!dmLine.empty()) std::fprintf(stderr, "%s\n", dmLine.c_str());
@@ -1544,6 +1683,7 @@ bool Assembler::run(std::string& error) {
     reads_.setQualityTrim(opt_.qtrim);
     if (!reads_.load(opt_.libraries, opt_.threads, error)) return false;
     if (reads_.size() == 0) { error = "no reads were loaded"; return false; }
+    noteMemory("the loading of the reads");
     report_.reads = reads_.size();
     report_.inputBases = reads_.totalBases();
     report_.maxReadLength = reads_.maxReadLength();
@@ -1562,6 +1702,7 @@ bool Assembler::run(std::string& error) {
                      util::commify(static_cast<long long>(reads_.totalBases())).c_str(),
                      reads_.maxReadLength(), reads_.paired() ? ", paired" : "",
                      runModeName(opt_.mode));
+        if (opt_.metagenome) std::fprintf(stderr, "[meta] asked for with --meta: this sample is assembled as a metagenome\n");
         if (reads_.trimmedBases() > 0) {
             const double pct = 100.0 * static_cast<double>(reads_.trimmedBases()) /
                                static_cast<double>(reads_.trimmedBases() + reads_.totalBases());
@@ -1589,6 +1730,36 @@ bool Assembler::run(std::string& error) {
                          qc_.insertPeak, qc_.spectrumReliable ? "" : "  [spectrum flagged unreliable]");
         }
     }
+    // fix 34: an output this run does not write must not survive from an earlier run into the
+    // same directory -- a gap-free run would otherwise sit beside another assembly's
+    // scaffolds.fasta/.agp. Every optional name goes; the ones this run writes are rewritten.
+    // They go as soon as the inputs are read: a run that is stopped half way must not leave the
+    // contigs and the report of another sample in the folder as if they were its own.
+    size_t staleRemoved = 0;
+    const auto removeOldOutputs = [&] {
+        for (const char* nm : {"contigs.fasta", "contigs.fasta.tmp", "contigs.first_layer.fasta", "report.json",
+                               "scaffolds.fasta", "scaffolds.agp", "unitigs.fasta", "assembly_graph.gfa", "report.html", "replicons.tsv", "p2_edits.tsv",
+                               "ends.tsv", "p2_self_qa.tsv", "p2_self_qa.contigs.tsv",
+                               "p2_self_qa.missing_hi.tsv", "p2_self_qa.absent.bed",
+                               // v1.8: the evaluation's files and the graph figure, written (if
+                               // at all) after this point
+                               "evaluation.tsv", "evaluation.contigs.tsv", "evaluation.junctions.tsv",
+                               "base_certainty.tsv", "own_copies.tsv", "cut_at_n.tsv", "gaps.tsv", "thin_contigs.fasta", "evaluation.disputed.tsv", "evaluation.events.tsv", "evaluation.linkage.tsv", "graph.svg"}) {
+            const std::string p = opt_.outDir + "/" + nm;
+            if (std::remove(p.c_str()) == 0) ++staleRemoved;
+        }
+        // v1.8: decisions.tsv is this run's own when the ledger is on (it has been open since
+        // the start of the run); otherwise an earlier run's must not survive either.
+        if (!ledger::enabled() && std::remove((opt_.outDir + "/decisions.tsv").c_str()) == 0) ++staleRemoved;
+        // v1.8 SC: the compressed ledger and the matrix audit's files, likewise
+        if (!ledger::enabled() && std::remove((opt_.outDir + "/decisions.tsv.gz").c_str()) == 0) ++staleRemoved;
+        if (!ledger::enabled() && std::remove((opt_.outDir + "/decisions.summary.tsv").c_str()) == 0) ++staleRemoved;
+        if (!dmaudit::on()) {
+            for (const char* nm : {"decisions.dm_cells.tsv", "dm_objects.tsv", "dm_objects.tsv.gz"})
+                if (std::remove((opt_.outDir + "/" + nm).c_str()) == 0) ++staleRemoved;
+        }
+    };
+    removeOldOutputs();
 
     // TESSERACT_GAPFILL_ORIGINAL (opt-in, src/defaults.h): the gap filler's floor-1 checks read the
     // reads as sequenced, which needs a copy of every read taken before correction. Those paths matter
@@ -1599,6 +1770,7 @@ bool Assembler::run(std::string& error) {
     // polisher, when on, keeps the copy regardless.
     // TESSERACT_TIPS wants them at any depth, but only at the end of the ladder: read from the files again there.
     bool reloadForTips = false;
+    if (reads_.paired() && env::integer("TESSERACT_MATE_JOIN", 0) != 0) mateWords_.find(reads_, opt_.threads);   // the qualities are all there now
     if (reads_.hasOriginalQualities() && !quality_consensus::enabled()) {
         const bool fromQc = !opt_.qcPath.empty() && qc_.readDepth > 0;
         const double depth = fromQc ? qc_.readDepth : static_cast<double>(reads_.totalBases()) / 5e6;
@@ -1649,6 +1821,7 @@ bool Assembler::run(std::string& error) {
         cc.setWeakKmers(&reads_, weakKmerMode(), {});
         cc.extractSolid(opt_.trustCutoff, trusted);
         weakErrorRates_ = cc.weakErrorRates();
+        if (!foretellMemory_(cc.stats(), error)) return false;
         // Before the thinning below: what it masks was sequenced, and TESSERACT_POLISH_LOCUS lets it vote.
         if (locus::mode() != 0) reads_.rememberInput();
         // Phase 2 (p2/plasmid): DEEP_NORM thinning of ultra-deep read pairs, off unless
@@ -1658,6 +1831,23 @@ bool Assembler::run(std::string& error) {
             const DeepNormConfig dn = deepNormConfigFromEnv();
             const DeepNormStats dns = deepNormApply(reads_, trusted, kc, opt_.threads,
                                                     cc.stats().peakCoverage, dn, &thinned);
+            // TESSERACT_DEEP_FLOW: molecules of their own are thinned as far as their side branches ask for (deep_own.h).
+            thinnedPairs = dns.thinnedPairs;
+            if (const long long flow = env::integer("TESSERACT_DEEP_FLOW", 0); flow != 0) {
+                GraphLimits limits;
+                limits.readLength = static_cast<double>(reads_.totalBases()) / static_cast<double>(reads_.size());
+                limits.bubble = opt_.bubbleCoverageLimit;
+                limits.connector = env::real("TESSERACT_CHIMERA_FACTOR", limits.connector);
+                limits.floor = env::real("TESSERACT_CHIMERA_FLOOR", limits.floor);
+                limits.weak = env::real("TESSERACT_LOCAL_WEAK", limits.weak);
+                std::vector<uint32_t> own;
+                deepFlow(reads_, flow == 1, ladder, kc, trusted, cc.stats().histogram, limits, opt_.threads, opt_.maxMemoryBytes, thinned, own);
+                ownDepth_.addLeftOut(reads_, own, trusted, kc, cc.stats().peakCoverage, opt_.threads);
+                if (flow == 1) {
+                    thinnedPairs = 0;
+                    for (const uint32_t r : thinned) thinnedPairs += reads_.hasMate(r) && !(r & 1);
+                }
+            }
             // They were sequenced, so the depth that is printed counts them (label_depth.h).
             labelDepth_.addLeftOut(reads_, thinned, trusted, kc, cc.stats().peakCoverage, opt_.threads);
             if (deepVisible == 1) {
@@ -1666,7 +1856,6 @@ bool Assembler::run(std::string& error) {
                 for (const uint32_t r : thinned) reads_.maskRange(r, 0, reads_.length(r));
                 std::vector<uint32_t>().swap(thinned);
             }
-            thinnedPairs = dns.thinnedPairs;
             if (dn.enabled() && opt_.verbose) {
                 // The line of the dn7 and b3b6d41 binaries, unchanged.
                 std::fprintf(stderr, "  [deep_norm] sel=%.1f target=%.1f peak=%.1f "
@@ -1679,8 +1868,52 @@ bool Assembler::run(std::string& error) {
         // ACGT bases independently corroborated by the overlapping mate.
         const bool mateRescue = env::on("TESSERACT_MATE_RESCUE", false);
         std::vector<uint32_t> maskedReadIds;
-        report_.correction = correctReads(reads_, trusted, kc, opt_.threads, opt_.minMaskRun,
-                                          mateRescue ? &maskedReadIds : nullptr);
+        onceWords_ = static_cast<int>(env::integer("TESSERACT_ONCE_WORDS", 0));
+        if (const long long flow = env::integer("TESSERACT_DEPTH_FLOW", 0); flow != 0) {
+            // Weighed in open ends, from this library alone (depth_flow.h).
+            const depthflow::Forecast f = depthflow::forecast(cc.stats().histogram, reads_, trusted, kc, weakErrorRates_, opt_.threads);
+            if (flow == 1 && f.start) {
+                onceWords_ = 127;
+                ::setenv("TESSERACT_THIN_LETTERS", "1", 0);
+                ::setenv("TESSERACT_THIN_PLACES", "1", 0);
+                ::setenv("TESSERACT_PEAK_VALLEY", "1", 0);
+            }
+            depthflow::log(f, flow, onceWords_);
+        }
+        JudgedMask judged;
+        judged.on = onceWords_ > 0 && env::on("TESSERACT_JUDGED_MASK", false);
+        judged.wrongBase = weakErrorRates_.all;
+        judged.floor = std::max<uint32_t>(2, cc.stats().cutoff);
+        const bool sharedErrors = env::on("TESSERACT_SHARED_ERRORS", false);
+        LetterRates letters;
+        if (judged.on || sharedErrors) letters = learnLetters(reads_, trusted, kc, opt_.threads, weakErrorRates_.all);
+        judged.letters = &letters;
+        std::vector<HiddenStretch> hidden;
+        const bool lastWitness = judged.on && env::on("TESSERACT_LAST_WITNESS", false);
+        if (lastWitness) judged.hidden = &hidden;
+        report_.correction = correctReads(reads_, trusted, kc, opt_.threads, onceWords_ > 0 ? UINT32_MAX : opt_.minMaskRun,
+                                          mateRescue ? &maskedReadIds : nullptr, judged);
+        if (sharedErrors) {
+            const SharedErrors se = rewriteSharedErrors(reads_, trusted, kc, opt_.threads, letters, judged.floor);
+            std::fprintf(stderr, "  [shared-errors] places=%zu wrong=%zu letters=%zu versions=%.2e chance=%.4g hot=%.4g one_way=%.3f joins=%.3g beside=%d best_letter=%.2e worst_letter=%.2e seconds=%.1f\n",
+                         se.places, se.wrong, se.letters, se.versions, se.chance, se.hot, se.oneWay, se.joins, letters.width, letters.least(), letters.most(), se.seconds);
+        }
+        trusted = KmerTable();                              // nobody asks it any more
+        util::giveBackMemory();
+        if (lastWitness) {
+            KmerCounter visible(kc, opt_.threads);
+            visible.setMemoryLimit(opt_.maxMemoryBytes);
+            visible.count(reads_, {}, 0);
+            LastWitness w;
+            if (!visible.exceededMemory()) {
+                KmerTable seen;
+                visible.extractSolid(1, seen);
+                w = giveBackLastWitness(reads_, hidden, seen, kc, opt_.threads, [&](size_t r, std::vector<double>& rate) { letters.of(reads_, r, rate); });
+                report_.correction.basesMasked -= std::min(report_.correction.basesMasked, w.own + w.shown);
+            }
+            std::fprintf(stderr, "  [last-witness] stretches=%zu known=%zu elsewhere=%zu unread=%zu taken=%zu given=%zu own_letters=%zu shown_letters=%zu seconds=%.1f%s\n",
+                         w.stretches, w.known, w.elsewhere, w.unread, w.taken, w.given, w.own, w.shown, w.seconds, visible.exceededMemory() ? " skipped=memory" : "");
+        }
         if (mateRescue) {
             const MateRescueStats rescued = rescueMateOverlaps(reads_, maskedReadIds);
             // Report residual masking, so report.json reflects what the graph
@@ -1694,6 +1927,11 @@ bool Assembler::run(std::string& error) {
                              rescued.overlapsAccepted, rescued.pairsExamined,
                              rescued.ambiguousOverlaps);
             }
+        }
+        if (mateWords_.any() && env::integer("TESSERACT_MATE_JOIN", 0) == 1) {
+            const MateWords::Settled s = mateWords_.settle(reads_, opt_.threads);
+            report_.correction.basesMasked -= std::min(report_.correction.basesMasked, s.givenBack);
+            std::fprintf(stderr, "  [mate-letters] given_back=%zu changed=%zu open=%zu\n", s.givenBack, s.changed, s.open);
         }
         report_.correctionSeconds = t.elapsed();
         report_.correctionK = kc;
@@ -1773,6 +2011,8 @@ bool Assembler::run(std::string& error) {
     int roadStep = 0;                                       // TESSERACT_ROUTE_LADDER
     for (const int kk : ladder) if (kk < finalK_ && kk <= knots::kLadderStep && kk >= knots::kLeastStep) roadStep = std::max(roadStep, kk);
 
+    util::giveBackMemory();
+    noteMemory("the correction of the reads");
     if (opt_.verbose) std::fprintf(stderr, "[3/7] de Bruijn iterations\n");
     for (size_t i = 0; i < ladder.size(); ++i) {
         const int k = ladder[i];
@@ -1785,6 +2025,7 @@ bool Assembler::run(std::string& error) {
         KIteration it;
         const double prevPeak = meanCoverage;   // peak from the previous, smaller k
         if (!iterate(k, carryOver, graph, meanCoverage, it, error, prevPeak)) return false;
+        noteMemory("the graph building");
         report_.iterations.push_back(std::move(it));
 
         // TESSERACT_ROUTE_LADDER: the knots of this step are asked before the next one, which sees only the unitigs' text.
@@ -1808,6 +2049,8 @@ bool Assembler::run(std::string& error) {
         }
     }
     if (reads_.originalsHidden()) reads_.dropOriginals();   // kept for TESSERACT_LADDER_LEARN alone; TIPS reads them again below
+    reads_.dropConfidence();                                // only the rungs count weak words
+    util::giveBackMemory();
 
     const auto batchEntry = diagnosticBatch.enter(opt_, graph, reads_, total.elapsed(), error);
     if (batchEntry == dev::ForkBatch::Entry::Failed) return false;
@@ -1851,9 +2094,24 @@ bool Assembler::run(std::string& error) {
             s.noValidKmerNodes, s.allocationBytes, measurementTime.elapsed());
     }
 
+    // TESSERACT_ERROR_ISLANDS: loose pieces that are other sequence of this graph with misread letters go before anything is joined to them. Their
+    // depth does not tell them from a thin place or a rare plasmid; that they are near copies does, and the reads (error_pieces.h).
+    if (env::on("TESSERACT_ERROR_ISLANDS", false)) {
+        std::vector<certainty::Library> files;
+        for (const Library& lib : opt_.libraries) files.push_back({lib.r1, lib.r2, lib.interleaved});
+        // Asked by whoever reads the library, some six times over: then they are unpacked once. Only as far as the steps before have needed more memory.
+        const auto keep = [&](std::vector<certainty::Library>& of) {
+            double letters = 0;
+            for (const Unitig& u : graph.nodes) if (!u.deleted) letters += static_cast<double>(u.seq.size());
+            keepReads(of, letters, lettersOfOne_, reads_, 0, "the pieces with errors");
+        };
+        errorpieces::log("graph", errorpieces::clearIslands(graph, files, reads_.maxReadLength(), opt_.threads, keep));
+    }
+
     // OF (TESSERACT_DROPOUT_SINGLE=1; src/dropout_single.h): the bridges that rest on one fragment,
     // kept until contigs.fasta is written, where their weak bases are lower-cased.
     std::vector<dsingle::Junction> singleJunctions;
+    std::vector<dsingle::Junction> genomeJunctions;     // TESSERACT_STRAIN_PHASE: letters of which it is open which of two genomes has them
     // One fragment supports one join (dropout_bridge.h): shared by the stages that join dead ends while
     // TESSERACT_SINGLE_GUARD or TESSERACT_TIPS acts.
     std::set<uint64_t> spentFragments;
@@ -1923,13 +2181,29 @@ bool Assembler::run(std::string& error) {
     const long long coreWiring = env::integer("TESSERACT_CORE_WIRING", 0);
     if (coreWiring != 0 && opt_.resolveRepeats) {
         util::Timer wiringTime;
+        if (const char* prefix = env::text("TESSERACT_WIRING_DUMP"))
+            if (!wiringdump::write(prefix, graph, reads_, weakErrorRates_.all, error)) return false;
         const corewire::Stats ws = corewire::run(graph, reads_, opt_.threads, coreWiring == 1,
-                                                 env::on("TESSERACT_JOIN_TRACE", false));
+                                                 env::on("TESSERACT_JOIN_TRACE", false),
+                                                 env::on("TESSERACT_STRAIN_PHASE", false), &genomeJunctions, weakErrorRates_.all,
+                                                 env::on("TESSERACT_LOST_ARMS", false));
+        if (ws.chains)
+            std::fprintf(stderr, "[strain-phase] chains=%zu cores_split=%zu bridges=%zu cores_bridged=%zu letters_open=%zu copies_in_a_row=%zu\n",
+                         ws.chains, ws.phased, ws.bridges, ws.bridged, ws.blanks, ws.inRow);
         std::fprintf(stderr,
             "[core-wiring] mode=%lld rounds=%d cores=%zu loops=%zu split=%zu copies=%zu merged=%zu windows=%d "
             "rate=%.3f rho=%.2f eta=%.4f max_insert=%d thin_paths=%zu contrary=%.0f of %.0f seconds=%.1f\n",
             coreWiring, ws.rounds, ws.cores, ws.loops, ws.split, ws.copies, ws.merged, ws.windows, ws.rate, ws.rho,
             ws.eta, ws.maxInsert, ws.thin, ws.contrary, ws.carried, wiringTime.elapsed());
+    }
+
+    // TESSERACT_SHARED_FLOW (default 0): which molecules pass through the pieces that several hold, by the flows (shared_flow.h). After core
+    // wiring, on the pieces it left whole. The graph stays as it is; the passes are witnesses for the steps that join contig ends.
+    std::vector<sharedflow::Witness> sharedPasses;
+    if (const long long sharedFlow = env::integer("TESSERACT_SHARED_FLOW", 0); sharedFlow != 0 && opt_.resolveRepeats) {
+        sharedflow::Result r = sharedflow::run(graph, reads_, opt_.threads, env::on("TESSERACT_JOIN_TRACE", false) ? stderr : nullptr);
+        std::fprintf(stderr, "%s mode=%lld\n", sharedflow::shown(r.stats).c_str(), sharedFlow);
+        if (sharedFlow == 1) sharedPasses = std::move(r.passes);
     }
 
     const int finalK = graph.k();
@@ -1947,6 +2221,7 @@ bool Assembler::run(std::string& error) {
     std::vector<GapFlankRecord> gapFlankRecords;
 
     if (opt_.resolveRepeats && reads_.paired()) {
+        util::giveBackMemory();
         if (opt_.verbose) std::fprintf(stderr, "[4/7] paired-end repeat resolution\n");
         util::Timer t;
         PairedResolver resolver(graph, reads_, opt_.threads, opt_.minLinkSupport, opt_.tieRatio,
@@ -2312,7 +2587,9 @@ bool Assembler::run(std::string& error) {
     // still in memory. Closing them here, before polishing, means the bases
     // that come back are polished with everything else.
     std::vector<fillcheck::Tip> disputedTips;   // TESSERACT_WEAK_KMER (fill_check.h)
+    noteMemory("the repeat resolution");
     if (opt_.gapFill && !seqs.empty()) {
+        util::giveBackMemory();
         if (opt_.verbose) std::fprintf(stderr, "[5/7] scaffold gap closing\n");
         // Organism Model 2.0 C1e: with a SEAM context the ledger maps every gap to its junction,
         // and in act mode the filler skips the gaps the ledger does not allow.
@@ -2394,7 +2671,8 @@ bool Assembler::run(std::string& error) {
     // fix 3 (resolver): gaps the filler left open get back the k-1 bases the resolver's
     // layout left out -- after gap filling, before polishing. Called on every run: it
     // prints its counter line even with no records.
-    restoreGapFlanks(seqs, gapFlankRecords);
+    std::vector<GapNotes> gapNotes;           // what is known of the gaps of every sequence
+    restoreGapFlanks(seqs, gapFlankRecords, &gapNotes);
     if (!disputedTips.empty())
         std::fprintf(stderr, "[gapfill-check-tips] tips=%zu masked_bases=%zu\n", disputedTips.size(),
                      fillcheck::maskTips(seqs, disputedTips));
@@ -2420,6 +2698,7 @@ bool Assembler::run(std::string& error) {
     const double kPolishFraction = env::real("TESSERACT_POLISH_FRACTION", 0.90);
 
     if (opt_.polish && !seqs.empty()) {
+        util::giveBackMemory();
         if (opt_.verbose) std::fprintf(stderr, "[6/7] consensus polishing\n");
         util::Timer t;
         for (int pass = 0; pass < opt_.polishPasses; ++pass) {
@@ -2470,10 +2749,15 @@ bool Assembler::run(std::string& error) {
         mp.threads = opt_.threads;
         mp.verbose = opt_.verbose;
         for (const Library& lib : opt_.libraries) {
-            if (!lib.r1.empty()) mp.reads1.push_back(lib.r1);
-            if (!lib.r2.empty()) mp.reads2.push_back(lib.r2);
+            if (lib.r1.empty()) continue;
+            if (lib.r2.empty()) { (lib.interleaved ? mp.interleaved : mp.single).push_back(lib.r1); continue; }
+            mp.reads1.push_back(lib.r1);
+            mp.reads2.push_back(lib.r2);
         }
+        std::vector<std::vector<std::pair<size_t, size_t>>> runs;
+        for (const std::string& s : seqs) runs.push_back(runsOfN(s));
         report_.mapPolish = mapPolish(seqs, mp);
+        for (size_t i = 0; i < seqs.size(); ++i) notesFollow(gapNotes[i], runs[i], seqs[i]);
         // Printed even under --quiet. Unlike a model, a failed polish leaves
         // the contigs correct rather than differently shaped, so it is not
         // fatal -- but the user did ask for it, and silence is how they end up
@@ -2498,9 +2782,12 @@ bool Assembler::run(std::string& error) {
                          c.across, c.expected, c.rival, c.oneCopy, c.unrelated, c.logOdds, c.loop ? "loop" : !c.keep ? "cut" : c.open ? "open" : "keep");
         }
         if (coresMode == 1 && cut) {
-            std::vector<size_t> origin;
+            std::vector<size_t> origin, start;
             const size_t had = seqs.size();
-            thinp::cutCores(seqs, cores, origin, minLen);
+            thinp::cutCores(seqs, cores, origin, minLen, &start);
+            const std::vector<GapNotes> all = std::move(gapNotes);
+            gapNotes.clear();
+            for (size_t i = 0; i < seqs.size(); ++i) gapNotes.push_back(notesWithin(all[origin[i]], start[i], start[i] + seqs[i].size()));
             if (!layoutMembers.empty()) layoutMembers.resize(had, 0);
             for (size_t i = had; i < seqs.size(); ++i) {
                 covs.push_back(covs[origin[i]]);
@@ -2512,6 +2799,79 @@ bool Assembler::run(std::string& error) {
         std::fprintf(stderr, "[thin-cores] mode=%d arms=%zu cores=%zu cut=%zu placed_reads=%zu pairs=%zu stray=%zu stray_rate=%.2e "
                              "median=%d longest=%d seconds=%.1f\n", coresMode, cst.arms, cores.size(), cut, cst.placedReads, cst.pairs,
                      cst.strayPairs, cst.stray, cst.median, cst.longest, t.elapsed());
+    }
+
+    // The reads as sequenced, for the steps from here to the late ones.
+    std::vector<certainty::Library> files;
+    for (const Library& lib : opt_.libraries) files.push_back({lib.r1, lib.r2, lib.interleaved});
+    util::giveBackMemory();
+    if ((thinplaces::mode() > 0 || copybases::mode() || certainty::mode() || certainty::bestLetter()) && !seqs.empty()) {
+        double letters = 0;
+        for (const std::string& s : seqs) letters += static_cast<double>(s.size());
+        keepReads(files, letters, lettersOfOne_, reads_, util::totalMemoryBytes(), "the last steps");
+    }
+
+    // TESSERACT_LONE_PIECES (short_pieces.h): the records of one molecule, which the next step takes from the contigs.
+    shortpieces::Lone lone;
+    const bool keepLone = env::integer("TESSERACT_LONE_PIECES", 0) == 1 && certainty::smallLetters() != 0;
+
+    // TESSERACT_BEST_LETTER (base_certainty.h): where few reads meet, the graph took one letter or the other by chance; the qualities of
+    // the reads as sequenced tell which one it is. Before the thin places are judged, so that no end is cut for letters that are known.
+    certainty::Judgement judgedNow;               // of `seqs` as they are, for the next step
+    if (certainty::bestLetter() && !seqs.empty()) certainty::writeBetter(seqs, files, opt_.threads, &judgedNow, thinplaces::mode() > 0);
+    certainty::holdTrust(judgedNow.stats.trust);   // from here on the text holds letters that the judge wrote
+
+    // TESSERACT_THIN_PLACES (thin_places.h; set by TESSERACT_DEPTH_FLOW): what single molecules made is asked once more. Before the
+    // records are named and classified; the last joining steps still see the ends it leaves.
+    if (const int placesMode = thinplaces::mode(); placesMode > 0 && !seqs.empty()) {
+        thinplaces::Stats pst;
+        pst.mode = placesMode;
+        const thinplaces::Result left = thinplaces::run(seqs, files, opt_.threads, minLen, pst, judgedNow.made ? &judgedNow : nullptr);
+        judgedNow = certainty::Judgement();
+        thinplaces::log(pst, left);
+        const size_t had = placesMode == 1 ? seqs.size() : 0;
+        thinplaces::forget();
+        if (had) thinplaces::remember(seqs, left);
+        if (had && !layoutMembers.empty()) layoutMembers.resize(had, 0);
+        for (size_t i = 0; i < had; ++i) {
+            for (const thinplaces::Span& b : left.blank[i]) for (size_t x = b.from; x < b.to; ++x) seqs[i][x] = 'N';
+            const auto& keep = left.keep[i];
+            if (keep.size() == 1 && keep[0].from == 0 && keep[0].to == seqs[i].size()) continue;
+            const std::string whole = std::move(seqs[i]);
+            const GapNotes all = std::move(gapNotes[i]);
+            seqs[i] = whole.substr(keep[0].from, keep[0].to - keep[0].from);
+            gapNotes[i] = notesWithin(all, keep[0].from, keep[0].to);
+            for (size_t j = 1; j < keep.size(); ++j) {
+                seqs.push_back(whole.substr(keep[j].from, keep[j].to - keep[j].from));
+                gapNotes.push_back(notesWithin(all, keep[j].from, keep[j].to));
+                covs.push_back(covs[i]);
+                if (!layoutMembers.empty()) layoutMembers.push_back(layoutMembers[i]);
+            }
+            // The walk of a cut record belongs to neither half; one that only lost a few bases at an end keeps it.
+            if (keep.size() > 1 && i < gfaPaths.size()) gfaPaths[i] = GfaPath();
+        }
+        size_t kept = 0;
+        for (size_t i = 0; i < seqs.size() && had; ++i) {          // records of one molecule go; at least one record stays
+            if (i < had && left.alone[i] && left.aloneCount() < had) {
+                if (keepLone) lone.add(std::move(seqs[i]), covs[i]);
+                continue;
+            }
+            if (kept != i) {
+                seqs[kept] = std::move(seqs[i]);
+                gapNotes[kept] = std::move(gapNotes[i]);
+                covs[kept] = covs[i];
+                if (i < gfaPaths.size()) gfaPaths[kept] = std::move(gfaPaths[i]); else if (kept < gfaPaths.size()) gfaPaths[kept] = GfaPath();
+                if (!layoutMembers.empty()) layoutMembers[kept] = layoutMembers[i];
+            }
+            ++kept;
+        }
+        if (had) {
+            seqs.resize(kept);
+            gapNotes.resize(kept);
+            covs.resize(kept);
+            if (gfaPaths.size() > kept) gfaPaths.resize(kept);
+            if (!layoutMembers.empty()) layoutMembers.resize(kept);
+        }
     }
 
     // ---- order and name -------------------------------------------------
@@ -2545,6 +2905,8 @@ bool Assembler::run(std::string& error) {
         std::vector<double> asked = covs;
         if (env::integer("TESSERACT_REPLICON_TRUE_DEPTH", 0) == 1)
             for (size_t i = 0; i < seqs.size(); ++i) asked[i] = labelDepth_(seqs[i], covs[i]);
+        else if (ownDepth_.any())             // TESSERACT_DEEP_FLOW thins to little more than one copy; its molecules get theirs back
+            for (size_t i = 0; i < seqs.size(); ++i) asked[i] = ownDepth_(seqs[i], covs[i]);
         replicons = assignReplicons(seqs, asked, layoutMembers, organismModel_,
                                     links ? links.get() : nullptr, opt_.verbose, allLinks.get());
     }
@@ -2668,6 +3030,7 @@ bool Assembler::run(std::string& error) {
                  dedup.queried, dedup.exactSearches, dedup.dropped, dedup.droppedBases);
 
     std::vector<std::string> outSeqs, outNames;
+    std::vector<GapNotes> outGaps;            // what is known of the gaps of each
     // Kept beside each scaffold so the gap split at the write can rebuild a name in the
     // documented format. The replicon tag has to stay at the END of the name: aligners
     // and scorers ignore anything after the first space, which is why the call was put
@@ -2784,6 +3147,7 @@ bool Assembler::run(std::string& error) {
         outBlock.push_back(blockOf(i));
         outPhase.push_back(phaseOf(i));
         outSeqs.push_back(std::move(seqs[i]));
+        outGaps.push_back(std::move(gapNotes[i]));
     }
     report_.command = opt_.commandLine;
     report_.finalize();
@@ -2793,39 +3157,14 @@ bool Assembler::run(std::string& error) {
         error = "cannot create output directory " + opt_.outDir;
         return false;
     }
+    util::giveBackMemory();
+    noteMemory("the polishing");
     if (opt_.verbose) std::fprintf(stderr, "[7/7] writing output\n");
-    // fix 34: an output this run does not write must not survive from an earlier run into the
-    // same directory -- a gap-free run would otherwise sit beside another assembly's
-    // scaffolds.fasta/.agp. Every optional name goes; the ones this run writes are rewritten.
-    {
-        size_t staleRemoved = 0;
-        for (const char* nm : {"scaffolds.fasta", "scaffolds.agp", "unitigs.fasta",
-                               "assembly_graph.gfa", "report.html", "replicons.tsv", "p2_edits.tsv",
-                               "ends.tsv", "p2_self_qa.tsv", "p2_self_qa.contigs.tsv",
-                               "p2_self_qa.missing_hi.tsv", "p2_self_qa.absent.bed",
-                               // v1.8: the evaluation's files and the graph figure, written (if
-                               // at all) after this point
-                               "evaluation.tsv", "evaluation.contigs.tsv", "evaluation.junctions.tsv",
-                               "base_certainty.tsv", "thin_contigs.fasta", "evaluation.disputed.tsv", "evaluation.events.tsv", "evaluation.linkage.tsv", "graph.svg"}) {
-            const std::string p = opt_.outDir + "/" + nm;
-            if (std::remove(p.c_str()) == 0) ++staleRemoved;
-        }
-        // v1.8: decisions.tsv is this run's own when the ledger is on (it has been open since
-        // the start of the run); otherwise an earlier run's must not survive either.
-        if (!ledger::enabled() && std::remove((opt_.outDir + "/decisions.tsv").c_str()) == 0) ++staleRemoved;
-        // v1.8 SC: the compressed ledger and the matrix audit's files, likewise
-        if (!ledger::enabled() && std::remove((opt_.outDir + "/decisions.tsv.gz").c_str()) == 0) ++staleRemoved;
-        if (!dmaudit::on()) {
-            for (const char* nm : {"decisions.dm_cells.tsv", "dm_objects.tsv", "dm_objects.tsv.gz"})
-                if (std::remove((opt_.outDir + "/" + nm).c_str()) == 0) ++staleRemoved;
-        }
-        std::fprintf(stderr, "[outputs] stale_removed=%zu\n", staleRemoved);
-    }
+    removeOldOutputs();   // again: a child of the developer fork batch writes to a folder of its own
+    std::fprintf(stderr, "[outputs] stale_removed=%zu\n", staleRemoved);
     // TESSERACT_COPY_BASES: where a record shows the letter of another repeat copy, the letter of its own is written.
     // Lengths stay; like the masked bases below, the graph and the statistics keep the text as assembled.
     if (const int copyMode = copybases::mode()) {
-        std::vector<certainty::Library> files;
-        for (const Library& lib : opt_.libraries) files.push_back({lib.r1, lib.r2, lib.interleaved});
         std::vector<copybases::Change> changes;
         const copybases::Stats cs = copybases::run(outSeqs, files, opt_.threads, copyMode == 1, changes);
         copybases::log(cs, changes, copyMode == 1);
@@ -2834,14 +3173,26 @@ bool Assembler::run(std::string& error) {
     // touched: a base the reads speak against becomes N only in the text that contigs.fasta and
     // scaffolds.fasta receive. In the records it would be a gap, and splitAtGaps() cuts at every N. The graph
     // and all statistics keep the written base; lengths and coordinates are the same everywhere.
-    // base_certainty.tsv lists base, alternative and probability.
+    // base_certainty.tsv lists the written base, the most probable one and the probability of an error.
     std::vector<certainty::Site> uncertain;
     std::vector<std::string> judgedSeqs;   // the records the sites refer to
+    // How letters are written of which it is open which of two genomes has them: like any other at the odds that the wiring asks of every pairing, small
+    // when they are as reliable as the other small ones of this sample (those that one read shows), else N. Without TESSERACT_BEST_LETTER always N.
+    double genomeSure = -1, genomeSmall = -1;
+    // Files beside the assembly that could not be written: the run goes on, so that nothing else is lost, and fails at its end.
+    std::vector<std::string> unwritten;
+    certainty::Calibration learned;        // what the letters of this library are worth
     if (const int certaintyMode = certainty::mode()) {
-        std::vector<certainty::Library> files;
-        for (const Library& lib : opt_.libraries) files.push_back({lib.r1, lib.r2, lib.interleaved});
-        const certainty::Stats cs = certainty::run(outSeqs, files, opt_.threads, certaintyMode, uncertain);
+        certainty::Judgement last;
+        if (certaintyMode == 1 && certainty::bestLetter()) certainty::writeBetter(outSeqs, files, opt_.threads, &last);   // what the steps in between wrote
+        if (last.made) uncertain.swap(last.sites);
+        const certainty::Stats cs = last.made ? last.stats : certainty::run(outSeqs, files, opt_.threads, certaintyMode, uncertain);
         certainty::logStats(cs);
+        learned = cs.calibration;
+        if (certaintyMode == 1 && certainty::bestLetter()) {
+            genomeSure = 1.0 / (1.0 + wiring::Settings{}.lambda);
+            genomeSmall = certainty::smallLetters() == 2 ? 1 : certainty::smallLetters() == 1 ? cs.lone : 0;
+        }
         if (certaintyMode == 1) judgedSeqs = outSeqs;
         else {
             for (const certainty::Site& u : uncertain) if (u.action != certainty::Action::Unseen)   // those are counted above
@@ -2877,15 +3228,15 @@ bool Assembler::run(std::string& error) {
         for (char c : sq) if (c == 'N' || c == 'n') ++gapBasesTotal;
     }
 
-    // EVAL_PLAN_P2 R3/F5 edit records and their names after the split, so with either flag on the
-    // scaffold files are written after that stage (the same writer, the edited records).
+    // EVAL_PLAN_P2 R3/F5, the joining steps and the trimmed ends edit records and their names after the split, so the
+    // scaffold files are written behind all of them.
     auto writeScaffoldFiles = [&]() -> bool {
         const std::string scafPath = opt_.outDir + "/scaffolds.fasta";
         if (uncertain.empty()) {
             if (!writeFasta(scafPath, outSeqs, outNames, 80, error)) return false;
         } else {
             std::vector<std::string> text = outSeqs;
-            for (size_t i = 0; i < text.size(); ++i) certainty::applyMask(text[i], outNames[i], judgedSeqs, uncertain, i, 0, nullptr);
+            for (size_t i = 0; i < text.size(); ++i) certainty::applyMask(text[i], outNames[i], judgedSeqs, uncertain, i, 0, nullptr, certainty::smallLetters());
             if (!writeFasta(scafPath, text, outNames, 80, error)) return false;
         }
         if (opt_.verbose) std::fprintf(stderr, "      %s\n", scafPath.c_str());
@@ -2927,21 +3278,18 @@ bool Assembler::run(std::string& error) {
     };
     const int onePlace = oneplace::mode(), endSolver = endstage::mode();
     const late::Modes lateModes = late::modes();
-    const bool scaffoldsLater = p2cfg.recordStage() || onePlace == 1 || endSolver == 1 || lateModes.any();   // all of them edit records
-    if (gapBasesTotal > 0 && !scaffoldsLater) {
-        if (!writeScaffoldFiles()) return false;
-    }
 
     // ---- split at every gap -------------------------------------------------
-    std::vector<EmitPiece> pieces = splitAtGaps(outSeqs, outTags, outCovs);
+    std::vector<EmitPiece> pieces = splitAtGaps(outSeqs, outTags, outCovs, outGaps);
 
     // fix 25 (TESSERACT_FIX_SPLIT_POSTPROCESS): a piece is a record too. Its coverage comes from
     // its own stretch of the walk, a multi-piece scaffold's _circular tag is not the piece's,
-    // and the length floor and exact-containment test every whole record met apply to it.
+    // and the exact-containment test every whole record met applies to it, as --min-contig does when it was given.
     {
         SplitPostStats sp;
         sp.enabled = emitfix::enabled(emitfix::kSplitPostprocess);
-        splitPostprocess(pieces, outSeqs, outPathOf, &graph, outProtected, minLen, sp);
+        // Without --min-contig a piece goes only when another record holds it: the scaffold shows its letters, so contigs.fasta has to.
+        splitPostprocess(pieces, outSeqs, outPathOf, &graph, outProtected, opt_.minContigLen, sp);
         logSplitPost(sp);
     }
 
@@ -2965,6 +3313,7 @@ bool Assembler::run(std::string& error) {
     trimCfg.k = finalK;
     trimCfg.boundarySafe = emitfix::enabled(emitfix::kBoundarySafeTrim);
     trimCfg.copyGuard = emitfix::enabled(emitfix::kTrimCopyGuard);
+    trimCfg.threads = opt_.threads;
     TrimStats trimStats;
     if (opt_.trimTerminalOverlap > 0 && splitSeqs.size() > 1) {
         util::Timer tt;
@@ -3063,19 +3412,37 @@ bool Assembler::run(std::string& error) {
             for (const uint64_t o : w.oriented) if ((o >> 1) < walked.size()) walked[o >> 1] = 1;
         return walked;
     };
-    const auto pickShort = [&](const std::vector<std::string>& shown, const std::vector<char>& walked) {     // which of shortSeqs to write
-        std::vector<char> inWalk;
-        shortSeqs.clear();
-        shortCov.clear();
+    // TESSERACT_SHORT_ERRORS: a piece that a contig shows but for letters that a few reads misread is no sequence of the sample (error_pieces.h).
+    const bool shortErrors = env::on("TESSERACT_SHORT_ERRORS", false);
+    errorpieces::Asked shortAsked;
+    std::vector<char> notOurs;                    // by segment: another organism's, or misread letters
+    // Which of shortSeqs to write; shown[i] is the text of pieces[order[i]].
+    const auto pickShort = [&](const std::vector<std::string>& shown, const std::vector<size_t>& order, const std::vector<char>& walked) {
+        std::vector<char> inWalk(lone.text.size(), 0);
+        std::vector<size_t> segment(lone.text.size(), graph.nodes.size());       // a record of one molecule is no segment
+        shortSeqs = lone.text;
+        shortCov = lone.depth;
+        notOurs.assign(graph.nodes.size(), 0);
         for (size_t u = 0; u < graph.nodes.size(); ++u) {
             const Unitig& n = graph.nodes[u];
             if (n.deleted || n.seq.size() >= minLen) continue;
-            if (u < thinDna.foreign.size() && thinDna.foreign[u]) continue;   // the thin organism's
+            if (u < thinDna.foreign.size() && thinDna.foreign[u]) { notOurs[u] = 1; continue; }   // the thin organism's
+            segment.push_back(u);
             shortSeqs.push_back(n.seq);
             shortCov.push_back(n.coverage);
             inWalk.push_back(walked[u]);
         }
-        return shortpieces::missing(shown, shortSeqs, inWalk);
+        if (shortErrors) {
+            std::vector<certainty::Library> again;                        // behind the late steps nothing is held any more
+            if (files.empty()) for (const Library& lib : opt_.libraries) again.push_back({lib.r1, lib.r2, lib.interleaved});
+            const std::vector<char> wrong = errorpieces::misread(shown, circlesOf(pieces, order), shortSeqs, inWalk, files.empty() ? again : files, learned, reads_.maxReadLength(), opt_.threads, shortAsked);
+            for (size_t i = 0; i < wrong.size(); ++i) {
+                if (!wrong[i]) continue;
+                inWalk[i] = 1;
+                if (segment[i] < notOurs.size()) notOurs[segment[i]] = 1;
+            }
+        }
+        return shortpieces::missing(shown, shortSeqs, inWalk, opt_.threads);
     };
     // The late steps can take minutes. Whoever stops the program there finds the letters of the contigs as they were, short pieces too; the file
     // goes when contigs.fasta is written. Circles are checked by the late steps, so no name says "circular" yet.
@@ -3100,6 +3467,7 @@ bool Assembler::run(std::string& error) {
         else std::fprintf(stderr, "[late] the contigs before the late steps (circles not named yet) are in %s until these are done\n", firstLayerPath.c_str());
     };
     std::vector<late::Piece> behind;  // the short pieces, as chosen before the late steps
+    util::giveBackMemory();
     if ((onePlace != 0 || endSolver != 0 || lateModes.any()) && !splitSeqs.empty()) {
         const bool pairs = !report_.resolve.libGuard.fired;    // no call from the pairs of such a library
         if (!pairs) {
@@ -3107,8 +3475,6 @@ bool Assembler::run(std::string& error) {
             if (onePlace != 0) std::fprintf(stderr, "[one-place] mode=%d idle=library guard\n", onePlace);
         }
         {
-            std::vector<certainty::Library> files;
-            for (const Library& lib : opt_.libraries) files.push_back({lib.r1, lib.r2, lib.interleaved});
             oneplace::Records rec;
             rec.pieces = &pieces;
             rec.scaffolds = &outSeqs;
@@ -3122,12 +3488,15 @@ bool Assembler::run(std::string& error) {
             rec.uncertain = &uncertain;
             rec.judged = &judgedSeqs;
             rec.graph = &graph;
+            rec.links = opt_.scaffold;
             if (pairs && endSolver) placed = endstage::run(rec, files, opt_.threads, endSolver, onePlace);
             else if (pairs && onePlace) placed = oneplace::run(rec, files, opt_.threads, onePlace);
             if (lateModes.any()) {
                 const std::vector<std::string> shown = oneplace::written(rec).texts;
+                std::vector<size_t> order;                                // that of oneplace::written()
+                for (size_t i = 0; i < pieces.size(); ++i) if (!pieces[i].drop) order.push_back(i);
                 if (shortPieces)
-                    for (const size_t i : pickShort(shown, walkedSegments()))
+                    for (const size_t i : pickShort(shown, order, walkedSegments()))
                         behind.push_back({shortSeqs[i], late::shown(labelDepth_(shortSeqs[i], shortCov[i]))});
                 keepFirstLayer(shown, behind);
                 late::Task task;
@@ -3135,6 +3504,7 @@ bool Assembler::run(std::string& error) {
                 task.placed = &placed;
                 task.behind = &behind;
                 task.pieces = shortPieces;
+                task.out = notOurs;
                 task.label = &labelDepth_;
                 task.libraries = files;
                 task.threads = opt_.threads;
@@ -3149,7 +3519,26 @@ bool Assembler::run(std::string& error) {
             }
         }
     }
-    if (placed.joins + placed.links > 0 || late.wrote()) {
+    // TESSERACT_OWN_COPY (default 0, own_copy.h): a piece that several molecules share is written to every one of them. The last step
+    // that adds letters: the trim above and every step before would take the second copy of a piece for a mistake.
+    const bool ownCopy = env::on("TESSERACT_OWN_COPY", false);
+    if (!ownCopy) files.clear();         // and what they hold in memory
+    // Nothing behind this point moves a record. The walks are still looked up in the scaffolds as they were (contigPathsV2).
+    std::vector<std::string> walkedTexts;
+    if (agpGfaV2 && std::any_of(pieces.begin(), pieces.end(), [](const EmitPiece& p) { return p.drop ? p.drop == 2 : p.cutFrontSeq.size() + p.cutBackSeq.size() > 0; })) {
+        walkedTexts = outSeqs;
+        if (giveUpHeldTwice(pieces, outSeqs, judgedSeqs, uncertain, opt_.threads) == 0) walkedTexts.clear();
+        const std::vector<size_t> kept = dropEmptyScaffolds(pieces, outSeqs, uncertain);
+        keepOnly(kept, outSeqs);
+        keepOnly(kept, outTags);
+        keepOnly(kept, outCovs);
+        keepOnly(kept, outPathOf);
+        keepOnly(kept, outBlock);
+        keepOnly(kept, outPhase);
+        keepOnly(kept, judgedSeqs);
+        keepOnly(kept, walkedTexts);
+    }
+    const auto numberScaffolds = [&] {           // the names, the table and the live pieces again, after a change
         live.clear();
         splitSeqs.clear();
         for (size_t i = 0; i < pieces.size(); ++i) if (!pieces[i].drop) { live.push_back(i); splitSeqs.push_back(pieces[i].seq); }
@@ -3181,24 +3570,198 @@ bool Assembler::run(std::string& error) {
             }
         }
         report_.finalize();
+    };
+    if (placed.joins + placed.links > 0 || late.wrote() || !walkedTexts.empty()) numberScaffolds();
+    // Letters of which it is open which of two genomes has them: among the letters in doubt, before the first file is written. And behind the last
+    // step that asks the reads about open letters again (oneplace::renew): they show both and would settle on one.
+    if (!genomeJunctions.empty()) {
+        std::vector<std::string> contigs;
+        std::vector<const EmitPiece*> of;
+        for (const EmitPiece& p : pieces) if (!p.drop) { of.push_back(&p); contigs.push_back(p.seq); }
+        std::vector<certainty::GenomeLetter> letters = dsingle::genomeLetters(contigs, genomeJunctions, opt_.threads);
+        for (certainty::GenomeLetter& l : letters) {
+            const EmitPiece& p = *of[l.record];
+            l.record = p.scaffold;
+            l.position += p.objBegin + p.cutFrontSeq.size();
+        }
+        if (uncertain.empty()) judgedSeqs = outSeqs;
+        const certainty::GenomeLetters n = certainty::addGenomeLetters(uncertain, letters, genomeSure, genomeSmall);
+        std::fprintf(stderr, "[two-genomes] junctions=%zu letters=%zu capital=%zu small=%zu open=%zu wrong_at_most=%.4f/%.4f\n",
+                     genomeJunctions.size(), n.capital + n.low + n.open, n.capital, n.low, n.open, genomeSure, genomeSmall);
     }
-    if (gapBasesTotal > 0 && scaffoldsLater) {
-        if (!writeScaffoldFiles()) return false;
+    owncopy::Result own;
+    if (ownCopy) {
+        std::vector<char> ring(pieces.size(), 0);       // taken for a circle, whether it was proven or not
+        for (const p2::RecordRow& row : p2res.rows) if (row.piece < ring.size() && row.oldTag.find("_circular") != std::string::npos) ring[row.piece] = 1;
+        own = owncopy::toRecords(graph, pieces, thinDna.foreign, minLen, [&](const std::function<void(const std::string&, int)>& take) {
+            certainty::eachPair(files, opt_.threads, 0, [&](size_t, const certainty::Read& a, const certainty::Read& b, int worker) {
+                take(a.seq, worker);
+                if (!b.seq.empty()) take(b.seq, worker);
+            });
+        }, opt_.threads, ring, static_cast<int>(env::integer("TESSERACT_OWN_COPY_FORKS", 0)));
+        files.clear();
+        owncopy::logStats(own.stats);
+        // With the copies some records say nothing any more. One with a letter in doubt, or that the checks of the ends changed, stays, and one
+        // that has to its other side a gap where the molecules come in. The scaffold gives up what is the end of an arm: with these letters
+        // scaffolds.agp would use the contig of the arm twice.
+        if (agpGfaV2 && !own.spare.empty()) {
+            std::unordered_map<size_t, std::vector<size_t>> at;         // scaffold -> such pieces of it
+            size_t asked = 0, gone = 0;
+            for (size_t i = 0; i < own.spare.size(); ++i) if (own.spare[i]) {
+                ++asked;
+                const EmitPiece& p = pieces[i];
+                const bool outer = own.spare[i] == 1 ? p.objBegin == 0 : p.objEnd == outSeqs[p.scaffold].size();
+                if (!outer || p.cutFrontSeq.size() + p.cutBackSeq.size() > 0 || (p.scaffold < judgedSeqs.size() && judgedSeqs[p.scaffold].size() != outSeqs[p.scaffold].size())) own.spare[i] = 0;
+                else at[p.scaffold].push_back(i);
+            }
+            for (const certainty::Site& y : uncertain)
+                if (const auto it = at.find(y.record); it != at.end())
+                    for (const size_t i : it->second) if (y.position >= pieces[i].objBegin && y.position < pieces[i].objEnd) own.spare[i] = 0;
+            for (const p2::RecordRow& row : p2res.rows) if (row.piece < own.spare.size() && row.edit != "none") own.spare[row.piece] = 0;
+            const size_t shared = static_cast<size_t>(graph.k()) - 1;
+            for (size_t i = 0; i < own.spare.size(); ++i) if (own.spare[i]) {
+                EmitPiece& p = pieces[i];
+                p.drop = 4;
+                ++gone;
+                (own.spare[i] == 1 ? p.cutFrontSeq : p.cutBackSeq) = own.spare[i] == 1 ? p.seq.substr(0, shared) : p.seq.substr(p.seq.size() - shared);
+            }
+            if (gone > 0) {
+                p2res.rows.erase(std::remove_if(p2res.rows.begin(), p2res.rows.end(), [&](const p2::RecordRow& row) { return row.piece < pieces.size() && pieces[row.piece].drop == 4; }), p2res.rows.end());
+                std::vector<std::string> before = outSeqs;
+                if (giveUpHeldTwice(pieces, outSeqs, judgedSeqs, uncertain, opt_.threads) > 0 && walkedTexts.empty()) walkedTexts = std::move(before);
+                numberScaffolds();
+            }
+            std::fprintf(stderr, "[own-copy] records that are only a shared piece, and every owner has it: %zu, left out %zu\n", asked, gone);
+        }
     }
+    // TESSERACT_SECOND_LOOK (base_certainty.h): the small letters are asked once more, of all reads on the text with these letters. TESSERACT_BEST_LETTER
+    // (--meta) has weighed the reads and asked until nothing changed: what a further look changes there is chance, or the letter of the other strain.
+    // The small letters of bridges are asked with them, and every other one gets its row when the contigs are written.
+    certainty::SecondLook secondLook;
+    const bool everySmall = env::on("TESSERACT_SECOND_LOOK", false) && certainty::smallLetters() == 2 && !certainty::bestLetter() && !judgedSeqs.empty();
+    if (everySmall) {
+        std::vector<certainty::Library> reads;
+        for (const Library& lib : opt_.libraries) reads.push_back({lib.r1, lib.r2, lib.interleaved});
+        weakletters::Found weak = weakletters::find(pieces, judgedSeqs, uncertain, singleJunctions, opt_.threads);
+        secondLook = certainty::lookAgain(uncertain, judgedSeqs, reads, opt_.threads, weak.letters, std::move(weak.tips));
+        certainty::logSecondLook(secondLook);
+        report_.lookedAgain = secondLook.small + secondLook.open;
+        report_.lookChanged = secondLook.changed;
+        report_.lookFilled = secondLook.filled;
+    }
+    // TESSERACT_GENE_WITNESS (gene_witness.h): where one molecule shows one letter and one another, a gene may say which of the two is the misread one.
+    // Here every site is final, and nothing has been written yet.
+    size_t& byGene = report_.byGene = 0;
+    if (const int witness = genes::mode(); witness && certainty::smallLetters() == 2 && !uncertain.empty()) {
+        const genes::Chosen c = genes::choose(uncertain, judgedSeqs, witness == 2, opt_.threads);
+        genes::log(c, witness);
+        byGene = c.byStop + c.byCodon;
+    }
+    // TESSERACT_GENE_VETO (gene_veto.h): a small letter that would end a gene in its middle, and is likelier wrong than right, is N. The last word on the
+    // letters: whatever chooses among them stands above. --meta (TESSERACT_BEST_LETTER) always shows a letter.
+    size_t& brokenGenes = report_.brokenGenes = 0;
+    if (genes::vetoes() && certainty::smallLetters() == 2 && !certainty::bestLetter() && !uncertain.empty()) {
+        const genes::Veto v = genes::takeBack(uncertain, judgedSeqs, opt_.threads);
+        genes::log(v);
+        brokenGenes = v.broken.size();
+    }
+    // TESSERACT_CUT_AT_N (cut_at_n.h): a letter in doubt parts two contigs then, as a gap does, and is counted as one.
+    const bool cutAtN = env::on("TESSERACT_CUT_AT_N", false);
+    std::vector<std::string> openScaffolds;      // as scaffolds.fasta shows them
+    if (cutAtN) {
+        openScaffolds = outSeqs;
+        gapBasesTotal = 0;
+        for (size_t s = 0; s < outSeqs.size(); ++s) {
+            std::string& text = openScaffolds[s];
+            certainty::applyMask(text, outNames[s], judgedSeqs, uncertain, s, 0, nullptr, certainty::smallLetters());
+            ContigRecord& rec = report_.contigs[s];
+            rec.gapBases = static_cast<size_t>(std::count(text.begin(), text.end(), 'N'));
+            size_t gc = 0;
+            for (const char c : text) gc += c == 'G' || c == 'C' || c == 'g' || c == 'c';
+            if (rec.length > rec.gapBases) rec.gcPercent = 100.0 * static_cast<double>(gc) / static_cast<double>(rec.length - rec.gapBases);
+            gapBasesTotal += rec.gapBases;
+        }
+        report_.finalize();
+    }
+    if (gapBasesTotal > 0 && !writeScaffoldFiles()) return false;
 
+    live = oneplace::fileOrder(pieces, outBlock, outPhase, &p2res);
+    splitSeqs.clear();
+    for (const size_t i : live) splitSeqs.push_back(pieces[i].seq);
+    // The records as the file shows them: `splitSeqs`, or a text made from it, between the copies.
+    std::vector<std::pair<std::string, std::string>> ownSides;      // the copies of every record; the check of the ends may make letters lower case
+    for (size_t j = 0; j < live.size() && ownCopy; ++j) ownSides.emplace_back(pieces[live[j]].ownFront, pieces[live[j]].ownBack);
+    const auto grown = [&](std::vector<std::string> texts) {
+        for (size_t j = 0; j < ownSides.size(); ++j) texts[j] = ownSides[j].first + texts[j] + ownSides[j].second;
+        for (const owncopy::Made& m : own.made) texts.push_back(m.text);
+        return texts;
+    };
     std::vector<std::string> splitNames;
     splitNames.reserve(splitSeqs.size());
     for (size_t j = 0; j < live.size(); ++j) {
         EmitPiece& p = pieces[live[j]];
         char nm[256];
         std::snprintf(nm, sizeof(nm), "NODE_%zu_length_%zu_cov_%.4f%s",
-                      j + 1, p.seq.size(), printedDepthOf(p.seq, p.cov), p.tag.c_str());
+                      j + 1, p.length(), printedDepthOf(p.seq, p.cov), p.tag.c_str());
         p.name = nm;
         splitNames.emplace_back(nm);
     }
+    std::vector<std::string> ownNames;
+    for (const owncopy::Made& m : own.made) {
+        char nm[256];
+        std::snprintf(nm, sizeof(nm), "NODE_%zu_length_%zu_cov_%.4f_own", splitNames.size() + ownNames.size() + 1, m.text.size(), labelDepth_(m.text, m.depth));
+        ownNames.emplace_back(nm);
+    }
+    // The open letters of the copies: N until the records are written. Small letters 2 shows the likelier one there.
+    const std::vector<owncopy::OpenRow> ownOpen = owncopy::openRows(own, pieces, ownNames, certainty::smallLetters() == 2);
+    const auto ownLetters = [&](std::vector<std::string>& texts) {
+        std::vector<size_t> inFile(pieces.size(), 0);
+        for (size_t j = 0; j < live.size(); ++j) inFile[live[j]] = j;
+        size_t n = 0;
+        for (const owncopy::OpenRow& y : ownOpen) if (y.letter != 'N') { texts[y.made ? live.size() + y.of : inFile[y.of]][y.at] = static_cast<char>(y.letter - 'A' + 'a'); ++n; }
+        return n;
+    };
+    const auto allNames = [&] { std::vector<std::string> n = splitNames; n.insert(n.end(), ownNames.begin(), ownNames.end()); return n; };
+    const std::vector<std::string> grownRecords = ownCopy ? grown(splitSeqs) : std::vector<std::string>();
+    const std::vector<std::string>& records = ownCopy ? grownRecords : splitSeqs;
+    const auto rowOf = [](const std::string& text, double depth) {
+        ContigRecord rec;
+        rec.length = text.size();
+        rec.coverage = depth;
+        size_t gc = 0;
+        for (const char c : text) { if (c == 'G' || c == 'C' || c == 'g' || c == 'c') ++gc; else if (c == 'N') ++rec.gapBases; }
+        if (rec.length > rec.gapBases) rec.gcPercent = 100.0 * static_cast<double>(gc) / static_cast<double>(rec.length - rec.gapBases);
+        return rec;
+    };
+    // Without the N: `cuts` tells every text and table below in pieces. What is asked of the records before they are written still speaks of whole ones.
+    cutn::Cuts cuts;
+    std::vector<std::string> cutTexts;           // of the pieces, as written but for small letters
+    std::vector<size_t> cutFrom;                 // the record that each of them comes from
+    if (cutAtN) {
+        std::vector<std::string> shown = splitSeqs;
+        for (size_t j = 0; j < live.size(); ++j) {
+            const EmitPiece& p = pieces[live[j]];
+            certainty::applyMask(shown[j], splitNames[j], judgedSeqs, uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), nullptr, certainty::smallLetters());
+        }
+        shown = grown(std::move(shown));
+        ownLetters(shown);
+        cuts = cutn::Cuts(shown, allNames(), minLen, opt_.minContigLen == 0);
+        cutTexts = cuts.parts(shown);
+        for (const cutn::Piece& p : cuts.pieces()) if (p.written) cutFrom.push_back(p.contig);
+        cutn::log(cuts.counts(), minLen);
+        report_.cutAtN = cuts.counts();
+    }
+    const auto depthOfRecord = [&](size_t j) { return j < live.size() ? printedDepthOf(splitSeqs[j], pieces[live[j]].cov) : labelDepth_(records[j], own.made[j - live.size()].depth); };
+    if (gapBasesTotal == 0) {   // no scaffold file is written: the table of the report shows the contigs, with their depths and in their order
+        report_.contigs.clear();
+        for (size_t j = 0; j < records.size() && !cutAtN; ++j) report_.contigs.push_back(rowOf(records[j], depthOfRecord(j)));
+        for (size_t j = 0; j < cutTexts.size(); ++j) report_.contigs.push_back(rowOf(cutTexts[j], depthOfRecord(cutFrom[j])));
+        for (ContigRecord& r : report_.contigs) r.gapBases = 0;      // the N of a copy are letters in doubt, as those in base_certainty.tsv: no gap
+        report_.finalize();
+    }
     // fix 17: the contig statistics describe the records contigs.fasta holds.
-    computeContigStats(splitSeqs, outSeqs, report_);
-    if (lateModes.layer) secondlayer::toLedger(late.layer, pieces, finalK);
+    computeContigStats(cutAtN ? cutTexts : records, cutAtN ? openScaffolds : outSeqs, report_);
+    if (lateModes.layer) secondlayer::toLedger(late.layer, pieces, finalK, [&](const std::string& name, size_t from, size_t to) { return cuts.place(name, from, to); });
 
     // The short pieces are chosen here because the self-check has to know what the file holds.
     std::vector<size_t> pick;
@@ -3210,15 +3773,24 @@ bool Assembler::run(std::string& error) {
             shown = splitSeqs;
             for (size_t j = 0; j < live.size(); ++j) {
                 const EmitPiece& p = pieces[live[j]];
-                certainty::applyMask(shown[j], splitNames[j], judgedSeqs, uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), nullptr);
+                certainty::applyMask(shown[j], splitNames[j], judgedSeqs, uncertain, p.scaffold, p.objBegin + p.cutFrontSeq.size(), nullptr, certainty::kForSteps);
+                // with N also where contigs.fasta will show a small letter: a letter in doubt is no reason to leave a piece out
             }
         }
         if (late.wrote()) {                       // the late steps have chosen them
             shortSeqs.clear();
             shortCov.clear();
             for (const late::Piece& p : behind) { shortSeqs.push_back(p.text); shortCov.push_back(p.depth); }
-            pick = shortpieces::missing(shown, shortSeqs, {});
-        } else pick = pickShort(shown.empty() ? splitSeqs : shown, walkedSegments());
+            pick = shortpieces::missing(shown, shortSeqs, {}, opt_.threads);
+        } else pick = pickShort(shown.empty() ? splitSeqs : shown, live, walkedSegments());
+        if (shortErrors) { errorpieces::log("short", shortAsked); fired::add(fired::ShortErrors, shortAsked.errors); }
+        if (!own.rows.empty()) {                  // and the copies hold some of those
+            std::vector<std::string> picked;
+            for (const size_t i : pick) picked.push_back(shortSeqs[i]);
+            std::vector<size_t> still;
+            for (const size_t i : shortpieces::missing(grown(shown.empty() ? splitSeqs : shown), picked, {}, opt_.threads)) still.push_back(pick[i]);
+            pick.swap(still);
+        }
     }
     // Phase 2 emit-B (default off): ends.tsv and lower-case unsupported tips, k-mer self-QA and the
     // detection report, from one pass over the raw read files. Runs on the records exactly as they
@@ -3239,9 +3811,26 @@ bool Assembler::run(std::string& error) {
             for (const secondlayer::Letter& t : late.layer.blanks) audited[recordOf[t.piece]][t.at] = 'N';
             pr.seqs = &audited;
         }
-        pr.names = &splitNames;
+        if (ownCopy) {                            // the ends of a record are those of its copies
+            audited = grown(audited.empty() ? splitSeqs : audited);
+            pr.seqs = &audited;
+        }
+        std::vector<std::string> auditedNames = allNames(), whole;
+        if (cutAtN) {                             // and those of a contig that is cut are those of its pieces
+            whole = audited.empty() ? splitSeqs : audited;
+            audited = cuts.parts(whole);
+            auditedNames = cuts.names();
+            pr.seqs = &audited;
+        }
+        pr.names = &auditedNames;
         for (const size_t i : pick) pr.shortPieces.push_back(shortSeqs[i]);
         for (size_t j : live) pr.covs.push_back(pieces[j].cov);
+        for (const owncopy::Made& m : own.made) pr.covs.push_back(m.depth);
+        if (cutAtN) {
+            const std::vector<double> covs = std::move(pr.covs);
+            pr.covs.clear();
+            for (const size_t j : cutFrom) pr.covs.push_back(covs[j]);
+        }
         pr.reads = &reads_;
         pr.insert = report_.resolve.insert;
         pr.threads = opt_.threads;
@@ -3251,6 +3840,18 @@ bool Assembler::run(std::string& error) {
             if (!y.outLeft.empty()) { pr.stretches.push_back(y.outLeft); pr.stretches.push_back(y.outRight); }
         if (!pr.stretches.empty()) pr.stretchTips = &rawTips;
         p2Replaced = p2::runEmitBRecords(pr, p2state, p2Written);
+        if (p2Replaced && cutAtN) p2Written = cuts.joined(p2Written, std::move(whole));
+        if (!p2state.fileError.empty()) unwritten.push_back(p2state.fileError);
+        for (size_t j = 0; j < ownSides.size() && p2Replaced; ++j) {
+            std::string& t = p2Written[j];
+            const size_t f = ownSides[j].first.size(), n = splitSeqs[j].size();
+            ownSides[j] = {t.substr(0, f), t.substr(f + n)};
+            t = t.substr(f, n);
+        }
+        if (p2Replaced && ownCopy) {
+            for (size_t i = 0; i < own.made.size(); ++i) own.made[i].text = p2Written[live.size() + i];
+            p2Written.resize(live.size());
+        }
         if (p2Replaced)   // back to the letters of the records; the mask below writes the N
             for (const secondlayer::Letter& t : late.layer.blanks) p2Written[recordOf[t.piece]][t.at] = splitSeqs[recordOf[t.piece]][t.at];
         size_t at = 0;
@@ -3274,74 +3875,152 @@ bool Assembler::run(std::string& error) {
     std::vector<std::string> singleEditRows;
     if (!singleJunctions.empty()) {
         if (!p2Replaced) { p2Written = splitSeqs; p2Replaced = true; }
-        const dsingle::MarkStats ms = dsingle::markWeak(splitSeqs, splitNames, singleJunctions, p2Written, singleEditRows);
+        const dsingle::MarkStats ms = dsingle::markWeak(splitSeqs, splitNames, singleJunctions, p2Written, singleEditRows, opt_.threads);
         std::fprintf(stderr,
                      "[dropout-single-mark] junctions=%zu located=%zu not_located=%zu ambiguous=%zu tolerated=%zu inserted_bases=%zu "
                      "lowercased=%zu flank_lowercased=%zu\n",
                      ms.junctions, ms.located, ms.notLocated, ms.ambiguous, ms.tolerated, ms.insertedBases, ms.weakBases, ms.flankBases);
         if (ms.tipBases > 0) std::fprintf(stderr, "[single-guard-mark] tip_lowercased=%zu\n", ms.tipBases);
     }
+    std::vector<std::string> p2EditRows;
     if (p2cfg.recordStage() || p2state.opt.lowercase || !singleEditRows.empty() || !placed.editRows.empty()) {
-        std::vector<std::string> p2EditRows;
         if (p2cfg.recordStage()) p2EditRows = p2::formatEditRows(p2res, pieces);
         for (size_t i = 0; i < placed.editRows.size(); ++i)   // the joins, by their place in the joined record
             p2EditRows.push_back(pieces[placed.editPieces[i]].name + "\t" + placed.editRows[i]);
+        if (ownCopy) {                            // in the record as written: behind the copy at its front
+            std::unordered_map<std::string, size_t> before;
+            for (const size_t i : live) before[pieces[i].name] = pieces[i].ownFront.size();
+            for (std::string& row : singleEditRows) row = owncopy::moved(row, before);
+            for (size_t i = p2EditRows.size() - placed.editRows.size(); i < p2EditRows.size(); ++i) p2EditRows[i] = owncopy::moved(p2EditRows[i], before);
+        }
         p2EditRows.insert(p2EditRows.end(), p2state.edits.begin(), p2state.edits.end());
         p2EditRows.insert(p2EditRows.end(), singleEditRows.begin(), singleEditRows.end());
+        if (cutAtN) p2EditRows = cuts.edits(p2EditRows);
         if (!p2::writeEditLog(opt_.outDir + "/p2_edits.tsv", p2EditRows, error)) return false;
     }
-    if (!uncertain.empty()) {
+    std::vector<std::string> cutAway;            // rows of letters that no piece holds
+    if (!uncertain.empty() || !ownOpen.empty() || everySmall) {
         if (!p2Replaced) { p2Written = splitSeqs; p2Replaced = true; }
-        std::vector<std::string> rows;
-        size_t written = 0;
+        std::vector<std::string> rows, madeRows;
+        std::vector<std::vector<size_t>> ownOf(ownOpen.empty() ? 0 : pieces.size());
+        for (size_t i = 0; i < ownOpen.size(); ++i) { if (ownOpen[i].made) madeRows.push_back(ownOpen[i].row); else ownOf[ownOpen[i].of].push_back(i); }
+        const auto addOwn = [&](size_t piece, bool front) {
+            if (!ownOf.empty()) for (const size_t i : ownOf[piece]) if (ownOpen[i].front == front) rows.push_back(ownOpen[i].row);
+        };
+        const size_t ownSmall = static_cast<size_t>(std::count_if(ownOpen.begin(), ownOpen.end(), [](const owncopy::OpenRow& y) { return y.letter != 'N'; }));
+        size_t written = 0, lowered = ownSmall;
         for (size_t j = 0; j < live.size(); ++j) {
             const EmitPiece& p = pieces[live[j]];
+            addOwn(live[j], true);
+            const size_t before = rows.size();
             written += certainty::applyMask(p2Written[j], splitNames[j], judgedSeqs, uncertain, p.scaffold,
-                                            p.objBegin + p.cutFrontSeq.size(), &rows);
+                                            p.objBegin + p.cutFrontSeq.size(), &rows, certainty::smallLetters(), &lowered, p.ownFront.size());
+            if (everySmall) lowered += certainty::weakEndRows(p2Written[j], splitNames[j], judgedSeqs, secondLook, p.scaffold, p.objBegin + p.cutFrontSeq.size(), rows, before, p.ownFront.size());
+            addOwn(live[j], false);
+        }
+        rows.insert(rows.end(), madeRows.begin(), madeRows.end());
+        written += ownOpen.size() - ownSmall;
+        if (cutAtN) {
+            rows = cuts.bases(rows, cutAway);
+            written -= std::min(written, cuts.counts().open);
         }
         std::fprintf(stderr, "[base-certainty] written_n=%zu table_rows=%zu\n", written, rows.size());
-        std::FILE* f = std::fopen((opt_.outDir + "/base_certainty.tsv").c_str(), "w");
-        if (!f) { error = "cannot write " + opt_.outDir + "/base_certainty.tsv"; return false; }
-        std::fprintf(f, "%s\n", certainty::tableHeader());
-        for (const std::string& r : rows) std::fprintf(f, "%s\n", r.c_str());
-        std::fclose(f);
+        if (certainty::smallLetters()) std::fprintf(stderr, "[base-certainty] small_letters=%zu written in lower case instead of N (mode %d)\n", lowered, certainty::smallLetters());
+        const std::string tablePath = opt_.outDir + "/base_certainty.tsv";
+        std::FILE* f = std::fopen(tablePath.c_str(), "w");
+        // Rows of two genomes and rows of letters that a gene chose, or took back, have one field more (certainty::applyMask), each in a column of its own; the others get a "." there.
+        const auto fields = [](const std::string& r) { return std::count(r.begin(), r.end(), '\t'); };
+        const std::string header = certainty::tableHeader();
+        const bool two = !genomeJunctions.empty();
+        bool fine = f && std::fprintf(f, "%s%s%s\n", header.c_str(), two ? "\tother_genome" : "", byGene || brokenGenes ? "\treads_and_gene" : "") > 0;
+        for (const std::string& r : rows) {
+            const bool chosen = (byGene && r.find("\tgene_") != std::string::npos) || (brokenGenes && r.find("\tbreaks_gene\t") != std::string::npos);
+            const size_t end = chosen ? r.rfind('\t') : r.size();
+            fine = fine && std::fprintf(f, "%s%s%s\n", r.substr(0, end).c_str(), two && (chosen || fields(r) == fields(header)) ? "\t." : "", chosen ? r.substr(end).c_str() : byGene || brokenGenes ? "\t." : "") > 0;
+        }
+        if (f && std::fclose(f) != 0) fine = false;
+        if (!fine) unwritten.push_back("write failed on " + tablePath);
     }
-    const std::string contigPath = opt_.outDir + "/contigs.fasta";
-    if (!writeFasta(contigPath, p2Replaced ? p2Written : splitSeqs, splitNames, 80, error)) return false;
-    if (!thinSeqs.empty() && !writeFasta(opt_.outDir + "/thin_contigs.fasta", thinSeqs, thinNames, 80, error)) return false;
+    if (ownCopy) {
+        p2Written = grown(p2Replaced ? std::move(p2Written) : splitSeqs);
+        ownLetters(p2Written);
+        p2Replaced = true;
+        splitNames = allNames();
+        std::ofstream f(opt_.outDir + "/own_copies.tsv", std::ios::binary);
+        f << cuts.copies(owncopy::table(own, pieces, ownNames));
+        f.close();
+        if (!f) unwritten.push_back("write failed on " + opt_.outDir + "/own_copies.tsv");
+    }
+    const size_t recordCount = splitNames.size();
+    if (cutAtN) {
+        const std::vector<std::string> whole = p2Replaced ? std::move(p2Written) : splitSeqs;
+        if (!cuts.fits(whole)) { error = "--cut-at-n: the contigs are not open where they were to be cut"; return false; }
+        std::ofstream f(opt_.outDir + "/cut_at_n.tsv", std::ios::binary);
+        f << cuts.table(whole, cutAway, certainty::tableHeader());
+        f.close();
+        if (!f) unwritten.push_back("write failed on " + opt_.outDir + "/cut_at_n.tsv");
+        p2Written = cuts.parts(whole);
+        p2Replaced = true;
+        splitNames = cuts.names();
+    }
+    if (p2Replaced) p2::keepTipsSmall(p2Written, splitNames, p2EditRows);        // a letter that was corrected inside a tip
+    // Under another name until it is whole: a run that ends here leaves no cut file that looks like an assembly.
+    const std::string contigPath = opt_.outDir + "/contigs.fasta", contigPart = contigPath + ".tmp";
+    if (!writeFasta(contigPart, p2Replaced ? p2Written : splitSeqs, splitNames, 80, error)) { std::remove(contigPart.c_str()); return false; }
+    if (std::string why; !thinSeqs.empty() && !writeFasta(opt_.outDir + "/thin_contigs.fasta", thinSeqs, thinNames, 80, why)) unwritten.push_back(why);
     if (!pick.empty()) {
-        std::FILE* f = std::fopen(contigPath.c_str(), "ab");
-        if (!f) { error = "cannot write " + contigPath; return false; }
+        std::FILE* f = std::fopen(contigPart.c_str(), "ab");
+        if (!f) { error = "cannot write " + contigPart; std::remove(contigPart.c_str()); return false; }
         size_t bases = 0;
         bool fine = true;
+        size_t loneWritten = 0, loneBases = 0;
         for (size_t i = 0; i < pick.size(); ++i) {
-            const std::string& q = shortSeqs[pick[i]];
+            const std::string& text = shortSeqs[pick[i]];
+            const bool one = lone.holds(text);
+            const std::string q = one ? shortpieces::small(text) : text;
             bases += q.size();
-            fine = std::fprintf(f, ">NODE_%zu_length_%zu_cov_%.4f_short\n", splitNames.size() + i + 1, q.size(), printedDepthOf(q, shortCov[pick[i]])) > 0 && fine;
+            if (one) { ++loneWritten; loneBases += q.size(); }
+            fine = std::fprintf(f, ">NODE_%zu_length_%zu_cov_%.4f_short\n", recordCount + i + 1, q.size(), printedDepthOf(text, shortCov[pick[i]])) > 0 && fine;
             for (size_t at = 0; at < q.size(); at += 80) fine = std::fprintf(f, "%s\n", q.substr(at, 80).c_str()) > 0 && fine;
         }
-        if (std::fclose(f) != 0 || !fine) { error = "cannot write " + contigPath; return false; }
+        if (std::fclose(f) != 0 || !fine) { error = "cannot write " + contigPart; std::remove(contigPart.c_str()); return false; }
         std::fprintf(stderr, "[short-pieces] considered=%zu written=%zu bases=%zu\n", shortSeqs.size(), pick.size(), bases);
+        if (keepLone) std::fprintf(stderr, "[lone-pieces] records=%zu written=%zu bases=%zu\n", lone.text.size(), loneWritten, loneBases);
     }
+    {
+        const std::vector<std::string>& written = p2Replaced ? p2Written : splitSeqs;
+        std::vector<size_t> bySize(written.size());
+        for (size_t j = 0; j < bySize.size(); ++j) bySize[j] = j;
+        std::stable_sort(bySize.begin(), bySize.end(), [&](size_t a, size_t b) { return written[a].size() > written[b].size(); });
+        if (bySize.size() > 50) bySize.resize(50);
+        for (const size_t j : bySize)
+            report_.longest.push_back({splitNames[j], rowOf(written[j], depthOfRecord(cutAtN ? cutFrom[j] : j))});
+    }
+    if (std::rename(contigPart.c_str(), contigPath.c_str()) != 0) { error = "cannot write " + contigPath; return false; }
     if (lateModes.any()) std::remove(firstLayerPath.c_str());
-    for (const std::string& line : p2::formatCircleLr(p2res, pieces)) std::fprintf(stderr, "%s\n", line.c_str());
+    std::vector<EmitPiece> cutPieces;
+    p2::RecordStageResult cutStage;
+    if (cutAtN) cutStage = cutn::molecules(cuts, p2res, pieces, live, p2Written, cutPieces);
+    const p2::RecordStageResult& molecules = cutAtN ? cutStage : p2res;
+    const std::vector<EmitPiece>& moleculePieces = cutAtN ? cutPieces : pieces;
+    for (const std::string& line : p2::formatCircleLr(molecules, moleculePieces)) std::fprintf(stderr, "%s\n", line.c_str());
     if (p2cfg.recordStage()) {
         std::string p2err;
-        if (!p2::writeRepliconsTsv(opt_.outDir + "/replicons.tsv", p2res, pieces, p2err)) {
+        if (!p2::writeRepliconsTsv(opt_.outDir + "/replicons.tsv", molecules, moleculePieces, p2err)) {
             error = p2err;
             return false;
         }
     }
     // emit-A's members of the report.json "p2" block (r2, r3, f5); merged into the one block below.
     const std::string p2aMembers = p2::reportJsonMembers(p2cfg, report_.resolve.libGuard,
-                                                         p2cfg.recordStage() ? &p2res : nullptr,
-                                                         p2cfg.recordStage() ? &pieces : nullptr);
+                                                         p2cfg.recordStage() ? &molecules : nullptr,
+                                                         p2cfg.recordStage() ? &moleculePieces : nullptr);
     if (opt_.verbose) {
         if (gapBasesTotal > 0) {
             std::fprintf(stderr,
                          "      %s  (%zu contigs, split at %zu gap bases; "
                          "scaffolded form in scaffolds.fasta)\n",
-                         contigPath.c_str(), splitSeqs.size(), gapBasesTotal);
+                         contigPath.c_str(), splitNames.size(), gapBasesTotal);
         } else {
             std::fprintf(stderr, "      %s\n", contigPath.c_str());
         }
@@ -3366,15 +4045,22 @@ bool Assembler::run(std::string& error) {
 
     // fix 26 (TESSERACT_FIX_AGP_GFA_V2): the AGP names the records contigs.fasta holds, with
     // their final coordinates, and tiles every base the trim or dedup took from a piece with
-    // the record still holding it. Every N in these runs comes from the read-pair scaffolder
-    // unless a model joined or laid out contigs, whose gaps are not told apart here.
+    // the record still holding it. A gap that the read pairs left says so and how long it is (gap_note.h);
+    // one of which nothing is recorded comes from a model that joined or laid out contigs, when one ran.
     if (agpGfaV2 && gapBasesTotal > 0) {
         const std::string agpPath = opt_.outDir + "/scaffolds.agp";
         const bool modelGaps = report_.organismRun || report_.layout.run;
-        if (!writeAgpV2(agpPath, outSeqs, outNames, pieces, modelGaps ? "unspecified" : "paired-ends",
-                        agpStats, error)) {
+        std::vector<GapRow> gapTable;
+        if (!writeAgpV2(agpPath, outSeqs, outNames, pieces, modelGaps ? "align_genus" : "paired-ends",
+                        agpStats, error, opt_.threads, &gapTable)) {
             return false;
         }
+        const auto called = [&](const std::string& contig, size_t from, size_t to) {
+            const std::string at = cuts.place(contig, from, to);
+            return at.substr(0, at.rfind(':'));
+        };
+        if (!writeGapTable(opt_.outDir + "/gaps.tsv", gapTable, outNames, pieces, graph, called, error, opt_.threads)) return false;
+        if (cutAtN && !cuts.agp(agpPath, outNames, openScaffolds, error)) return false;
         if (opt_.verbose) std::fprintf(stderr, "      %s\n", agpPath.c_str());
     }
     // v1.8: what the evaluation and the graph figure are handed (both default off). The path
@@ -3386,8 +4072,15 @@ bool Assembler::run(std::string& error) {
         // fix 26: one P-line per written contig whose own gap-free walk spells it exactly, named
         // as in contigs.fasta; the release wrote scaffold walks under scaffold names, with
         // gap steps the gap filler had since closed.
-        const std::vector<GfaPath> pathsV2 =
-            agpGfaV2 ? contigPathsV2(outSeqs, outPathOf, graph, pieces, agpStats) : std::vector<GfaPath>();
+        std::vector<GfaPath> pathsV2 =
+            agpGfaV2 ? contigPathsV2(walkedTexts.empty() ? outSeqs : walkedTexts, outPathOf, graph, pieces, agpStats) : std::vector<GfaPath>();
+        if (agpGfaV2) for (GfaPath& p : owncopy::madePaths(own, ownNames)) { pathsV2.push_back(std::move(p)); ++agpStats.pEmitted; }
+        if (cutAtN) {                             // a walk spells whole segments: a piece of a contig has none
+            const size_t had = pathsV2.size();
+            pathsV2.erase(std::remove_if(pathsV2.begin(), pathsV2.end(), [&](const GfaPath& p) { return cuts.cut(p.name); }), pathsV2.end());
+            agpStats.pEmitted -= had - pathsV2.size();
+            agpStats.pDropped += had - pathsV2.size();
+        }
         if (!writeGfa(gp, graph, agpGfaV2 ? pathsV2 : outPaths, report_.gfaSegments, report_.gfaLinks, error, &labelDepth_)) {
             return false;
         }
@@ -3416,7 +4109,7 @@ bool Assembler::run(std::string& error) {
         om2::SurfaceInput si;
         si.outDir = opt_.outDir;
         si.scaffoldsFile = gapBasesTotal > 0;
-        si.seqs = si.scaffoldsFile ? &outSeqs : &splitSeqs;
+        si.seqs = si.scaffoldsFile ? &outSeqs : ownCopy ? &p2Written : &splitSeqs;
         si.names = si.scaffoldsFile ? &outNames : &splitNames;
         si.modelRan = report_.organismRun || report_.layout.run;
         if (report_.organismRun) { si.modelPath = opt_.organismModelPath; si.modelName = report_.organismName; }
@@ -3599,6 +4292,7 @@ bool Assembler::run(std::string& error) {
     stats_.seconds = total.elapsed();
     report_.totalSeconds = stats_.seconds;
     report_.peakMemoryBytes = static_cast<double>(util::peakMemoryBytes());
+    noteMemory("the writing of the results");
 
     {
         std::string err;
@@ -3606,8 +4300,7 @@ bool Assembler::run(std::string& error) {
         if (writeJsonReport(jp, report_, err)) {
             if (opt_.verbose) std::fprintf(stderr, "      %s\n", jp.c_str());
         } else {
-            std::fprintf(stderr, "      warning: %s\n", err.c_str());
-            if (diagnosticBatch.isChild()) { error = err; return false; }
+            unwritten.push_back(err);
         }
     }
     if (opt_.emitHtml) {
@@ -3616,8 +4309,16 @@ bool Assembler::run(std::string& error) {
         if (writeHtmlReport(hp, report_, err)) {
             if (opt_.verbose) std::fprintf(stderr, "      %s\n", hp.c_str());
         } else {
-            std::fprintf(stderr, "      warning: %s\n", err.c_str());
+            unwritten.push_back(err);
         }
+    }
+    ledgerScope.close();
+    if (ledgerScope.on && !ledger::lastClosed().unwritten.empty()) unwritten.push_back("write failed on " + ledger::lastClosed().unwritten);
+    if (!unwritten.empty()) {
+        error = unwritten[0];
+        for (size_t i = 1; i < unwritten.size(); ++i) error += "; " + unwritten[i];
+        error += " (contigs.fasta is complete)";
+        return false;
     }
     if (!diagnosticBatch.finishChild(stats_.seconds, error)) return false;
     return true;

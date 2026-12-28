@@ -44,7 +44,13 @@ for label,binary,memory in [('budget_low',patched,'.001'),('enough',patched,'1')
   report=json.loads((target/'report.json').read_text())
   fasta=(target/'contigs.fasta').read_bytes()
   assert fasta.startswith(b'>') and report['error_correction']['run'],'successful EC assembly must be nonempty'
-  results[label]={'exit_code':0,'contigs_sha256':hashlib.sha256(fasta).hexdigest()}
+  results[label]={'exit_code':0,'contigs_sha256':hashlib.sha256(fasta).hexdigest(),'peak_memory_bytes':report['peak_memory_bytes']}
+  assert 'warning: memory limit' not in run.stderr,'no warning below the limit'
 assert results['enough']['contigs_sha256']==results['more']['contigs_sha256']==results['baseline']['contigs_sha256'],'available memory must not change assembled sequence'
+# Above the limit outside the counting the run goes on, and says so.
+limit=results['enough']['peak_memory_bytes']*0.9/2**30
+run=subprocess.run([str(patched),'-1',str(r1),'-2',str(r2),'-o',str(out/'above'),'-k','21,33,55','-t','1','--no-html','--no-gfa','--max-memory',f'{limit:.4f}'],text=True,capture_output=True,env=env,timeout=120)
+assert run.returncode==0 and run.stderr.count('warning: memory limit')==1,run.stderr
+assert (out/'above'/'contigs.fasta').read_bytes()==(out/'enough'/'contigs.fasta').read_bytes(),'the warning changes nothing'
 (out/'result.json').write_text(json.dumps(results,indent=2)+'\n')
 print(json.dumps(results,indent=2))

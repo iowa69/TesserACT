@@ -26,7 +26,7 @@ CXXFLAGS  += $(CXXSTD) $(WARN) $(OPT) -pthread -MMD -MP
 LDFLAGS   += -pthread
 LDLIBS    += -lz
 
-.PHONY: portcheck componenttest all native debug asan clean install uninstall test unittest check model flagcheck \
+.PHONY: placescheck portcheck componenttest all native debug asan clean install uninstall test unittest check model flagcheck \
         envguard pytest recipecheck runnercheck
 
 # The model builder is deliberately NOT part of `all` or `install`. A model's value
@@ -69,6 +69,23 @@ second-layer: tools/second_layer_main.cpp $(UNITOBJS)
 # All late steps (src/late_steps.h) on a finished run.
 late-steps: tools/late_steps_main.cpp $(UNITOBJS)
 	$(CXX) $(CXXFLAGS) -MF $(BUILDDIR)/late_steps_main.d -I$(SRCDIR) $< $(UNITOBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
+# Every molecule its own copy of a shared piece (src/own_copy.h) on a finished run.
+own-copy: tools/own_copy_main.cpp $(UNITOBJS)
+	$(CXX) $(CXXFLAGS) -MF $(BUILDDIR)/own_copy_main.d -I$(SRCDIR) $< $(UNITOBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
+# The step of shared_flow.h on a finished graph and its reads, for checking its decisions against a truth.
+shared-flow: tools/shared_flow_main.cpp $(UNITOBJS)
+	$(CXX) $(CXXFLAGS) -MF $(BUILDDIR)/shared_flow_main.d -I$(SRCDIR) $< $(UNITOBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
+# The question at the open contig ends (src/evidence_stage.h) on a finished run: for measuring, writes no assembly.
+evidence-stage: tools/evidence_stage_main.cpp $(UNITOBJS)
+	$(CXX) $(CXXFLAGS) -MF $(BUILDDIR)/evidence_stage_main.d -I$(SRCDIR) $< $(UNITOBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
+# src/evidence.{h,cpp} on a prepared sample: the same numbers from both.
+# Needs nothing but its own two files.
+evidence-check: tools/evidence_main.cpp $(SRCDIR)/evidence.cpp $(SRCDIR)/evidence.h | $(BUILDDIR)
+	$(CXX) $(CXXSTD) $(WARN) $(OPT) -I$(SRCDIR) tools/evidence_main.cpp $(SRCDIR)/evidence.cpp -o $@
 
 $(MODELBIN): $(MODELOBJS)
 	$(CXX) $(MODELOBJS) $(LDFLAGS) $(LDLIBS) -o $@
@@ -190,8 +207,12 @@ portcheck:
 	@if grep -nE 'std::(sort|shuffle|sample|[a-z_]+_distribution) *[(<]' $(filter-out $(SRCDIR)/selfcal.cpp $(SRCDIR)/steady_sort.h $(SRCDIR)/steady_random.h,$(wildcard $(SRCDIR)/*.cpp $(SRCDIR)/*.h)); then \
 	  echo "portcheck: FAILED, use steady::sort (steady_sort.h) or the draws of steady_random.h"; exit 1; else echo "portcheck: passed"; fi
 
+# Small cases that show what one rule does at one place (tests/places). The drawn ones run everywhere, the real ones where their reads are.
+placescheck: $(BIN)
+	@python3 tests/places/run.py --asm $(CURDIR)/$(BIN)
+
 # Everything: unit tests then the end-to-end suite.
-check: portcheck unittest componenttest envguard test flagcheck pytest recipecheck runnercheck
+check: portcheck unittest componenttest envguard test flagcheck pytest recipecheck runnercheck placescheck
 
 # `tesseract` is the only command on the PATH. The engine and the model fetcher are helpers it
 # calls from libexec/tesseract; the organism-detection sketch goes to share/tesseract.
@@ -212,7 +233,7 @@ uninstall:
 	@rm -rf $(LIBEXEC) $(SHARE)
 
 clean:
-	@rm -rf $(BUILDDIR) $(BIN) $(MODELBIN) second-layer late-steps
+	@rm -rf $(BUILDDIR) $(BIN) $(MODELBIN) second-layer late-steps own-copy shared-flow evidence-stage evidence-check
 
 .PHONY: om2clonaltest
 # C4 end-to-end test on synthetic clonal panels (a clone, a novel IS, a clone missing an IS, a rearranged clone),

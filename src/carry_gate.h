@@ -61,9 +61,9 @@ struct CarryGateStats {
 // then falls below `cutoff` leaves the table (its read count is 0, so it always does unless
 // another carried occurrence still holds it). Decisions are taken on the unmodified table
 // and applied afterwards, so contig order does not matter. `judge`, when given, sees every
-// candidate before that and may keep it (mode > 0 only).
+// candidate before that and may keep it (mode > 0 only). `threads` changes the time, never the result.
 CarryGateStats gateCarryOnlyJunctions(const std::vector<std::string>& carry, KmerTable& solid,
                                       int k, uint32_t carryWeight, uint32_t cutoff, int mode,
-                                      const CarryJudge& judge = nullptr);
+                                      const CarryJudge& judge = nullptr, int threads = 1);
 
 }  // namespace ts

@@ -32,6 +32,8 @@ using std::vector;
 
 constexpr int kWindow = 100;         // bases of a depth window
 constexpr int kPlaces = 12;          // places kept of a mate on contigs, and as many on segments
+constexpr int kSeen = 31;            // so long a part of a read is always found where it stands: any such part holds one of the words that look for places
+constexpr int kRim5 = 5, kRim3 = 8;  // so many letters at the first and at the last end of a read need not fit: it still lies there as a whole
 
 char comp(char c);
 string rc(const string& s);
@@ -51,6 +53,7 @@ inline uint64_t mix(uint64_t x) {
 class Reads {
 public:
     void add(uint32_t pair, const uint8_t* mate0, int length0, const uint8_t* mate1, int length1, bool bases);
+    void reserve(size_t pairs, size_t molecules, size_t bases);
     bool has(uint32_t pair) const { return pair < slot_.size() && slot_[pair] > 0; }
     int length(uint32_t pair, int mate) const { return has(pair) ? entry(pair).length[mate] : 0; }
     // null when only the length is known
@@ -97,11 +100,15 @@ struct Hit {
     int16_t from = 0, to = 0, diffs = 0;
     uint8_t rev = 0;
 };
+// How well a read lies at a place, and by how much two places may differ and still be equally good.
+inline int score(const Hit& h) { return h.to - h.from - 4 * h.diffs; }
+constexpr int kAsGood = 3;
 struct Fragment {
     uint32_t id = 0;                 // number of the pair in the read files
     uint32_t hit0 = 0;               // hits[hit0 ...]: n[0] hits of mate 0, then n[1] of mate 1, the best first, contigs before segments
     uint8_t n[2] = {0, 0};
     uint8_t copy = 0;                // a duplicate of an earlier one (same first bases of both mates): the same witness
+    uint8_t plain = 0;               // a proper pair inside one contig. Most of its kind are only counted: see Library::standsFor
 };
 struct Library {
     uint64_t pairs = 0;
@@ -112,6 +119,12 @@ struct Library {
     double strayMate = 0;            // share of pairs with one mate deep inside a long contig whose other mate lies elsewhere
     vector<double> insert;           // number of plain pairs of each length (long contigs only, away from their ends)
     vector<uint64_t> seenQ, wrongQ;  // bases of plain reads by quality; those that differ from the contig
+    // The reads of the pairs that are only counted, by length, and the runs of one letter that they show from end to end, by length. Who counts
+    // in `fragments` how often reads err has all that err there, but of the good ones only those near an end: these are the others.
+    vector<uint64_t> quietReads, quietRuns;
+    uint64_t plainKept = 0;          // proper pairs among the fragments, without duplicates
+    double standsFor(const Fragment& f) const { return f.plain && plainKept ? 1 + static_cast<double>(plain) * unique() / static_cast<double>(plainKept) : 1; }   // pairs of its kind
+    double unique() const { return pairs ? 1 - static_cast<double>(copies) / static_cast<double>(pairs) : 1; }   // share that is no duplicate
 };
 
 struct State {

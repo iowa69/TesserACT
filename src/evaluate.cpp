@@ -9,6 +9,7 @@
 //                             clipcore); start/end are 0-based, end exclusive, as in BED
 //   evaluation.disputed.tsv   one row per read-disputed site; pos is 1-based, as in a VCF
 #include "evaluate.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -29,6 +30,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "base_certainty.h"
 #include "envflags.h"
 #include "gfa.h"
 #include "graph.h"
@@ -52,7 +54,7 @@ namespace {
 std::string htmlEscape(const std::string& s) {
     std::string o;
     o.reserve(s.size());
-    for (char c : s) {
+    for (char c : util::validUtf8(s)) {
         switch (c) {
             case '&': o += "&amp;"; break;
             case '<': o += "&lt;"; break;
@@ -169,14 +171,6 @@ double depthSum(const UnitigGraph& g, uint32_t u, int end, int& strongArms, doub
     return s;
 }
 
-bool equalNoCase(const std::string& a, const std::string& b) {
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (std::toupper(static_cast<unsigned char>(a[i])) != std::toupper(static_cast<unsigned char>(b[i]))) return false;
-    }
-    return true;
-}
-
 std::string upper(const std::string& s) {
     std::string o = s;
     for (char& c : o) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -276,11 +270,18 @@ std::vector<Junction> inventory(const Input& in, std::vector<char>* withPath, st
             else spelled.append(s, ov, std::string::npos);
         }
         long long offset = 0;
-        if (!equalNoCase(spelled, record)) {
+        // A letter the record masks (N) stands for whatever the walk spells there.
+        // So does a small letter where --meta writes the most probable one at every uncertain place: the graph may hold another.
+        const bool guesses = certainty::smallLetters() == 2;
+        const auto sameLetter = [](char walk, char written) { return written == 'N' || walk == written; };
+        const std::string walkText = upper(spelled);
+        std::string text = upper(record);
+        if (guesses) for (std::size_t i = 0; i < text.size(); ++i) if (record[i] >= 'a') text[i] = 'N';
+        if (walkText.size() != text.size() || !std::equal(walkText.begin(), walkText.end(), text.begin(), sameLetter)) {
             if (record.size() >= spelled.size() || record.size() < 2 * ov) continue;
-            const std::size_t at = upper(spelled).find(upper(record));
-            if (at == std::string::npos) continue;
-            offset = static_cast<long long>(at);
+            const auto at = std::search(walkText.begin(), walkText.end(), text.begin(), text.end(), sameLetter);
+            if (at == walkText.end()) continue;
+            offset = static_cast<long long>(at - walkText.begin());
         }
         done[ci] = 1;
         if (withPath) (*withPath)[ci] = 1;
@@ -932,7 +933,7 @@ public:
                     for (uint64_t i = 0; i < len; ++i, ++rpos, ++qpos) {
                         const int b = codeOf(r.seq[qpos]);
                         const int q = haveQual ? r.qual[qpos] - 33 : 40;
-                        if (b != codeOf(ref[rpos])) {
+                        if (b != codeOf(ref[rpos]) && codeOf(ref[rpos]) < 4) {   // a masked letter contradicts no read
                             mismatches_.emplace_back(static_cast<uint32_t>(rpos), static_cast<uint8_t>(std::max(0, std::min(q, 93))));
                         }
                         if (pile && b < 4 && q >= minQ) bump(A.col[rpos].n[b]);
@@ -1745,7 +1746,8 @@ bool runMapper(const Input& in, const Options& opt, Mapper mapper, const LineSin
     // The reads go in from a second thread while this one consumes the SAM: a mapper stops
     // reading when its output is not taken. A mapper that dies closes the pipe, and the write
     // then fails with EPIPE (the signal is blocked in that thread) instead of ending the run.
-    std::thread feeder([&]() {
+    WorkerPool feeder;
+    const bool fed = feeder.start([&]() {
         sigset_t pipeOnly;
         sigemptyset(&pipeOnly);
         sigaddset(&pipeOnly, SIGPIPE);
@@ -1759,7 +1761,18 @@ bool runMapper(const Input& in, const Options& opt, Mapper mapper, const LineSin
             sigwait(&pipeOnly, &sig);
         }
     });
-    while (char* line = ms.readLine()) sink(line);
+    if (!fed) {
+        std::string ignored;
+        ms.finish(ignored);
+        run.error = "no thread to feed the mapper";
+        return false;
+    }
+    try {
+        while (char* line = ms.readLine()) sink(line);
+    } catch (...) {
+        while (ms.readLine()) {}        // or the mapper, and with it the feeder, waits for ever
+        throw;
+    }
     feeder.join();
     std::string why;
     if (!ms.finish(why)) {

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "kmer.h"
@@ -95,6 +96,13 @@ public:
     const uint64_t* packedData() const { return data_.data(); }
     uint64_t offsetOf(size_t read) const { return offsets_[read]; }
 
+    // A store of texts that were not read from a file (mate_words.h): room for texts of these lengths, all unpaired, then put()
+    // for each of them, from any number of threads. Letters 0..3 only.
+    void makeRoom(const std::vector<uint32_t>& lengths);
+    void put(size_t read, const std::vector<int8_t>& text);
+    // Gives the packed letters away; the lengths and the places of the texts stay.
+    std::vector<uint64_t> takeLetters() { return std::exchange(data_, {}); }
+
     void decode(size_t read, std::string& out) const;
     std::string decode(size_t read) const {
         std::string s;
@@ -122,7 +130,7 @@ public:
     bool originalsHidden() const { return originalsHidden_; }
 
     // TIPS on a deep library: reads the input files again and keeps, hidden as above, the bases and qualities as
-    // loaded, for a caller that dropped them while memory was short. Qualities are packed (6 bits, above Q62 as Q62).
+    // loaded, for a caller that dropped them while memory was short. Qualities above Q62 come back as Q62.
     // False (with a line on stderr, and nothing kept) when the files no longer hold the reads of load().
     bool reloadOriginals(const std::vector<Library>& libs, int threads);
 
@@ -172,25 +180,23 @@ public:
     }
     int sequencedQualityAt(size_t read, uint32_t pos) const {
         if (!originalQualitiesRetained_) return -1;
-        if (!packedQualities_.empty()) {
-            const uint64_t at = offsets_[read] + pos;
-            return static_cast<int>((packedQualities_[at / kPerWord] >> (6 * (at % kPerWord))) & 63) - 1;
-        }
-        const uint8_t q = originalQualities_[offsets_[read] + pos];
-        return q == 255 ? -1 : static_cast<int>(q);
+        const uint64_t bit = (offsets_[read] + pos) * qualityBits_;
+        uint64_t v = originalQualities_[bit >> 6] >> (bit & 63);
+        if ((bit & 63) + qualityBits_ > 64) v |= originalQualities_[(bit >> 6) + 1] << (64 - (bit & 63));
+        return qualityValues_[v & ((uint64_t{1} << qualityBits_) - 1)];
     }
     // One bit per base: sequenced at kConfidentQ or better. Kept only under TESSERACT_WEAK_KMER, which
     // measures the error rate of each class on the library itself; the threshold only separates two
     // classes, it claims nothing about either.
     static constexpr int kConfidentQ = 30;
     bool hasConfidence() const { return !confident_.empty(); }
+    void dropConfidence() { std::vector<uint64_t>().swap(confident_); }
     bool confidentAt(size_t read, uint32_t pos) const {
         const uint64_t bit = offsets_[read] + pos;
         return (confident_[bit >> 6] >> (bit & 63)) & 1ULL;
     }
     size_t originalQualityBytes() const {
-        return (originalData_.capacity() + originalAmbiguous_.capacity()) * sizeof(uint64_t) + originalQualities_.capacity() +
-               packedQualities_.capacity() * sizeof(uint64_t);
+        return (originalData_.capacity() + originalAmbiguous_.capacity() + originalQualities_.capacity()) * sizeof(uint64_t);
     }
 
 private:
@@ -209,9 +215,9 @@ private:
     uint64_t trimmedBases_ = 0;
     std::vector<uint64_t> originalData_;
     std::vector<uint64_t> originalAmbiguous_;
-    std::vector<uint8_t> originalQualities_; // numerical Q0..93;255 unavailable
-    static constexpr uint64_t kPerWord = 10;
-    std::vector<uint64_t> packedQualities_;  // instead of the bytes after reloadOriginals(): Q + 1, 0 unavailable
+    std::vector<uint64_t> originalQualities_;       // qualityBits_ for a base: which of qualityValues_
+    std::vector<int8_t> qualityValues_;             // those that occur in the files, Q0..93, -1 unavailable
+    unsigned qualityBits_ = 1;                      // two where a machine gives four values, six for forty
     bool originalsOnly_ = false;             // a store that load() fills for reloadOriginals()
     bool originalQualitiesRetained_ = false;
     bool originalsHidden_ = false;

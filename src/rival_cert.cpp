@@ -138,6 +138,54 @@ LoopVerdict decideLoop(const LoopEvidence& e, double alpha, int minControls) {
     return v;
 }
 
+OwnCopyVerdict decideOwnCopy(const OwnCopyEvidence& e, double alpha, int minControls) {
+    OwnCopyVerdict v;
+    if (e.controls < minControls) return v;
+    double more = 0;                                         // log odds of another copy
+    if (e.depthShape > 0 && e.depth > 0) more += e.depthShape * (e.depth / 2 - std::log(2.0));      // gamma densities of the depth, around two and around one
+    for (const OwnCopyEvidence::Count* c : {&e.pairs, &e.reads}) {
+        const double nu = std::max(c->nu, kNoiseFloor);
+        more += logSignalPlusNoise(c->seen, std::min(kMaxShape, std::max(kMinShape, c->shape)), c->lambda * e.rate / 2, nu) - logPoisson(c->seen, nu);
+    }
+    v.posterior = 1 / (1 + std::exp(more));
+    v.none = v.posterior >= 1 - alpha;
+    return v;
+}
+
+double relativeShape(const std::vector<double>& x) {
+    if (x.size() < 2) return 0;
+    const double n = static_cast<double>(x.size());
+    double mean = 0, sum = 0, square = 0;
+    for (const double v : x) mean += v / n;
+    if (!(mean > 0)) return 0;
+    for (const double v : x) { const double d = (v / mean - 1) * (v / mean - 1); sum += d; square += d * d; }
+    const double wide = sum / n + std::sqrt(std::max(0.0, square / n - sum / n * sum / n) / n);
+    return wide > 0 ? std::min(kMaxShape, 1 / wide) : kMaxShape;
+}
+
+int insideWrapCount(const std::vector<SameFragment>& frags, int lenU, int period, int minPlausible, int maxPlausible) {
+    int n = 0;
+    for (const SameFragment& f : frags) {
+        const long end = static_cast<long>(f.pos) + f.apparent;
+        n += f.pos >= 0 && f.pos + f.lenF <= lenU && end - f.lenR >= 0 && end <= lenU && isWrap(f, period, minPlausible, maxPlausible);
+    }
+    return n;
+}
+
+int virtualThreadCount(const std::vector<SameFragment>& frags, int y, int lenU, int shared, int period, int word, int minPlausible, int maxPlausible) {
+    const int lo = std::max(0, shared + 1 - word), hi = std::min(lenU, lenU - shared + word - 1);      // where the words that only U has lie
+    if (hi - lo <= word) return 0;
+    const long last = static_cast<long>(y) + hi - word - 1, first = static_cast<long>(y) + period + lo + word + 1, end = static_cast<long>(y) + period + lenU;
+    const auto runs = [&](long from, long to) { return from >= y && from <= last && to >= first && to <= end; };
+    int n = 0;
+    for (auto it = firstAtOrAfter(frags, y - maxPlausible); it != frags.end() && it->pos <= last; ++it) {
+        if (it->apparent < minPlausible || it->apparent > maxPlausible) continue;
+        const long f = it->pos, r = f + it->apparent;
+        n += runs(f, f + it->lenF) || runs(r - it->lenR, r);
+    }
+    return n;
+}
+
 bool offsetIdentity(long interRival, long interPick, long chainOffset, long* diff) {
     const long d = interRival - (interPick + chainOffset);
     if (diff) *diff = d;

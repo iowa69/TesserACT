@@ -39,7 +39,7 @@ struct Entry {
     size_t piece = 0, at = 0, length = 0;    // a written join: its letters in the records, turned as the contig is. A written link: the contig before its N
 };
 
-struct Letter { size_t piece, at; };     // of a piece of the records
+struct Letter { size_t piece, at; bool count = false; };   // of a piece of the records; count: it is sure, but not how many of its kind stand in a row
 
 struct Books {
     int mode = 0;                        // 0: the layer is off
@@ -52,6 +52,7 @@ struct Books {
     size_t joins = 0, links = 0, leftOut = 0;
     size_t records = 0;                  // contigs that hold the joins
     size_t letters = 0, open = 0;        // that the joins brought; of these N
+    size_t agreed = 0;                   // that the solvers left open and the reads on the joined text show (TESSERACT_LAYER_AGREED)
     size_t lone = 0;                     // that a single molecule bears out: listed in base_certainty.tsv
     size_t doubted = 0;                  // N because the reads contradict the letter the vote gave, or leave it in doubt
     size_t unseen = 0;                   // letters that stay and that base_certainty laid no read on
@@ -59,7 +60,13 @@ struct Books {
     size_t twoTexts = 0;                 // decided records that are left out because molecules show two texts there (TESSERACT_MOSAIC)
     std::vector<Letter> blanks;          // the N of the joins: placeholders in the records
     double seconds = 0;
-    bool wrote() const { return joins + links > 0; }
+    size_t grown = 0, grownLetters = 0;  // open ends that grew (TESSERACT_LAYER_GROW), and by how many letters
+    bool wrote() const { return joins + links + grown > 0; }
+    size_t lessSure() const {            // written joins that a price of a hundred would have left open
+        size_t n = 0;
+        for (const Entry& e : entries) n += e.open.empty() && e.join.exact && !e.join.grows && price(e.join) < 100;
+        return n;
+    }
 };
 
 // Why the record cannot be written; empty = it can. `lengths`, `closed`: of the contigs.
@@ -85,7 +92,7 @@ Voter& voter();
 std::string json(const Books& b);
 std::string html(const Books& b);
 // The rows of the ledger, once the pieces have the names of contigs.fasta.
-void toLedger(const Books& b, const std::vector<EmitPiece>& pieces, int k);
+void toLedger(const Books& b, const std::vector<EmitPiece>& pieces, int k, const std::function<std::string(const std::string&, size_t, size_t)>& place);
 
 }  // namespace secondlayer
 }  // namespace ts

@@ -95,6 +95,7 @@ struct Done {
     std::vector<size_t> origin;
     std::vector<Cut> cuts;
     std::vector<Rewrite> rewrites;
+    std::vector<Place> untied;                             // not opened: no molecule ties the two sides, others leave and come, and the odds are for two texts, but not 100 to 1
     int reach = 0;                                         // length of a molecule
     std::string idle;                                      // why nothing was asked
 };

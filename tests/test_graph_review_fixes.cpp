@@ -64,7 +64,7 @@ void isolated() {
 void ledgerBounded() {
     testenv::clearTesseractEnv();
     setenv("TESSERACT_LEDGER", "1", 1);
-    char tmpl[] = "/tmp/tesseract-review-ledger-XXXXXX";
+    testenv::Scratch tmpl("tesseract-review-ledger");
     const char* d = mkdtemp(tmpl);
     if (!d) { expect(false, "3: tmpdir"); return; }
     for (int pass = 0; pass < 2; ++pass) {
@@ -148,7 +148,7 @@ void hairpin() {
 
 void readsOnlyHistogram() {
     const std::string g = sgf::Builder(kK, 3).rnd(300);
-    char tmpl[] = "/tmp/tesseract-review-reads-XXXXXX";
+    testenv::Scratch tmpl("tesseract-review-reads");
     const char* d = mkdtemp(tmpl);
     if (!d) { expect(false, "8: tmpdir"); return; }
     {

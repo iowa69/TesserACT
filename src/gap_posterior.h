@@ -56,7 +56,7 @@ double matchingLowerBound(double w, double rivalsA, double rivalsB, double other
 
 // Occurrences of every word (9 bases or more) in the sequences, on both strands, in one pass.
 constexpr size_t kFile = 9;
-std::vector<size_t> countCopies(const std::vector<std::string>& sequences, const std::vector<std::string>& words);
+std::vector<size_t> countCopies(const std::vector<std::string>& sequences, const std::vector<std::string>& words, int threads = 1);
 
 struct InsertModel {
     std::vector<double> pdf;                  // index = insert size

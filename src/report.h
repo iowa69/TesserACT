@@ -56,11 +56,20 @@ struct ContigRecord {
 };
 
 // The whole run, in the order it happened.
+// --cut-at-n (cut_at_n.h).
+struct CutAtN {
+    bool on = false;
+    size_t contigs = 0, cut = 0, pieces = 0;          // contigs before; those with an N; written pieces of these
+    size_t open = 0;                                  // N taken out
+    size_t tooShort = 0, tooShortLetters = 0;         // pieces below the minimum length, left out
+};
+
 struct AssemblyReport {
     std::string version;
     std::string command;
     std::string startedAt;
     std::string mode;
+    bool metagenome = false;         // asked for with --meta; written to report.json only then
     int threads = 0;
     double totalSeconds = 0;
     double peakMemoryBytes = 0;
@@ -108,7 +117,8 @@ struct AssemblyReport {
     double polishSeconds = 0;
 
     // output
-    std::vector<ContigRecord> contigs;   // sorted longest first
+    std::vector<ContigRecord> contigs;   // the scaffolds; without a gap those are the contigs
+    std::vector<std::pair<std::string, ContigRecord>> longest;   // the 50 longest records of contigs.fasta, name and letters as written
     size_t totalLength = 0;
     size_t n50 = 0, n90 = 0, l50 = 0;
     size_t largest = 0;
@@ -124,11 +134,15 @@ struct AssemblyReport {
     // how a layout change gets read as an assembly improvement, so both travel together
     // everywhere they are shown. (Release 1.3.0 counted the scaffolds split at runs of 10+ N,
     // before the trim; that described no written file -- emission fix 17.)
-    size_t scaffoldGaps = 0;     // number of N-runs of any length (= scaffolds.agp N rows)
+    size_t scaffoldGaps = 0;     // number of N-runs of any length (= the gaps of scaffolds.agp)
     size_t contigPieces = 0;     // contigs.fasta records
     size_t contigN50 = 0;
     size_t contigLargest = 0;
     size_t contigTotal = 0;      // bases in contigs.fasta (called bases; the records hold no N)
+    CutAtN cutAtN;               // written to the reports only when it is on
+    size_t byGene = 0;           // uncertain letters that a gene chose (gene_witness.h)
+    size_t lookedAgain = 0, lookChanged = 0, lookFilled = 0;     // uncertain letters asked on the finished text (certainty::lookAgain); of them another letter, and a letter for an N
+    size_t brokenGenes = 0;      // ... that would have broken a gene and are N (gene_veto.h)
     size_t trimmedOverlaps = 0;      // terminal repeat overlaps trimmed from the records
     size_t trimmedOverlapBases = 0;  // bases they removed
 

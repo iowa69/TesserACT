@@ -9,8 +9,10 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "envflags.h"
 #include "p2_json.h"
 #include "records_copy.h"
+#include "short_pieces.h"
 #include "steady_sort.h"
 #include "util.h"
 
@@ -46,18 +48,20 @@ struct Scaffold {
 
 }  // namespace
 
-Parted part(vector<std::pair<size_t, size_t>> cuts, const vector<Change>& letters, Records& r) {
+Parted part(vector<Opening> cuts, const vector<Change>& letters, Records& r) {
     Parted out;
     vector<EmitPiece>& P = *r.pieces;
     const size_t nScaffolds = r.scaffolds->size();
     vector<char> touched(nScaffolds, 0), parted(nScaffolds, 0);
-    vector<vector<size_t>> cutsOf(P.size()), ofScaffold(nScaffolds);
-    ::steady::sort(cuts.begin(), cuts.end());
-    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
-    for (const auto& c : cuts) {
-        if (c.first >= P.size() || P[c.first].drop || c.second == 0 || c.second >= P[c.first].seq.size()) throw std::logic_error("no such place in a contig");
-        cutsOf[c.first].push_back(c.second);
-        touched[P[c.first].scaffold] = parted[P[c.first].scaffold] = 1;
+    vector<vector<Opening>> cutsOf(P.size());
+    vector<vector<size_t>> ofScaffold(nScaffolds);
+    ::steady::sort(cuts.begin(), cuts.end(), [](const Opening& a, const Opening& b) { return std::tie(a.piece, a.at, a.before, a.behind) < std::tie(b.piece, b.at, b.before, b.behind); });
+    for (const Opening& c : cuts) {
+        if (c.piece >= P.size() || P[c.piece].drop || c.at == 0 || c.at >= P[c.piece].seq.size()) throw std::logic_error("no such place in a contig");
+        vector<Opening>& of = cutsOf[c.piece];
+        if (!of.empty() && of.back().at == c.at) of.pop_back();
+        of.push_back(c);
+        touched[P[c.piece].scaffold] = parted[P[c.piece].scaffold] = 1;
     }
     for (const Change& c : letters) {
         if (c.piece >= P.size() || P[c.piece].drop || c.at >= P[c.piece].seq.size()) throw std::logic_error("no such letter in a contig");
@@ -107,6 +111,11 @@ Parted part(vector<std::pair<size_t, size_t>> cuts, const vector<Change>& letter
         if (sites) (*r.judged)[p.scaffold][startOf(p) + c.at] = c.letter;
     }
 
+    // No contig begins or ends with N: where a cut lies beside an unknown letter (the records hold an A there), that letter belongs to neither part.
+    std::set<std::pair<size_t, size_t>> unknown;
+    if (sites) for (const certainty::Site& y : *r.uncertain) if (parted[y.record] && y.placeholder && y.action == certainty::Action::Mask) unknown.insert({y.record, y.position});
+    const auto isUnknown = [&](const EmitPiece& p, size_t at) { return unknown.count({p.scaffold, startOf(p) + at}) > 0; };
+
     // ---- the scaffolds and their contigs, parted
     vector<Scaffold> S;
     for (size_t s = 0; s < nScaffolds; ++s) {
@@ -128,9 +137,9 @@ Parted part(vector<std::pair<size_t, size_t>> cuts, const vector<Change>& letter
         x.whole = false;
         x.tag = linearTag(x.tag);
         if (x.block >= 1 && x.block <= r.groups) x.block = r.groups + 1;
-        auto close = [&](size_t at) {                         // the scaffold ends before letter `at`, the next one begins there
+        auto close = [&](size_t at, size_t then) {            // the scaffold ends before letter `at`, the next one begins at `then`
             Scaffold next;
-            next.old = s; next.from = at; next.to = x.to;
+            next.old = s; next.from = then; next.to = x.to;
             next.whole = false;
             next.tag = x.tag; next.block = x.block; next.phase = x.phase;
             x.to = at;
@@ -142,18 +151,25 @@ Parted part(vector<std::pair<size_t, size_t>> cuts, const vector<Change>& letter
             size_t from = 0;
             for (size_t k = 0; k <= cutsOf[i].size(); ++k) {
                 const bool last = k == cutsOf[i].size();
-                const size_t to = last ? p.seq.size() : cutsOf[i][k];
+                size_t to = last ? p.seq.size() : cutsOf[i][k].at, then = to;
+                if (!last) {                                  // of every part one letter stays
+                    const size_t next = k + 1 < cutsOf[i].size() ? cutsOf[i][k + 1].at : p.seq.size();
+                    to = std::max(from + 1, to - std::min(to, cutsOf[i][k].before));
+                    then = std::min(next - 1, then + cutsOf[i][k].behind);
+                    while (to > from + 1 && isUnknown(p, to - 1)) --to;
+                    while (then + 1 < next && isUnknown(p, then)) ++then;
+                }
                 EmitPiece q = p;
                 q.tag = linearTag(p.tag);
                 if (!cutsOf[i].empty()) { q.seq = p.seq.substr(from, to - from); q.walk.clear(); }
-                if (from > 0) q.cutFrontSeq.clear();
+                if (from > 0) { q.cutFrontSeq.clear(); q.gap.clear(); }
                 if (!last) q.cutBackSeq.clear();
                 q.objBegin = (from > 0 ? startOf(p) + from : p.objBegin) - x.from;
                 q.objEnd = (last ? p.objEnd : startOf(p) + to) - x.from;
                 x.parts.push_back({i, {0, 1, -static_cast<long>(from), static_cast<long>(from), static_cast<long>(to)}});
                 x.pieces.push_back(std::move(q));
-                if (!last) close(startOf(p) + to);
-                from = to;
+                if (!last) close(startOf(p) + to, startOf(p) + then);
+                from = then;
             }
         }
         S.push_back(std::move(x));
@@ -218,17 +234,22 @@ Parted part(vector<std::pair<size_t, size_t>> cuts, const vector<Change>& letter
     }
     for (auto& m : out.moved) ::steady::sort(m.begin(), m.end(), [](const Applied::Moved& a, const Applied::Moved& b) { return a.from < b.from; });
     if (sites) {
-        for (certainty::Site& y : *r.uncertain)
+        for (certainty::Site& y : *r.uncertain) {
+            bool stands = false;
             for (const size_t s : now[y.record]) {
                 const Scaffold& x = S[s];
                 if (!x.whole && (y.position < x.from || y.position >= x.to)) continue;
                 y.record = s;
+                stands = true;
                 if (x.whole) break;
                 y.position -= x.from;
                 if (((x.from > 0 && y.position == 0) || (y.position + 1 == scaffolds[s].size() && x.to < (*r.scaffolds)[x.old].size())) && y.action == certainty::Action::Mask)
                     y.action = certainty::Action::Doubt;      // no contig ends with N
                 break;
             }
+            if (!stands) y.record = SIZE_MAX;                 // left out beside a cut
+        }
+        r.uncertain->erase(std::remove_if(r.uncertain->begin(), r.uncertain->end(), [](const certainty::Site& y) { return y.record == SIZE_MAX; }), r.uncertain->end());
         std::stable_sort(r.uncertain->begin(), r.uncertain->end(), [](const certainty::Site& a, const certainty::Site& b) { return std::tie(a.record, a.position) < std::tie(b.record, b.position); });
         r.judged->swap(judged);
     }
@@ -278,6 +299,71 @@ Parted part(vector<std::pair<size_t, size_t>> cuts, const vector<Change>& letter
     return out;
 }
 
+namespace {
+
+// The part of an old piece that ends before its letter `at`, or begins behind it. Letters between the two belong to neither.
+const Applied::Moved* beside(const vector<Applied::Moved>& parts, long at, bool left) {
+    const Applied::Moved* next = nullptr;
+    for (const Applied::Moved& m : parts) if (left ? m.to <= at && (!next || m.to > next->to) : m.from >= at && (!next || m.from < next->from)) next = &m;
+    return next;
+}
+
+// The letters at the opened ends that a join wrote (rows "OP"), that no read shows now, and whose word, from the letter inwards, stands in no
+// segment of the graph. They are taken into the cuts. back: cuts that would leave less than `least` of a part. False: there are no such letters.
+bool leaveOut(vector<Opening>& cuts, std::set<size_t>& back, const Parted& done, const Applied& rows, const Records& r, const vector<certainty::Site>& fresh, size_t least) {
+    if (!r.graph) return false;                               // nobody can say that a letter comes from nowhere
+    std::map<size_t, vector<std::pair<size_t, size_t>>> joined;       // by piece
+    for (size_t i = 0; i < rows.editRows.size(); ++i) {
+        const string& row = rows.editRows[i];
+        if (row.compare(0, 3, "OP\t") != 0) continue;
+        const size_t a = row.find('\t', 3) + 1, b = row.find('\t', a) + 1;
+        joined[rows.editPieces[i]].push_back({std::stoul(row.substr(a)), std::stoul(row.substr(b))});
+    }
+    std::set<std::pair<size_t, size_t>> unseen;               // scaffold, place in it
+    for (const certainty::Site& y : fresh) if (y.action == certainty::Action::Unseen && y.fragments == 0) unseen.insert({y.record, y.position});
+
+    struct End { size_t cut, piece; bool left; vector<uint64_t> words; };      // words: of its loose letters, from the end inwards
+    vector<End> ends;
+    std::map<uint64_t, bool> known;                           // ... and whether the graph has them
+    for (size_t c = 0; c < cuts.size(); ++c)
+        for (const bool left : {true, false}) {
+            const Applied::Moved* m = beside(done.moved[cuts[c].piece], static_cast<long>(cuts[c].at), left);
+            if (!m || !joined.count(m->piece)) continue;
+            const EmitPiece& p = (*r.pieces)[m->piece];
+            const auto& of = joined[m->piece];
+            End e{c, m->piece, left, {}};
+            for (size_t n = 0; n + shortpieces::kWord <= p.seq.size(); ++n) {
+                const size_t at = left ? p.seq.size() - 1 - n : n;
+                if (!unseen.count({p.scaffold, startOf(p) + at}) || !std::any_of(of.begin(), of.end(), [&](const auto& x) { return at >= x.first && at < x.second; })) break;
+                uint64_t word = ~uint64_t{0};                 // none: another letter than ACGT lies in it
+                shortpieces::eachWord(p.seq.substr(left ? at + 1 - shortpieces::kWord : at, shortpieces::kWord), [&](uint64_t w) { word = w; }, [] {});
+                e.words.push_back(word);
+                known[word] = false;
+            }
+            if (!e.words.empty()) ends.push_back(std::move(e));
+        }
+    if (ends.empty()) return false;
+    for (const Unitig& u : r.graph->nodes)
+        if (!u.deleted) shortpieces::eachWord(u.seq, [&](uint64_t w) { const auto it = known.find(w); if (it != known.end()) it->second = true; }, [] {});
+
+    std::map<size_t, size_t> gone;                            // by piece: a part between two cuts loses letters at both ends
+    bool any = false;
+    for (const End& e : ends) {
+        const size_t n = static_cast<size_t>(std::find_if(e.words.begin(), e.words.end(), [&](uint64_t w) { return known[w]; }) - e.words.begin());
+        if (n == 0) continue;
+        any = true;
+        gone[e.piece] += n;
+        if ((*r.pieces)[e.piece].seq.size() < least + gone[e.piece]) back.insert(e.cut);
+        Opening& c = cuts[e.cut];
+        const long at = static_cast<long>(c.at);
+        const Applied::Moved* m = beside(done.moved[c.piece], at, e.left);
+        (e.left ? c.before : c.behind) = n + static_cast<size_t>(e.left ? at - m->to : m->from - at);
+    }
+    return any;
+}
+
+}  // namespace
+
 Opened open(Records& r, Applied& before, const vector<certainty::Library>& libraries, int threads, int mode, size_t least) {
     util::Timer time;
     Opened o;
@@ -288,7 +374,14 @@ Opened open(Records& r, Applied& before, const vector<certainty::Library>& libra
         vector<string> texts = now.texts;
         d = run(texts, least, libraries, threads, mode);
         o.idle = d.idle;
-        if (mode == 2 || d.opened + d.rewritten == 0) return;
+        if (mode == 2) return;                                // it only writes the log
+        if (r.recordStage && env::on("TESSERACT_RING_TIED", false) && !d.untied.empty()) {      // the claim of a circle has to hold at every place
+            const vector<size_t> live = livePieces(r);
+            for (const Place& k : d.untied)
+                for (p2::RecordRow& x : r.recordStage->rows)
+                    if (x.piece == live[static_cast<size_t>(k.contig)] && k.odds > x.untiedOdds) { x.untied = k.q + 1; x.untiedOdds = k.odds; }
+        }
+        if (d.opened + d.rewritten == 0) return;
         const vector<size_t> live = livePieces(r);
         vector<string> whole(texts.begin(), texts.begin() + static_cast<long>(now.texts.size()));     // rewritten, not opened
         for (size_t i = texts.size(); i-- > now.texts.size();) whole[d.origin[i]] += texts[i];        // the parts were taken off from the back
@@ -296,70 +389,91 @@ Opened open(Records& r, Applied& before, const vector<certainty::Library>& libra
         for (const Rewrite& w : d.rewrites)
             for (size_t at = w.from; at <= w.to; ++at)
                 if (whole[w.contig][at] != now.texts[w.contig][at]) letters.push_back({live[w.contig], at, whole[w.contig][at]});
-        vector<std::pair<size_t, size_t>> cuts;
+        vector<Opening> cuts;
         for (const Cut& c : d.cuts) cuts.push_back({live[c.contig], c.at});
 
-        RecordsCopy other(r);
-        Applied rows = before;
-        const Parted done = part(cuts, letters, other.rec);
-        oneplace::follow(rows, done.moved);
-        oneplace::Zones zones;
-        const auto near = [&](size_t old, long from, long to) {     // letters [from, to) of an old piece, where they stand now
-            for (const Applied::Moved& m : done.moved[old]) {
-                const long a = std::max(from, m.from), b = std::min(to, m.to);
-                if (a >= b) continue;
-                const EmitPiece& p = other.pieces[m.piece];
-                zones[p.scaffold].push_back({startOf(p) + static_cast<size_t>(a + m.shift), startOf(p) + static_cast<size_t>(b + m.shift)});
+        for (;;) {                                            // once more where the judge finds letters that nothing holds at an opened end
+            RecordsCopy other(r);
+            Applied rows = before;
+            const Parted done = part(cuts, letters, other.rec);
+            oneplace::follow(rows, done.moved);
+            oneplace::Zones zones;
+            const auto near = [&](size_t old, long from, long to) {     // letters [from, to) of an old piece, where they stand now
+                for (const Applied::Moved& m : done.moved[old]) {
+                    const long a = std::max(from, m.from), b = std::min(to, m.to);
+                    if (a >= b) continue;
+                    const EmitPiece& p = other.pieces[m.piece];
+                    zones[p.scaffold].push_back({startOf(p) + static_cast<size_t>(a + m.shift), startOf(p) + static_cast<size_t>(b + m.shift)});
+                }
+            };
+            size_t leftOut = 0;
+            const auto row = [&](size_t old, long at, bool left, const string& text) {
+                const Applied::Moved* m = beside(done.moved[old], at, left);
+                if (!m) return;
+                const long n = left ? at - m->to : m->from - at;
+                const string stands = "\t" + std::to_string((left ? m->to : m->from) + m->shift);
+                rows.editRows.push_back(text + (n ? ":left_out=" + std::to_string(n) : "") + stands + stands + "\t0");
+                rows.editPieces.push_back(m->piece);
+                leftOut += static_cast<size_t>(n);
+            };
+            for (const Cut& c : d.cuts) {
+                const size_t old = live[c.contig];
+                const long at = static_cast<long>(c.at);
+                near(old, at - d.reach, at + d.reach);
+                char text[160];
+                std::snprintf(text, sizeof(text), "MO\topen:leave=%d:come=%d:tie=%d:odds=%.1f", c.place.leave, c.place.come, c.place.tie, c.place.odds);
+                row(old, at, true, text);
+                row(old, at, false, text);
             }
-        };
-        const auto row = [&](size_t old, long at, bool left, const string& text) {
-            for (const Applied::Moved& m : done.moved[old]) {
-                if (left ? m.to != at : m.from != at) continue;
-                const string stands = "\t" + std::to_string(at + m.shift);
-                rows.editRows.push_back(text + stands + stands + "\t0");
-                rows.editPieces.push_back(m.piece);
+            for (const Rewrite& w : d.rewrites) {
+                const size_t old = live[w.contig];
+                near(old, static_cast<long>(w.from) - d.reach, static_cast<long>(w.to) + 1 + d.reach);
+                for (const Applied::Moved& m : done.moved[old]) {
+                    if (static_cast<long>(w.from) < m.from || static_cast<long>(w.from) >= m.to) continue;
+                    const long a = static_cast<long>(w.from) + m.shift, b = std::min(static_cast<long>(w.to) + 1, m.to) + m.shift;
+                    rows.editRows.push_back("MO\trewrite:letters=" + std::to_string(w.letters) + "\t" + std::to_string(a) + "\t" + std::to_string(b) + "\t" + std::to_string(b - a));
+                    rows.editPieces.push_back(m.piece);
+                }
             }
-        };
-        for (const Cut& c : d.cuts) {
-            const size_t old = live[c.contig];
-            const long at = static_cast<long>(c.at);
-            near(old, at - d.reach, at + d.reach);
-            char text[160];
-            std::snprintf(text, sizeof(text), "MO\topen:leave=%d:come=%d:tie=%d:odds=%.1f", c.place.leave, c.place.come, c.place.tie, c.place.odds);
-            row(old, at, true, text);
-            row(old, at, false, text);
-        }
-        for (const Rewrite& w : d.rewrites) {
-            const size_t old = live[w.contig];
-            near(old, static_cast<long>(w.from) - d.reach, static_cast<long>(w.to) + 1 + d.reach);
-            for (const Applied::Moved& m : done.moved[old]) {
-                if (static_cast<long>(w.from) < m.from || static_cast<long>(w.from) >= m.to) continue;
-                const long a = static_cast<long>(w.from) + m.shift, b = std::min(static_cast<long>(w.to) + 1, m.to) + m.shift;
-                rows.editRows.push_back("MO\trewrite:letters=" + std::to_string(w.letters) + "\t" + std::to_string(a) + "\t" + std::to_string(b) + "\t" + std::to_string(b - a));
-                rows.editPieces.push_back(m.piece);
+            if (certainty::mode() == 1 && r.uncertain && r.judged && r.judged->size() == r.scaffolds->size()) {
+                vector<certainty::Site> fresh;
+                const vector<certainty::Site> held = certainty::smallLetters() == 2 ? certainty::heldPlaces(other.uncertain) : vector<certainty::Site>();
+                const certainty::Stats st = certainty::run(other.scaffolds, libraries, threads, 1, fresh, nullptr, nullptr, nullptr, oneplace::joinLetters() || oneplace::agreedLetters() ? &other.uncertain : held.empty() ? nullptr : &held, oneplace::agreedLetters());
+                if (st.idle.empty()) {
+                    std::set<size_t> back;
+                    if (leaveOut(cuts, back, done, rows, other.rec, fresh, least)) {
+                        for (auto it = back.rbegin(); it != back.rend(); ++it) {
+                            cuts.erase(cuts.begin() + static_cast<std::ptrdiff_t>(*it));
+                            d.cuts.erase(d.cuts.begin() + static_cast<std::ptrdiff_t>(*it));
+                            --d.opened;
+                            ++d.left;
+                        }
+                        if (!d.cuts.empty() || !letters.empty()) continue;
+                        o.left = d.left;
+                        return;                               // nothing is left to write
+                    }
+                    oneplace::Review v;
+                    if (oneplace::agreedLetters()) fresh = oneplace::answered(zones, std::move(fresh), other.rec, v);
+                    oneplace::renew(zones, fresh, other.uncertain, v, oneplace::joinLetters());
+                    o.judged = v.sites;
+                    o.masked = v.masked;
+                } else std::fprintf(stderr, "[mosaic] letters not judged: %s\n", st.idle.c_str());
             }
+            o.opened = d.opened; o.rewritten = d.rewritten; o.letters = d.letters; o.left = d.left;
+            o.scaffolds = done.scaffolds;
+            o.circles = done.circles;
+            o.leftOut = leftOut;
+            other.moveTo(r);
+            std::swap(before, rows);
+            return;
         }
-        if (certainty::mode() == 1 && r.uncertain && r.judged && r.judged->size() == r.scaffolds->size()) {
-            vector<certainty::Site> fresh;
-            const certainty::Stats st = certainty::run(other.scaffolds, libraries, threads, 1, fresh);
-            if (st.idle.empty()) {
-                oneplace::Review v;
-                oneplace::renew(zones, fresh, other.uncertain, v);
-                o.judged = v.sites;
-                o.masked = v.masked;
-            } else std::fprintf(stderr, "[mosaic] letters not judged: %s\n", st.idle.c_str());
-        }
-        o.opened = d.opened; o.rewritten = d.rewritten; o.letters = d.letters; o.left = d.left;
-        o.scaffolds = done.scaffolds;
-        o.circles = done.circles;
-        other.moveTo(r);
-        std::swap(before, rows);
     };
     const auto idle = [&](const string& why) {
         const size_t contigs = o.contigs;
         o = Opened();
         o.contigs = contigs;
         o.idle = why;
+        util::leftOut("mosaic", why);
         std::fprintf(stderr, "[mosaic] mode=%d idle=%s\n", mode, why.c_str());
     };
     try {
@@ -372,8 +486,8 @@ Opened open(Records& r, Applied& before, const vector<certainty::Library>& libra
     o.mode = mode;
     o.seconds = time.elapsed();
     if (o.wrote())
-        std::fprintf(stderr, "[mosaic] written opened=%zu rewritten=%zu letters=%zu scaffolds_parted=%zu circles_opened=%zu judged_again=%zu written_n=%zu seconds=%.1f\n",
-                     o.opened, o.rewritten, o.letters, o.scaffolds, o.circles, o.judged, o.masked, o.seconds);
+        std::fprintf(stderr, "[mosaic] written opened=%zu rewritten=%zu letters=%zu scaffolds_parted=%zu circles_opened=%zu judged_again=%zu written_n=%zu left_out=%zu seconds=%.1f\n",
+                     o.opened, o.rewritten, o.letters, o.scaffolds, o.circles, o.judged, o.masked, o.leftOut, o.seconds);
     return o;
 }
 
@@ -408,7 +522,7 @@ Refused twoTexts(const vector<Spot>& joins, const Records& r, const vector<certa
 Refused twoTextsInScaffolds(const vector<Spot>& links, const Records& r, const vector<certainty::Library>& libraries, int threads) {
     vector<string> texts = *r.scaffolds;
     if (r.uncertain && r.judged)
-        for (size_t s = 0; s < texts.size(); ++s) certainty::applyMask(texts[s], "", *r.judged, *r.uncertain, s, 0, nullptr);
+        for (size_t s = 0; s < texts.size(); ++s) certainty::applyMask(texts[s], "", *r.judged, *r.uncertain, s, 0, nullptr, certainty::kForSteps);
     return asked(texts, links, libraries, threads, [](const Place& m, const Spot& s, int) {
         return s.piece == static_cast<size_t>(m.contig) && m.q < static_cast<long>(s.at) && m.p >= static_cast<long>(s.at + s.length);
     });
@@ -420,7 +534,7 @@ string json(const Opened& o) {
     j.u("mode", static_cast<unsigned long long>(o.mode));
     if (!o.idle.empty()) j.str("idle", o.idle);
     j.u("contigs_before", o.contigs).u("opened", o.opened).u("rewritten", o.rewritten).u("letters", o.letters).u("left", o.left);
-    j.u("scaffolds_parted", o.scaffolds).u("circles_opened", o.circles).u("judged_again", o.judged).u("masked", o.masked);
+    j.u("scaffolds_parted", o.scaffolds).u("circles_opened", o.circles).u("judged_again", o.judged).u("masked", o.masked).u("left_out", o.leftOut);
     return j.done();
 }
 

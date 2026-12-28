@@ -435,6 +435,7 @@ private:
     selfcal::Rung* sc_ = nullptr;          // v1.8 SC
     double bubbleRelOverride_ = -1.0;      // v1.8 SC ladder
     int k_ = 0;
+    int threads_ = 1;                      // from build(); no result depends on it
     bool keepHairpins_ = fixflags::fixLevel("TESSERACT_FIX_HAIRPIN_KEEP") > 0;
     size_t hairpinsKept_ = 0;
     size_t hairpinsDropped_ = 0;

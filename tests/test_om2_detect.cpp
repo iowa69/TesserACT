@@ -114,6 +114,14 @@ int main() {
     check(fq.scores.size() == 2 && fq.scores[0].coreHit == mem.scores[0].coreHit &&
               fq.scores[1].coreHit == mem.scores[1].coreHit && fa.scores[0].coreHit == mem.scores[0].coreHit,
           "file scoring equals in-memory scoring exactly");
+    {
+        std::ofstream f(dir + "/blank.fq");
+        for (size_t i = 0; i < rA.size(); ++i)
+            f << "@r" << i << "\n" << rA[i] << "\n+\n" << std::string(rA[i].size(), 'I') << (i == 1 || i + 1 == rA.size() ? "\n\n" : "\n");
+    }
+    DetectResult blank;
+    check(scoreReadFiles(sk, {dir + "/blank.fq"}, blank, err) && blank.reads == rA.size() && blank.scores[0].coreHit == mem.scores[0].coreHit,
+          "a blank line between FASTQ records does not shift the records behind it");
 
     // sketch round trip
     check(writeDetectSketch(dir + "/s.sketch", sk, err), "write sketch");

@@ -1,15 +1,13 @@
 // See end_state.h.
 #include "end_state.h"
+#include "shares.h"
 #include "steady_sort.h"
+#include "util.h"
 
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstring>
-#include <exception>
 #include <future>
-#include <mutex>
-#include <thread>
 
 namespace ts {
 namespace endstate {
@@ -30,6 +28,12 @@ void Reads::add(uint32_t pair, const uint8_t* mate0, int length0, const uint8_t*
     if (!bases) return;
     data_.insert(data_.end(), mate0, mate0 + length0);
     data_.insert(data_.end(), mate1, mate1 + length1);
+}
+
+void Reads::reserve(size_t pairs, size_t molecules, size_t bases) {
+    slot_.reserve(pairs + pairs / 4 + 1);
+    entries_.reserve(molecules);
+    data_.reserve(bases);
 }
 
 string State::leave(int e, int n) const {
@@ -124,38 +128,16 @@ constexpr int kFar = 5000;           // no pair that is longer than this is a pl
 constexpr int kLongContig = 20000;   // contigs that teach the library
 constexpr int kInside = 3000;        // so far from their ends
 constexpr int kLongestRead = 10000;  // not a short read: left out
-constexpr size_t kBatch = 1 << 16;   // pairs mapped at a time
+constexpr size_t kBatch = 1 << 14;   // pairs mapped at a time; their text takes 26 MB, that of the next ones among it
 
-// fn(i) for i in [0, n), on `threads` threads. What fn writes must depend on i alone.
-template <class Fn>
-void parallel(size_t n, int threads, Fn fn) {
-    std::atomic<size_t> next{0};
-    std::exception_ptr failed;
-    std::mutex m;
-    auto work = [&] {
-        try {
-            for (size_t i; (i = next.fetch_add(1)) < n;) fn(i);
-        } catch (...) {
-            std::lock_guard<std::mutex> l(m);
-            if (!failed) failed = std::current_exception();
-            next = n;
-        }
-    };
-    std::vector<std::thread> pool;
-    for (int t = 1; t < threads && static_cast<size_t>(t) < n; ++t) pool.emplace_back(work);
-    work();
-    for (auto& t : pool) t.join();
-    if (failed) std::rethrow_exception(failed);
-}
+using shares::parallel;
 
-int score(const Hit& h) { return h.to - h.from - 4 * h.diffs; }
-constexpr int kAsGood = 3;           // two places are equally good when their scores differ by no more than this
 
 // Lays a read on contigs and segments: words of 23 bases, no insertions or deletions. Every place is kept that is about as good as the
 // best or explains another part of the read.
 class Mapper {
 public:
-    explicit Mapper(const State& s);
+    Mapper(const State& s, int threads);
     void map(const uint8_t* raw, int n, vector<Hit>& out) const;
     int length(int target) const { return static_cast<int>(start_[target + 1] - 1 - start_[target]); }
     const uint8_t* bases(int target) const { return text_.data() + start_[target]; }
@@ -165,9 +147,9 @@ public:
         each(q, [&](uint32_t g) { const int j = target(g); f(j, static_cast<int>(g - start_[j])); });
     }
     static constexpr int kWord = 23;
+    static constexpr int kStep = 9;      // between two words of a read
 
 private:
-    static constexpr int kStep = 9;      // between two words of a read
     static constexpr int kMany = 20000;   // a word that stands more often places nothing
     int target(uint32_t g) const {
         uint32_t j = block_[g / 256];
@@ -182,17 +164,22 @@ private:
         }
         const uint64_t h = mix(k);
         const uint32_t b = static_cast<uint32_t>(h >> 41);
-        for (uint32_t i = head_[b]; i < head_[b + 1]; ++i) if (tag_[i] == static_cast<uint32_t>(h)) f(pos_[i]);
+        for (uint32_t i = head_[b]; i < head_[b + 1]; ++i) if (tag_[i] == static_cast<uint8_t>(h) && std::memcmp(text_.data() + pos_[i], q, kWord) == 0) f(pos_[i]);
     }
     int contigs_ = 0;
     vector<uint8_t> text_;               // all targets, 0..3, 4 = N, 5 between two of them
     vector<uint32_t> start_, block_;     // of the targets; the target at every 256th base
-    vector<uint32_t> head_, pos_, tag_;  // the words
+    vector<uint32_t> head_, pos_;        // the words
+    vector<uint8_t> tag_;                // of their hash: nearly every other word of a bucket is told apart without a look at the text
     vector<uint32_t> rank_;              // of a target, by its bases alone
     vector<uint8_t> turned_;             // the reverse complement is the strand that its bases choose
 };
 
-Mapper::Mapper(const State& s) : contigs_(static_cast<int>(s.contigs.size())) {
+Mapper::Mapper(const State& s, int threads) : contigs_(static_cast<int>(s.contigs.size())) {
+    size_t letters = 1;
+    for (const Contig& c : s.contigs) letters += c.seq.size() + 1;
+    for (const Segment& g : s.segments) letters += g.seq.size() + 1;
+    text_.reserve(letters);
     auto put = [&](const string& q) {
         start_.push_back(static_cast<uint32_t>(text_.size()));
         for (const char c : q) text_.push_back(static_cast<uint8_t>(code(c)));
@@ -207,33 +194,59 @@ Mapper::Mapper(const State& s) : contigs_(static_cast<int>(s.contigs.size())) {
         while (j + 2 < start_.size() && start_[j + 1] <= b * 256) ++j;
         block_[b] = j;
     }
-    head_.assign((1u << 23) + 1, 0);
-    for (int round = 0; round < 2; ++round) {
+    // The words lie in buckets by the first 23 bits of their hash, in a bucket in the order of the text. First they go into 256 parts by the
+    // first 8 bits, every share of the text to its own places; then every part is laid into its buckets.
+    constexpr size_t kParts = 256, kBuckets = size_t{1} << 15;
+    const size_t share = text_.size() / (4 * static_cast<size_t>(threads)) + 1, shares = (text_.size() + share - 1) / share;
+    auto words = [&](size_t part, auto f) {                    // f(place, hash) for those that begin in this share
         uint64_t k = 0;
         int good = 0;
-        for (size_t i = 0; i < text_.size(); ++i) {
+        for (size_t i = part * share; i < std::min(text_.size(), (part + 1) * share + kWord - 1); ++i) {
             if (text_[i] > 3) { good = 0; continue; }
             k = (k << 2 | text_[i]) & ((1ULL << 2 * kWord) - 1);
-            if (++good < kWord) continue;
-            const uint64_t h = mix(k);
-            const uint32_t b = static_cast<uint32_t>(h >> 41);
-            if (!round) { ++head_[b + 1]; continue; }
-            pos_[head_[b]] = static_cast<uint32_t>(i + 1 - kWord);
-            tag_[head_[b]++] = static_cast<uint32_t>(h);
+            if (++good >= kWord) f(static_cast<uint32_t>(i + 1 - kWord), mix(k));
         }
-        if (!round) {
-            for (size_t b = 0; b + 1 < head_.size(); ++b) head_[b + 1] += head_[b];
-            pos_.resize(head_.back());
-            tag_.resize(head_.back());
-        } else {
-            for (size_t b = head_.size() - 1; b > 0; --b) head_[b] = head_[b - 1];
-            head_[0] = 0;
-        }
+    };
+    vector<std::array<uint32_t, kParts>> to(shares);
+    parallel(shares, threads, [&](size_t i) {
+        std::array<uint32_t, kParts> count{};
+        words(i, [&](uint32_t, uint64_t h) { ++count[h >> 56]; });
+        to[i] = count;
+    });
+    vector<uint32_t> begin;
+    uint32_t sum = 0;
+    for (size_t p = 0; p < kParts; ++p) {
+        begin.push_back(sum);
+        for (auto& t : to) { const uint32_t c = t[p]; t[p] = sum; sum += c; }
     }
-    const size_t n = start_.size() - 1;
+    begin.push_back(sum);
+    pos_.resize(sum);
+    tag_.resize(sum);
+    vector<uint16_t> bucket(sum);                             // in its part
+    parallel(shares, threads, [&](size_t i) {
+        std::array<uint32_t, kParts> at = to[i];
+        words(i, [&](uint32_t place, uint64_t h) {
+            const uint32_t x = at[h >> 56]++;
+            pos_[x] = place;
+            tag_[x] = static_cast<uint8_t>(h);
+            bucket[x] = static_cast<uint16_t>(h >> 41 & (kBuckets - 1));
+        });
+    });
+    head_.assign(kParts * kBuckets + 1, sum);
+    parallel(kParts, threads, [&](size_t p) {
+        const vector<uint32_t> pos(pos_.begin() + begin[p], pos_.begin() + begin[p + 1]);
+        const vector<uint8_t> tag(tag_.begin() + begin[p], tag_.begin() + begin[p + 1]);
+        const uint16_t* b = bucket.data() + begin[p];
+        vector<uint32_t> at(kBuckets, 0);
+        for (size_t i = 0; i < pos.size(); ++i) ++at[b[i]];
+        uint32_t from = begin[p];
+        for (size_t k = 0; k < kBuckets; ++k) { const uint32_t c = at[k]; head_[p * kBuckets + k] = at[k] = from; from += c; }
+        for (size_t i = 0; i < pos.size(); ++i) { const uint32_t x = at[b[i]]++; pos_[x] = pos[i]; tag_[x] = tag[i]; }
+    });
+    const size_t n = start_.size() - 1;                       // of the targets
     vector<uint64_t> key(n);
     turned_.resize(n);
-    for (size_t t = 0; t < n; ++t) {
+    parallel(n, threads, [&](size_t t) {
         uint64_t h[2] = {1469598103934665603ULL, 1469598103934665603ULL};
         const uint8_t* b = text_.data() + start_[t];
         for (size_t i = 0, l = start_[t + 1] - 1 - start_[t]; i < l; ++i) {
@@ -243,7 +256,7 @@ Mapper::Mapper(const State& s) : contigs_(static_cast<int>(s.contigs.size())) {
         }
         turned_[t] = h[1] < h[0];
         key[t] = std::min(h[0], h[1]);
-    }
+    });
     vector<uint64_t> sorted = key;
     ::steady::sort(sorted.begin(), sorted.end());
     sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
@@ -402,71 +415,69 @@ void findWay(State& s, const Mapper& M, int c) {
     C.tiles = std::move(way);
 }
 
-// Some pairs, one byte per base as in Reads, and where they lie.
+// Some pairs, one byte per base as in Reads.
 struct Batch {
     size_t first = 0, pairs = 0;         // number of its first pair
+    vector<oneplace::Pair> text;         // as the source gives them
     vector<uint8_t> data;
     vector<size_t> at;                   // of both mates of every pair, and the end
-    struct Part { vector<Hit> hits; vector<uint8_t> n; };
-    vector<Part> parts;                  // of kPart pairs each
-    static constexpr size_t kPart = 1024;
+    static constexpr size_t kPart = 256;
     const uint8_t* raw(size_t i, int m) const { return data.data() + at[2 * i + m]; }
     int length(size_t i, int m) const { return static_cast<int>(at[2 * i + m + 1] - at[2 * i + m]); }
+    void write(size_t i) {               // from `text` to `data`
+        const oneplace::Pair& p = text[i];
+        for (int m = 0; m < 2; ++m) {
+            uint8_t* to = data.data() + at[2 * i + m];
+            for (size_t x = 0, n = static_cast<size_t>(length(i, m)); x < n; ++x) {
+                const char c = p.seq[m][x];
+                const int k = code(c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c);
+                const int q = x < p.qual[m].size() ? std::max(1, std::min(63, p.qual[m][x] - 33)) : 1;
+                to[x] = k > 3 ? 0 : static_cast<uint8_t>(q << 2 | k);
+            }
+        }
+    }
 };
 
 void fill(Batch& b, const PairSource& next, size_t first) {
     b.first = first;
     b.pairs = 0;
-    b.data.clear();
     b.at.assign(1, 0);
-    Pair p;
-    while (b.pairs < kBatch && next(p)) {
+    b.text.resize(kBatch);
+    while (b.pairs < kBatch && next(b.text[b.pairs])) {
+        const oneplace::Pair& p = b.text[b.pairs++];
         const bool fits = p.seq[0].size() <= static_cast<size_t>(kLongestRead) && p.seq[1].size() <= static_cast<size_t>(kLongestRead);
-        for (int m = 0; m < 2; ++m) {
-            if (fits)
-                for (size_t i = 0; i < p.seq[m].size(); ++i) {
-                    const char c = p.seq[m][i];
-                    const int k = code(c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c);
-                    const int q = i < p.qual[m].size() ? std::max(1, std::min(63, p.qual[m][i] - 33)) : 1;
-                    b.data.push_back(k > 3 ? 0 : static_cast<uint8_t>(q << 2 | k));
-                }
-            b.at.push_back(b.data.size());
-        }
-        ++b.pairs;
+        for (int m = 0; m < 2; ++m) b.at.push_back(b.at.back() + (fits ? p.seq[m].size() : 0));
     }
+    b.data.resize(b.at.back());
 }
 
-// All pairs in their order: take(batch, i, hits of both mates, their numbers), one after the other. `skip` (by pair, may be empty):
-// those that are not looked at.
-template <class Take>
-void eachPair(const Mapper& M, const PairSource& next, const vector<uint8_t>& skip, int threads, Take take) {
+// All pairs, some at a time: work(batch, i, hits of both mates, their numbers, result) on all threads, a result for each kPart pairs; then take(batch,
+// result) for one after the other, in the order of the pairs. `skip` (by pair, may be empty): those that are not looked at.
+template <class Result, class Work, class Take>
+void eachPair(const Mapper& M, const PairSource& next, const vector<uint8_t>& skip, int threads, Work work, Take take) {
     Batch now, coming;
     fill(now, next, 0);
     while (now.pairs > 0) {
-        std::future<void> reading = std::async(std::launch::async, [&] { fill(coming, next, now.first + now.pairs); });
+        std::future<void> reading = std::async(std::launch::async | std::launch::deferred, [&] { fill(coming, next, now.first + now.pairs); });
         try {
-            now.parts.assign((now.pairs + Batch::kPart - 1) / Batch::kPart, {});
-            parallel(now.parts.size(), threads, [&](size_t w) {
-                Batch::Part& part = now.parts[w];
-                vector<Hit> h;
+            vector<Result> results((now.pairs + Batch::kPart - 1) / Batch::kPart);
+            parallel(results.size(), threads, [&](size_t w) {
+                vector<Hit> h, both;
                 for (size_t i = w * Batch::kPart; i < std::min(now.pairs, (w + 1) * Batch::kPart); ++i) {
+                    if (now.first + i < skip.size() && skip[now.first + i]) continue;
+                    now.write(i);
+                    both.clear();
+                    uint8_t n[2];
                     for (int m = 0; m < 2; ++m) {
                         h.clear();
-                        if (now.first + i >= skip.size() || !skip[now.first + i]) M.map(now.raw(i, m), now.length(i, m), h);
-                        part.n.push_back(static_cast<uint8_t>(h.size()));
-                        part.hits.insert(part.hits.end(), h.begin(), h.end());
+                        M.map(now.raw(i, m), now.length(i, m), h);
+                        n[m] = static_cast<uint8_t>(h.size());
+                        both.insert(both.end(), h.begin(), h.end());
                     }
+                    work(now, i, both.data(), n, results[w]);
                 }
             });
-            for (size_t w = 0; w < now.parts.size(); ++w) {
-                const Hit* h = now.parts[w].hits.data();
-                const vector<uint8_t>& n = now.parts[w].n;
-                for (size_t k = 0; k < n.size(); k += 2) {
-                    const size_t i = w * Batch::kPart + k / 2;
-                    if (now.first + i >= skip.size() || !skip[now.first + i]) take(now, i, h, n.data() + k);
-                    h += n[k] + n[k + 1];
-                }
-            }
+            for (Result& x : results) take(now, x);
         } catch (...) {
             reading.wait();
             throw;
@@ -498,8 +509,8 @@ struct Look {
         lo = F.pos + F.from;
         hi = R.pos + R.to;
         insert = R.pos + length[1 - f] - F.pos;
-        plain = F.from <= 5 && length[1 - f] - R.to <= 5 && insert > 20 && insert <= kFar &&
-                (length[f] - F.to <= 8 || F.pos + F.to >= hi - 8) && (R.from <= 8 || R.pos + R.from <= lo + 8);
+        plain = F.from <= kRim5 && length[1 - f] - R.to <= kRim5 && insert > 20 && insert <= kFar &&
+                (length[f] - F.to <= kRim3 || F.pos + F.to >= hi - kRim3) && (R.from <= kRim3 || R.pos + R.from <= lo + kRim3);
     }
 };
 
@@ -533,7 +544,7 @@ private:
     static void cover(vector<int64_t>& v, int a, int b, int64_t w) {
         while (a < b) {
             const int e = std::min(b, (a / kWindow + 1) * kWindow);
-            v[a / kWindow] += w * (e - a);
+            __atomic_fetch_add(&v[a / kWindow], w * (e - a), __ATOMIC_RELAXED);        // several threads at a time
             a = e;
         }
     }
@@ -589,6 +600,7 @@ private:
 State makeState(const vector<string>& contigs, const vector<char>& closed, const Graph& graph,
                 const std::function<PairSource()>& open, int threads, const Learning& way) {
     threads = std::max(1, std::min(threads, 256));
+    util::giveBackMemory();
     State s;
     s.overlap = graph.overlap;
     for (size_t i = 0; i < contigs.size(); ++i) {
@@ -610,7 +622,7 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
     }
     s.out.assign(graph.out.begin(), graph.out.end());
     s.out.resize(2 * s.segments.size());
-    const Mapper M(s);
+    const Mapper M(s, threads);
     const int nc = static_cast<int>(s.contigs.size());
     parallel(s.contigs.size(), threads, [&](size_t c) { findWay(s, M, static_cast<int>(c)); });
     for (const Contig& c : s.contigs)
@@ -626,6 +638,7 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
     vector<uint8_t> skip;
     vector<std::pair<uint64_t, uint32_t>> key;       // the first bases of both mates, in either order: the name of the molecule
     uint64_t stray = 0, strayOf = 0;
+    size_t mostHits = 0, mostMolecules = 0, mostBases = 0;   // that the second time can keep
     const Teachers teachers(s, way.shortContigs);
     vector<uint64_t> strayAt, strayAtOf;             // with short contigs: by the way to the end the mate looks at
     vector<std::pair<uint64_t, uint32_t>> own;       // with numbers of our own: by all that a pair says
@@ -647,11 +660,53 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
             }
         return false;
     };
-    eachPair(M, open(), {}, threads, [&](const Batch& b, size_t i, const Hit* hits, const uint8_t* n) {
-        const Look l(b, i, hits, n, nc);
-        ++L.pairs;
+    // What some pairs say, in the first pass and in the second. All of it is counted, or listed in the order of the pairs.
+    struct First {
+        vector<uint64_t> quietReads, quietRuns;
+        size_t plain = 0, homeless = 0, mostHits = 0, mostMolecules = 0, mostBases = 0;
+        int readMax = 0;
+        vector<int> inserts;
+        std::array<uint32_t, 64> seenQ{}, wrongQ{};
+        uint64_t stray = 0, strayOf = 0;
+        vector<std::pair<int, bool>> strayAt;        // with short contigs: the way to the end, and whether the mate was far away
+        vector<std::pair<uint64_t, uint32_t>> own, key;
+        vector<uint8_t> skip;
+    };
+    struct Second {
+        struct Kept { size_t i; Fragment f; bool bases; };
+        vector<Kept> kept;
+        vector<Hit> hits;
+        vector<uint64_t> quietReads, quietRuns;
+        size_t plain = 0;
+    };
+    // A plain pair that is not kept: its reads, and the runs that they show from end to end.
+    L.quietReads.assign(1, 0);
+    L.quietRuns.assign(1, 0);
+    static_assert(kSeen == Mapper::kWord + Mapper::kStep - 1, "so long a part of a read is always found");
+    auto quiet = [&](const Look& l, auto& mine) {
+        ++mine.plain;
+        auto add = [](vector<uint64_t>& v, int at) { if (v.size() <= static_cast<size_t>(at)) v.resize(static_cast<size_t>(at) + 1, 0); ++v[static_cast<size_t>(at)]; };
         for (int m = 0; m < 2; ++m) {
-            L.readMax = std::max(L.readMax, l.length[m]);
+            const Hit& x = l.h[m][0];
+            const uint8_t* g = M.bases(x.target);
+            const int end = x.pos + x.to;
+            add(mine.quietReads, l.length[m]);
+            for (int p = x.pos + x.from, q = p; p < end; p = q) {
+                while (q < end && g[q] == g[p]) ++q;
+                if (g[p] < 4 && p - x.pos - x.from >= kSeen && end - q >= kSeen) add(mine.quietRuns, q - p);     // a miscount is seen where both parts of the read are long enough to be placed
+            }
+        }
+    };
+    const auto addQuiet = [&](const auto& mine) {
+        L.plain += mine.plain;
+        const auto add = [](vector<uint64_t>& to, const vector<uint64_t>& v) { if (to.size() < v.size()) to.resize(v.size(), 0); for (size_t i = 0; i < v.size(); ++i) to[i] += v[i]; };
+        add(L.quietReads, mine.quietReads);
+        add(L.quietRuns, mine.quietRuns);
+    };
+    eachPair<First>(M, open(), {}, threads, [&](const Batch& b, size_t i, const Hit* hits, const uint8_t* n, First& mine) {
+        const Look l(b, i, hits, n, nc);
+        for (int m = 0; m < 2; ++m) {
+            mine.readMax = std::max(mine.readMax, l.length[m]);
             for (int j = 0; j < l.contigs[m]; ++j)
                 if (score(l.h[m][j]) >= score(l.h[m][0]) - kAsGood) depth.add(l.h[m][j], M.length(l.h[m][j].target), l.same[m]);
         }
@@ -664,12 +719,12 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
                 for (int j = 0; j < l.length[m]; ++j) all = (all ^ r[j]) * 1099511628211ULL;
                 all = mix(all + 1);
             }
-            own.push_back({all, static_cast<uint32_t>(number)});
+            mine.own.push_back({all, static_cast<uint32_t>(number)});
         }
         if (l.plain) {
             const int length = M.length(l.h[0][0].target);
             if (teachers.teaches(l.h[0][0].target, length, l.lo, l.hi)) {
-                ++L.insert[l.insert];
+                mine.inserts.push_back(l.insert);
                 if ((all & 7) == 0)
                     for (int m = 0; m < 2; ++m) {
                         const Hit& x = l.h[m][0];
@@ -677,8 +732,8 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
                         for (int j = x.from; j < x.to; ++j) {
                             const uint8_t y = r[x.rev ? l.length[m] - 1 - j : j], z = g[x.pos + j];
                             if (!y || z > 3) continue;
-                            ++L.seenQ[y >> 2];
-                            L.wrongQ[y >> 2] += (x.rev ? 3 - (y & 3) : y & 3) != z;
+                            ++mine.seenQ[y >> 2];
+                            mine.wrongQ[y >> 2] += (x.rev ? 3 - (y & 3) : y & 3) != z;
                         }
                     }
             }
@@ -690,7 +745,7 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
             for (int j = 0; j < 28; ++j) e[m] = (e[m] ^ (j < l.length[m] && r[j] ? (r[j] & 3u) : 7u)) * 1099511628211ULL;
             e[m] = mix(e[m]);
         }
-        key.push_back({mix(e[0] + e[1]), static_cast<uint32_t>(number)});
+        mine.key.push_back({mix(e[0] + e[1]), static_cast<uint32_t>(number)});
         for (int m = 0; m < 2; ++m) {
             if (l.same[m] != 1 || score(l.h[m][0]) < l.length[m] - 12) continue;
             const Hit& x = l.h[m][0];
@@ -698,19 +753,39 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
             const int room = std::min(kFar, std::max(0, x.rev ? x.pos + l.length[m] : length - x.pos));
             if (!teachers.deep(x.target, length, x.pos + x.from, x.pos + x.to)) continue;
             if (!l.contigs[o] || score(l.h[o][0]) < 40) continue;
-            ++strayOf;
+            ++mine.strayOf;
             bool near = false;
             for (int j = 0; j < l.contigs[o]; ++j) {
                 const Hit& y = l.h[o][j];
                 near = near || (y.target == x.target && std::abs(2 * (y.pos - x.pos) + l.length[o] - l.length[m]) < 2 * kFar);
             }
-            stray += !near;
-            if (way.shortContigs) { ++strayAtOf[room]; strayAt[room] += !near; }
+            mine.stray += !near;
+            if (way.shortContigs) mine.strayAt.push_back({room, !near});
         }
-        if (!l.n[0] && !l.n[1]) { ++L.homeless; skip.push_back(1); return; }
+        if (!l.n[0] && !l.n[1]) { ++mine.homeless; mine.skip.push_back(1); return; }
         const bool silent = l.plain && !nearEnd(l, kFar) && !onSide(l);
-        L.plain += silent;
-        skip.push_back(silent);
+        if (silent) quiet(l, mine);
+        mine.skip.push_back(silent);
+        if (silent) return;
+        ++mine.mostMolecules;
+        mine.mostHits += static_cast<size_t>(l.n[0] + l.n[1]);
+        if (nearEnd(l, kFar)) mine.mostBases += static_cast<size_t>(l.length[0] + l.length[1]);
+    }, [&](const Batch&, const First& mine) {
+        L.pairs += mine.skip.size();
+        L.homeless += mine.homeless;
+        L.readMax = std::max(L.readMax, mine.readMax);
+        addQuiet(mine);
+        for (const int x : mine.inserts) ++L.insert[x];
+        for (size_t q = 0; q < 64; ++q) { L.seenQ[q] += mine.seenQ[q]; L.wrongQ[q] += mine.wrongQ[q]; }
+        stray += mine.stray;
+        strayOf += mine.strayOf;
+        for (const auto& [room, far] : mine.strayAt) { ++strayAtOf[room]; strayAt[room] += far; }
+        own.insert(own.end(), mine.own.begin(), mine.own.end());
+        key.insert(key.end(), mine.key.begin(), mine.key.end());
+        skip.insert(skip.end(), mine.skip.begin(), mine.skip.end());
+        mostMolecules += mine.mostMolecules;
+        mostHits += mine.mostHits;
+        mostBases += mine.mostBases;
     });
     depth.write(s);
     if (way.shortContigs) teachers.correct(s, L.insert);
@@ -740,19 +815,34 @@ State makeState(const vector<string>& contigs, const vector<char>& closed, const
     for (size_t i = 1; i < key.size(); ++i) if (key[i].first == key[i - 1].first) { copy[key[i].second] = 1; ++L.copies; }
     vector<std::pair<uint64_t, uint32_t>>().swap(key);
 
-    // Then once more those that may say something, now that the reach is known.
-    eachPair(M, open(), skip, threads, [&](const Batch& b, size_t i, const Hit* hits, const uint8_t* n) {
+    // Then once more those that may say something, now that the reach is known. The room is asked for at once: what grows step by step is there
+    // twice while it moves, and what is not used of it costs nothing.
+    s.hits.reserve(mostHits);
+    s.fragments.reserve(mostMolecules);
+    s.reads.reserve(skip.size(), mostMolecules, mostBases);
+    eachPair<Second>(M, open(), skip, threads, [&](const Batch& b, size_t i, const Hit* hits, const uint8_t* n, Second& mine) {
         const Look l(b, i, hits, n, nc);
         const bool near = nearEnd(l, L.reach);
-        if (l.plain && !near && !onSide(l)) { ++L.plain; return; }
+        if (l.plain && !near && !onSide(l)) { quiet(l, mine); return; }
         Fragment f;
         f.id = name.empty() ? static_cast<uint32_t>(b.first + i) : name[b.first + i];
-        f.hit0 = static_cast<uint32_t>(s.hits.size());
         f.copy = copy[f.id];
+        f.plain = l.plain;
         for (int m = 0; m < 2; ++m) f.n[m] = static_cast<uint8_t>(l.n[m]);
-        s.hits.insert(s.hits.end(), hits, hits + l.n[0] + l.n[1]);
-        s.fragments.push_back(f);
-        s.reads.add(f.id, b.raw(i, 0), l.length[0], b.raw(i, 1), l.length[1], near && !f.copy);
+        mine.hits.insert(mine.hits.end(), hits, hits + l.n[0] + l.n[1]);
+        mine.kept.push_back({i, f, near && !f.copy});
+    }, [&](const Batch& b, const Second& mine) {
+        addQuiet(mine);
+        uint32_t hit = static_cast<uint32_t>(s.hits.size());
+        s.hits.insert(s.hits.end(), mine.hits.begin(), mine.hits.end());
+        for (const Second::Kept& k : mine.kept) {
+            Fragment f = k.f;
+            f.hit0 = hit;
+            hit += static_cast<uint32_t>(f.n[0]) + f.n[1];
+            L.plainKept += f.plain && !f.copy;
+            s.fragments.push_back(f);
+            s.reads.add(f.id, b.raw(k.i, 0), b.length(k.i, 0), b.raw(k.i, 1), b.length(k.i, 1), k.bases);
+        }
     });
     if (way.ownNumbers) ::steady::sort(s.fragments.begin(), s.fragments.end(), [](const Fragment& x, const Fragment& y) { return x.id < y.id; });
     s.indexEnds();

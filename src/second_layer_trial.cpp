@@ -9,7 +9,9 @@
 #include <set>
 #include <unordered_map>
 
+#include "envflags.h"
 #include "p2_kmer.h"
+#include "rule_count.h"
 #include "second_layer_say.h"
 #include "steady_sort.h"
 
@@ -178,6 +180,74 @@ Law learnLaw(const State& s) {
 }
 
 // ---- what is seen at the ends -------------------------------------------------------------------------------------------------------------------
+namespace {
+// A read that stands on no contig while its mate looks out of an end: it lies behind the end, as far as the lengths of the molecules say.
+struct Behind { uint32_t id; int mate, u; };
+using Weights = vector<std::array<double, 4>>;
+// Lays such reads where their letters and that length leave no other place: first on what hangs over the end, then on those laid before.
+void layMates(const State& s, const Law& law, int e, const vector<Behind>& behind, Weights& letters, Beyond& to) {
+    const string& c = s.contigs[e >> 1].seq;
+    const int size = static_cast<int>(c.size());
+    auto known = [&](int p) { const int b = code((e & 1) ? c[size + p] : c[-1 - p]); return b > 3 || (e & 1) ? b : 3 - b; };     // of the contig, outwards; p < 0
+    vector<char> done(behind.size(), 0);
+    for (bool more = true; more;) {
+        more = false;
+        const int have = static_cast<int>(letters.size());
+        Weights now(letters);
+        for (auto& w : now) {
+            const double top = *std::max_element(w.begin(), w.end());
+            double sum = 0;
+            for (double& x : w) sum += x = std::pow(10.0, x - top);
+            for (double& x : w) x /= sum;
+        }
+        vector<std::pair<size_t, int>> sure;             // read; place of its letter that is nearest to the end
+        for (size_t i = 0; i < behind.size(); ++i) {
+            if (done[i]) continue;
+            const uint8_t* raw = s.reads.raw(behind[i].id, behind[i].mate);
+            const int n = s.reads.length(behind[i].id, behind[i].mate), u = behind[i].u;
+            if (!raw || n <= 0) { done[i] = 1; continue; }
+            const auto outwards = [&](int j) { const uint8_t y = raw[n - 1 - j]; return y ? static_cast<uint8_t>((y & ~3) | (3 - (y & 3))) : y; };
+            double all = 0, best = -1e300, spoken = 0;
+            int at = 0;
+            for (int first = std::max(1 - n, 1 - size); u + first + n < static_cast<int>(law.logLength.size()); ++first) {
+                if (u + first + n <= 0) continue;
+                double w = 0;
+                for (int j = 0; j < n && first + j < have; ++j) {
+                    const uint8_t y = outwards(j);
+                    if (!y) continue;
+                    const int p = first + j, q = y >> 2, b = y & 3;
+                    if (p < 0) { const int k = known(p); if (k < 4) w += k == b ? law.good[q] : law.bad[q]; continue; }
+                    double same = 0;
+                    for (int o = 0; o < 4; ++o) same += now[p][o] * (o == b ? 1 - law.error[q] : law.error[q] / 3);
+                    w += std::log10(4 * same);
+                }
+                const double v = w + law.logLength[u + first + n];
+                if (v > best) { all = all * std::pow(10.0, std::max(-300.0, best - v)) + 1; best = v; at = first; spoken = w; }
+                else all += std::pow(10.0, v - best);
+            }
+            if (best > -1e299 && spoken > 0 && 1 / all > 1 - kProven) sure.push_back({i, at});
+        }
+        for (const auto& x : sure) {
+            const Behind& r = behind[x.first];
+            const uint8_t* raw = s.reads.raw(r.id, r.mate);
+            const int n = s.reads.length(r.id, r.mate), end = x.second + n;
+            done[x.first] = 1;
+            if (end <= 0) continue;
+            if (static_cast<int>(letters.size()) < end) { letters.resize(static_cast<size_t>(end), {{0, 0, 0, 0}}); more = true; }
+            vector<uint8_t> told(static_cast<size_t>(end), 0);
+            for (int p = std::max(0, x.second); p < end; ++p) {
+                const uint8_t y = raw[n - 1 - (p - x.second)];
+                if (!y) continue;
+                const int b = 3 - (y & 3);
+                for (int o = 0; o < 4; ++o) letters[static_cast<size_t>(p)][o] += o == b ? law.good[y >> 2] : law.bad[y >> 2];
+                told[static_cast<size_t>(p)] = static_cast<uint8_t>((y & ~3) | b);
+            }
+            to.mates.push_back(std::move(told));
+            fired::add(fired::LayerGapMates);
+        }
+    }
+}
+}  // namespace
 World look(const State& s, const Law& law, const std::function<bool(const Fragment&)>& hidden) {
     World w;
     double bases = 0;
@@ -189,9 +259,13 @@ World look(const State& s, const Law& law, const std::function<bool(const Fragme
     w.region.resize(w.ends());
     w.out.assign(w.ends(), vector<float>(static_cast<size_t>(bins), 0));
     vector<vector<std::array<double, 4>>> letters(w.ends());
+    const bool gapMates = env::on("TESSERACT_LAYER_GAP_MATES", false);
+    vector<vector<Behind>> behind(gapMates ? w.ends() : 0);
     for (const Fragment& f : s.fragments) {
         if (f.copy || (hidden && hidden(f))) continue;
         Mate m[2] = {stand(s, f, 0, law, 2 * bases), stand(s, f, 1, law, 2 * bases)};
+        for (int k = 0; k < 2 && gapMates; ++k)
+            if (m[k].placed && m[k].p >= 1 - kProven && m[k].f.dirt <= law.dirt && m[k].u <= law.reach && !s.onContigs(f, 1 - k)) behind[m[k].end].push_back({f.id, 1 - k, m[k].u});
         for (int k = 0; k < 2; ++k) {
             const Mate& x = m[k];
             if (!x.placed) continue;
@@ -246,6 +320,8 @@ World look(const State& s, const Law& law, const std::function<bool(const Fragme
         if (l.b != l.a) w.at[l.b].push_back(static_cast<int>(w.links.size()));
         w.links.push_back(l);
     }
+    for (int e = 0; e < static_cast<int>(behind.size()); ++e)
+        if (!w.closed[e >> 1] && !behind[e].empty()) layMates(s, law, e, behind[e], letters[e], w.beyond[e]);
     for (int e = 0; e < w.ends(); ++e) {
         Beyond& b = w.beyond[e];
         for (const auto& L : letters[e]) {
@@ -707,8 +783,9 @@ bool Layout::weigh(int X, int Y, const vector<std::map<int, vector<Seen>>>& near
     j.links = static_cast<int>(v.size());
     j.score = a.score;
     j.letters = a.letters;
-    j.gap = a.sure > 1 - kProven ? a.best : static_cast<int>(std::lround(a.mean));
-    j.spread = a.sure > 1 - kProven ? 0 : std::max(1.0, a.spread);
+    j.gap = a.sure > 1 - barRisk() ? a.best : static_cast<int>(std::lround(a.mean));
+    j.spread = a.sure > 1 - barRisk() ? 0 : std::max(1.0, a.spread);
+    j.sure = a.sure;
     j.least = a.least;
     double rival = 0;
     int direct = 0;
@@ -735,14 +812,14 @@ bool Layout::weigh(int X, int Y, const vector<std::map<int, vector<Seen>>>& near
                 rival = std::max(rival, where(z.second, outer(U), outer(z.first), size[U >> 1], size[z.first >> 1]).score);
                 continue;
             }
-            if (!v.empty() && j.open.empty() && j.score >= kBar) {   // otherwise the answer is known
+            if (!v.empty() && j.open.empty() && j.score >= std::log10(bar())) {   // otherwise the answer is known
                 static const vector<Seen> nothing;
                 const std::map<int, vector<Seen>> &behindW = near[W ^ 1], &behindZ = near[z.first ^ 1];
                 const auto p = behindW.find(z.first), q = behindZ.find(W);
                 vector<Seen> own2;
                 if (side) for (const Seen& l : v) own2.push_back({l.v, l.u, l.link});
                 const double o = order(side ? own2 : v, z.second, p == behindW.end() ? nothing : p->second, q == behindZ.end() ? nothing : q->second, lw, size[z.first >> 1]);
-                if (o < kBar) j.open = "the order is open";
+                if (o < std::log10(bar())) j.open = "the order is open";
             }
         }
         for (const int c : claimAt[outer(U)]) {
@@ -768,8 +845,10 @@ bool Layout::weigh(int X, int Y, const vector<std::map<int, vector<Seen>>>& near
         write(t, w, law, 0);
         if (t.trim) j.open = "the letters disagree";
     }
-    if (j.score < kBar) j.open = "chance";
-    else if (rival >= kBar) j.open = "two neighbours";
+    const bool fits = j.open != "the letters disagree";
+    if (j.score < std::log10(bar())) j.open = "chance";
+    else if (rival >= std::log10(bar())) j.open = "two neighbours";
+    j.torn = fits && (j.open == "two neighbours" || j.open == "the order is open");
     return true;
 }
 
@@ -996,7 +1075,8 @@ string proven(const Beyond& b, const Law& law, double foreign) {
     string r;
     for (size_t i = 0; i < b.p.size(); ++i) {
         std::array<double, 4> p{{1, 1, 1, 1}};
-        for (const auto& x : b.reads) {
+        for (const auto* list : {&b.reads, &b.mates})
+        for (const auto& x : *list) {
             if (x.size() <= i || !x[i]) continue;
             const double e = law.error[x[i] >> 2];
             for (int o = 0; o < 4; ++o) p[o] *= (1 - foreign) * (o == (x[i] & 3) ? 1 - e : e / 3) + foreign / 4;
@@ -1169,11 +1249,11 @@ Answer ask(const vector<string>& contigs, const vector<char>& closed, const std:
     };
     for (Pairing& j : blind) { j.wrong = judge(j); t.expected += j.wrong; }
     Layout l(real, law, gaps, nullptr, false);
-    l.run(judge, kProven);
+    l.run(judge, barRisk());
     t.foreign = learnForeign(l.made, real, law);
     // The trial also says whether widths and letters that are called sure are: if not, none is written.
-    auto holds = [](size_t wrong, size_t all) { return (static_cast<double>(wrong) + 0.5) / (static_cast<double>(all) + 1) < kProven; };
-    const bool sure = holds(t.widthsWrong, t.widths) && holds(t.lettersWrong, t.letters);
+    auto holds = [](size_t wrong, size_t all, double risk) { return (static_cast<double>(wrong) + 0.5) / (static_cast<double>(all) + 1) < risk; };
+    const bool sure = holds(t.widthsWrong, t.widths, barRisk()) && holds(t.lettersWrong, t.letters, kProven);
     for (Pairing& j : l.made) {
         if (!sure) { j.spread = std::max(1.0, j.spread); j.least = 0; }
         write(j, real, law, t.foreign);
@@ -1210,21 +1290,22 @@ Decided solve(const vector<string>& contigs, const vector<char>& closed, const s
         string x = say("place a=%s b=%s gap=%d spread=%.0f links=%d against=%d letters=%.1f score=%.1f wrong=%.2g", end(j.x).c_str(), end(j.y).c_str(), j.gap, j.spread, j.links, j.against, j.letters, j.score, j.wrong);
         for (int k = 0; k < kSigns; ++k) x += say(" %s=%.2f", signName(k), j.signs[k]);
         r.log.push_back(x + " -> " + (j.open.empty() ? j.spread == 0 ? "joined" : "linked" : "open: " + j.open));
-        if (!j.open.empty()) continue;
+        if (!j.open.empty() && !j.torn) continue;
         Join m;
         m.a = j.x;
         m.b = j.y;
         m.gap = j.gap;
         m.exact = j.spread == 0;
         m.spread = j.spread;
+        if (j.torn) { r.torn.push_back(std::move(m)); continue; }
         m.p = 1 - j.wrong;
-        if (m.exact) { m.trimA = j.trim; m.trimB = j.cut; m.text = j.text; }
+        if (m.exact) { m.trimA = j.trim; m.trimB = j.cut; m.text = j.text; m.pGap = j.sure; }
         (m.exact ? r.joins : r.links).push_back(std::move(m));
     }
     // A sample can be too thin or too foul for any place to be sure. Then nothing is joined, and this line says why.
     double least = 1;
     for (const Pairing& j : a.joins) least = std::min(least, j.wrong);
-    r.log.push_back(say("sum places=%zu sure=%zu surest_is_wrong_with=%.2g allowed=%.2g%s", a.joins.size(), r.joins.size() + r.links.size(), least, kProven,
+    r.log.push_back(say("sum places=%zu sure=%zu surest_is_wrong_with=%.2g allowed=%.2g%s", a.joins.size(), r.joins.size() + r.links.size(), least, barRisk(),
                         r.joins.empty() && r.links.empty() ? ": no place is sure enough, nothing is joined" : ""));
     return r;
 }
