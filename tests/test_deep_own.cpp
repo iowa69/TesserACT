@@ -95,7 +95,8 @@ int main() {
     std::string chrom = dna(20000);
     for (int i = 0; i < 12; ++i) chrom += element + dna(6000);
     for (int i = 0; i < 9; ++i) chrom += unit;
-    chrom += dna(8000) + like + dna(8000) + shared + dna(20000);
+    const std::string third = dna(20000), second = dna(8000);
+    chrom += dna(8000) + like + second + shared + third;
     const std::string small = dna(60);
     std::string array;
     for (int i = 0; i < 5; ++i) array += small;                       // 5 x 60: shorter than two reads, longer than a word

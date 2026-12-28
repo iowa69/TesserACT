@@ -15,6 +15,7 @@
 #include "counter.h"
 #include "mate_join.h"
 #include "mate_words.h"
+#include "steady_draws.h"
 #include "test_env.h"
 #include "weak_kmer.h"
 
@@ -45,7 +46,7 @@ Pair cut(const std::string& fragment, int L, double errors) {
         for (size_t i = 0; i < r.s.size(); ++i) {
             if (rng() % 10 == 0) r.q[i] = '1';   // Q16
             const double e = r.q[i] == '1' ? errors * 9 : errors / 9;
-            if (std::uniform_real_distribution<>(0, 1)(rng) < e) r.s[i] = other(r.s[i]);
+            if (draws::uniform_real_distribution<>(0, 1)(rng) < e) r.s[i] = other(r.s[i]);
         }
     }
     return p;
@@ -84,7 +85,7 @@ int main() {
     folder = mkdtemp(where);
 
     const std::string genome = drawn(200000);
-    std::normal_distribution<> size(270, 25);
+    draws::normal_distribution<> size(270, 25);
     std::vector<Pair> pairs;
     for (int i = 0; i < 6000; ++i) {
         const int f = std::max(160, static_cast<int>(size(rng)));
@@ -119,11 +120,11 @@ int main() {
         std::vector<Pair> more = pairs;
         for (int i = 0; i < 60; ++i) {
             const int f = 200 + static_cast<int>(rng() % 90);
-            const std::string t = drawn(100) + array.substr(0, static_cast<size_t>(f) - 160) + drawn(100);
+            const std::string behind = drawn(100), t = drawn(100) + array.substr(0, static_cast<size_t>(f) - 160) + behind;
             more.push_back(cut(t.substr(20, static_cast<size_t>(f)), 150, 0.0));
         }
         for (int i = 0; i < 60; ++i) {
-            const std::string t = drawn(120) + array.substr(0, 160) + drawn(120);
+            const std::string behind = drawn(120), t = drawn(120) + array.substr(0, 160) + behind;
             more.push_back(cut(t, 150, 0.0));    // 400 letters: no overlap, but both reads end in the array
         }
         const SequenceStore reads = load(more);

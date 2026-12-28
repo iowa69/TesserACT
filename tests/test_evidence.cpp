@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "evidence.h"
+#include "steady_draws.h"
 #include "test_env.h"
 
 namespace ev = ts::evidence;
@@ -305,8 +306,8 @@ int main() {
         std::mt19937 rng(12345);
         const std::vector<std::uint64_t> h = bell(300, 30, 700);
         std::vector<double> w(h.begin(), h.end());
-        std::discrete_distribution<int> frag(w.begin(), w.end());
-        std::uniform_real_distribution<double> u(0, 1);
+        draws::discrete_distribution<int> frag(w.begin(), w.end());
+        draws::uniform_real_distribution<double> u(0, 1);
         const int pairsOfEnds = 3000, contig = 3000, anchor = 20;
         const double strayRate = 0.03;
         ev::Counts c = plainCounts(static_cast<std::size_t>(4 * pairsOfEnds));
@@ -321,7 +322,7 @@ int main() {
             gapOf[static_cast<std::size_t>(k)] = g;
             const double depth = std::vector<double>{2, 6, 20}[static_cast<std::size_t>(u(rng) * 3)];
             for (int e : {4 * k + 1, 4 * k + 2}) {
-                const int n = 1 + std::poisson_distribution<int>(depth)(rng);
+                const int n = 1 + draws::poisson_distribution<int>(depth)(rng);
                 for (int i = 0; i < n; ++i) {
                     const int x = 1 + static_cast<int>(u(rng) * 380), f = frag(rng);
                     c.outX.push_back(x);
@@ -371,14 +372,14 @@ int main() {
         for (int k = 0; k < pairsOfEnds; ++k) {
             ev::Candidate cd; cd.a = 4 * k + 1; cd.b = 4 * k + 2;
             const int g = gapOf[static_cast<std::size_t>(k)];
-            if (g < 0) { cd.gapKnown = true; cd.gap = g; cd.shared = -g; cd.differ = std::binomial_distribution<int>(-g, 0.005)(rng); c.overlapLengths.push_back(-g); }
+            if (g < 0) { cd.gapKnown = true; cd.gap = g; cd.shared = -g; cd.differ = draws::binomial_distribution<int>(-g, 0.005)(rng); c.overlapLengths.push_back(-g); }
             fill(cd);
             if (g < 0 && !cd.pairs.empty()) { c.lettersCompared += -g; c.lettersDiffering += cd.differ; }
             if (g < 0 || !cd.pairs.empty()) { cs.push_back(cd); truth.push_back(1); }
         }
         for (const auto& r : relatives) {
             ev::Candidate cd; cd.a = r.first; cd.b = r.second; cd.gapKnown = true;
-            cd.shared = 12 + static_cast<int>(u(rng) * 87); cd.gap = -cd.shared; cd.differ = std::binomial_distribution<int>(cd.shared, 0.005)(rng);
+            cd.shared = 12 + static_cast<int>(u(rng) * 87); cd.gap = -cd.shared; cd.differ = draws::binomial_distribution<int>(cd.shared, 0.005)(rng);
             c.overlapLengths.push_back(cd.shared);
             fill(cd); cs.push_back(cd); truth.push_back(0);
         }

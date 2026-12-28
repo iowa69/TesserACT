@@ -125,7 +125,7 @@ void testReadModel() {
 Background backgroundOf(size_t sites, double depth, double rate) {
     std::vector<std::vector<double>> l;
     draws::poisson_distribution<int> thr(depth), ex(depth * rate);
-    for (size_t i = 0; i < sites; ++i) l.push_back(exitLikelihood(thr(rng), ex(rng)));
+    for (size_t i = 0; i < sites; ++i) { const int out = ex(rng); l.push_back(exitLikelihood(thr(rng), out)); }
     return fitBackground(l);
 }
 
@@ -453,7 +453,7 @@ bool circular(const Outcome& o) { return o.tag.find("_circular") != std::string:
 void testStage() {
     // a chromosome with homopolymers of 6 to 14, so that the slip rates can be learnt
     std::string chr;
-    for (int i = 0; i < 260; ++i) chr += dna(440 + rng() % 40) + std::string(6 + rng() % 9, "ACGT"[rng() % 4]);
+    for (int i = 0; i < 260; ++i) { const char c = "ACGT"[rng() % 4]; const std::string same(6 + rng() % 9, c); chr += dna(440 + rng() % 40) + same; }
     size_t gained = 0, thinRight = 0;
     for (const size_t run : {size_t(9), size_t(12), size_t(14)}) {
         std::string P = dna(K1), Q = dna(K1);
@@ -581,7 +581,8 @@ void testStage() {
             Net n;
             const uint32_t a = n.add(rec, 24);
             n.link(a, a);
-            const auto reads = simulate({{chr, false, 40}, {dna(20000) + u + u + dna(20000), false, 12}});
+            const std::string right = dna(20000), left = dna(20000);
+            const auto reads = simulate({{chr, false, 40}, {left + u + u + right, false, 12}});
             const Outcome o = stage({chr}, rec, n, a, reads, 1);
             wrong += circular(o);
             if (circular(o)) std::printf("      %s\n", o.lr.c_str());
@@ -639,7 +640,7 @@ std::string ringTag(const std::string& chr, bool bubbles, bool tandem, bool rout
 }
 void testRingRoutes() {
     std::string chr;
-    for (int i = 0; i < 130; ++i) chr += dna(440 + rng() % 40) + std::string(6 + rng() % 9, "ACGT"[rng() % 4]);
+    for (int i = 0; i < 130; ++i) { const char c = "ACGT"[rng() % 4]; const std::string same(6 + rng() % 9, c); chr += dna(440 + rng() % 40) + same; }
     check(ringTag(chr, false, true, false) == "_plas", "ring proof: a tandem unit in a circle closed by one segment takes the claim back");
     check(ringTag(chr, true, true, false) == "_plas_circular", "ring proof: closed through two bubbles it is not asked without the switch");
     check(ringTag(chr, true, true, true) == "_plas", "ring proof: with the switch it is, and the claim goes");

@@ -13,6 +13,7 @@
 #include "test_env.h"
 #include "record_book.h"
 #include "late_steps.h"
+#include "steady_draws.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -189,7 +190,7 @@ struct Sample {
         int n = 0;
         for (size_t at = 0; at < texts.size(); ++at) {
             const std::string& t = texts[at];
-            std::normal_distribution<double> wide(380, 50);
+            draws::normal_distribution<double> wide(380, 50);
             for (size_t i = 0; i < static_cast<size_t>((depths.empty() ? 10 : depths[at]) * static_cast<double>(t.size()) / 300); ++i) {
                 const size_t l = static_cast<size_t>(std::max(160.0, wide(g)));
                 std::string f = t.substr(g() % (t.size() - l), l);
@@ -254,7 +255,7 @@ void remainders(const Sample& s) {
         one << "@j" << n << "\n" << f.substr(0, 150) << "\n+\n" << q << "\n";
         two << "@j" << n++ << "\n" << rc(f).substr(0, 150) << "\n+\n" << q << "\n";
     };
-    std::normal_distribution<double> wide(380, 50);
+    draws::normal_distribution<double> wide(380, 50);
     const auto cover = [&](const std::string& t, double depth) {       // at both ends, too
         for (size_t i = 0; i < static_cast<size_t>(depth * static_cast<double>(t.size()) / 300); ++i) {
             const size_t l = static_cast<size_t>(std::max(160.0, wide(g)));

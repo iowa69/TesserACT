@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "last_witness.h"
+#include "steady_draws.h"
 #include "test_env.h"
 
 using namespace ts;
@@ -134,7 +135,7 @@ int main() {
     {
         const std::string thin = drawn(60000), deep = drawn(15000);
         std::vector<std::string> in; std::vector<size_t> at;
-        std::uniform_real_distribution<double> u(0, 1);
+        draws::uniform_real_distribution<double> u(0, 1);
         auto draw = [&](const std::string& s, double depth, bool isThin) {
             for (size_t i = 0; i < static_cast<size_t>(depth * static_cast<double>(s.size()) / 150); ++i) {
                 const size_t p = rng() % (s.size() - 150);

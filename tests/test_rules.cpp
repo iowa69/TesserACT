@@ -10,6 +10,8 @@
 #include <set>
 #include <string>
 
+extern char** environ;   // macOS does not declare it
+
 static int failed = 0;
 static void check(bool ok, const char* what) { if (!ok) { ++failed; std::printf("FAIL %s\n", what); } }
 

@@ -164,7 +164,7 @@ void repeat() {
     const string copy = w.raw.contigs[1].substr(0, 60) + other;
     w.raw.contig("copy", copy);
     w.raw.piece("copy", copy);
-    w.raw.genomes.push_back(random(r, 2000) + copy + random(r, 2000));
+    { const auto behind = random(r, 2000); w.raw.genomes.push_back(random(r, 2000) + copy + behind); }
     w.raw.depth.push_back(12);
     const State s = state(w.raw);
     Answer a;
@@ -184,7 +184,7 @@ void secondCopy() {
     const string stop = random(r, 1500) + first.substr(first.size() - 25 - 200, 200);
     w.raw.contig("stop", stop);
     w.raw.piece("stop", stop);
-    w.raw.genomes.push_back(random(r, 2000) + stop + random(r, 2000));
+    { const auto behind = random(r, 2000); w.raw.genomes.push_back(random(r, 2000) + stop + behind); }
     w.raw.depth.push_back(12);
     const State s = state(w.raw);
     Answer a;
@@ -209,7 +209,7 @@ void otherPlace() {
     const string before = random(r, 2500);
     w.raw.contig("before", before);
     w.raw.piece("before", before);
-    w.raw.genomes.push_back(random(r, 2000) + before + copy + random(r, 2000));
+    { const auto behind = random(r, 2000); w.raw.genomes.push_back(random(r, 2000) + before + copy + behind); }
     w.raw.depth.push_back(12);
     const State s = state(w.raw);
     Answer a;

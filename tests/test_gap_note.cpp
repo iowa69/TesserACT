@@ -105,7 +105,7 @@ void repeats(const string& dir) {
     expect(repeatBetween(alone, 0, 4, way - 20, way + 20).unitig == -1, "a segment with one way in is no repeat");
 
     // to the files: the repeat gap, an unknown gap with a blanked letter, an estimate of 100, and a gap nobody recorded
-    const string repeat = g.nodes[1].seq, e = dna(300), f = dna(300) + repeat + dna(50);
+    const string repeat = g.nodes[1].seq, e = dna(300), f3 = dna(50), f = dna(300) + repeat + f3;
     const string s = A + string(60, 'N') + B + string(101, 'N') + e + string(100, 'N') + f + string(7, 'N') + C;
     GapNotes n = {note(500, 60, Length::Estimated, 60, 11.5, 1, 2.05), note(960, 100, Length::Unknown, -12, 20), note(1361, 100, Length::Estimated, 100, 9)};
     n.push_back(note(1461 + f.size(), 7, Length::Unrecorded, 0));

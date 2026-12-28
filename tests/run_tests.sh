@@ -93,6 +93,8 @@ check() {
 
 TIMEOUT=""
 if command -v timeout >/dev/null 2>&1; then TIMEOUT="timeout 180"; fi
+command -v md5sum >/dev/null 2>&1 || md5sum() { md5 -q; }                      # macOS before 15
+command -v sha256sum >/dev/null 2>&1 || sha256sum() { shasum -a 256; }
 
 # asm OUTDIR [TesserACT args...] -- always quiet, stdout+stderr captured in $LOG
 asm() {
@@ -1206,7 +1208,7 @@ known "'.1'/'.2' mate suffixes accepted" fix33 $rc "exit=$st $(tail -1 "$LOG" | 
 rm -rf "$D/o5"; mkdir -p "$D/o5"
 for f in scaffolds.fasta scaffolds.agp unitigs.fasta; do printf '>stale\nACGT\n' > "$D/o5/$f"; done
 fixed -1 "$S6/r_1.fq.gz" -2 "$S6/r_2.fq.gz" -o "$D/o5" -t 4; st=$?
-stale=$(grep -l '^>stale' "$D/o5/scaffolds.fasta" "$D/o5/scaffolds.agp" "$D/o5/unitigs.fasta" 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')
+stale=$(grep -l '^>stale' "$D/o5/scaffolds.fasta" "$D/o5/scaffolds.agp" "$D/o5/unitigs.fasta" 2>/dev/null | sed 's|.*/||' | tr '\n' ' ')
 known "reused -o leaves no stale outputs" fix34 $([ $st -eq 0 ] && [ -z "$stale" ] && echo 0 || echo 1) \
       "exit=$st stale=[${stale% }]"
 
@@ -1799,7 +1801,7 @@ check "report.html cut in its last block: status 1" $? "exit=$rc limit=${kb}k"
 # neither the contigs and the report of the earlier run nor a cut contigs.fasta.
 rm -rf "$TMP/w_one"; cp -r "$TMP/w_all" "$TMP/w_one"
 ( trap '' XFSZ; ulimit -f 12; $TIMEOUT "$TESSERACT" -1 "$TMP/w_1.fq" -2 "$TMP/w_2.fq" -o "$TMP/w_one" -q >"$LOG" 2>&1 ); rc=$?
-left=$(cd "$TMP/w_one" && ls | grep -x 'contigs.fasta\|contigs.fasta.tmp\|report.json' | tr '\n' ' ')
+left=$(cd "$TMP/w_one" && ls | grep -xE 'contigs.fasta|contigs.fasta.tmp|report.json' | tr '\n' ' ')
 [ $rc -eq 1 ] && [ -z "$left" ]
 check "a run that ends half way leaves no older or cut assembly" $? "exit=$rc left: ${left:-none}"
 # The decision ledger of an earlier run does not stay beside the assembly of a run without one.

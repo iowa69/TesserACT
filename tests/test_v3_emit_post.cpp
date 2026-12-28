@@ -86,7 +86,7 @@ void testDedup() {
                 case 5: x = x.substr(0, std::min<size_t>(x.size(), 20)); break;   // < one window
                 case 6: x.insert(x.size() / 2, "NNNNN"); break;  // N-run
                 case 7: for (char& c : x) if (c == 'A') c = 'n'; break;          // lowercase n
-                case 8: x = seqs[rng() % base].substr(0, 40) + seqs[rng() % base].substr(0, 40); break;
+                case 8: { const std::string right = seqs[rng() % base].substr(0, 40); x = seqs[rng() % base].substr(0, 40) + right; break; }
             }
             seqs.push_back(x);
         }
@@ -673,7 +673,7 @@ void testAgpLost() {
         auto text = [&](size_t n) { std::string x; while (x.size() < n) { const std::string& u = pool[rng() % pool.size()]; x += rng() % 3 ? rng() % 2 ? u : rc(u) : dna(1 + rng() % 120); } return x; };
         for (int i = 0; i < 12; ++i) {
             std::string x = text(1 + rng() % 500);
-            while (rng() % 3) x += std::string(1 + rng() % 30, 'N') + text(1 + rng() % 400);
+            while (rng() % 3) { const std::string more = text(1 + rng() % 400); x += std::string(1 + rng() % 30, 'N') + more; }
             sc.push_back(x);
             names.push_back("S" + std::to_string(i));
         }

@@ -410,7 +410,7 @@ void twoDistances(Case& t, int inside, bool shortB, bool shortA) {
     int written = 0, differ = 0;
     for (unsigned seed = 11; seed < (shortB ? 21u : 17u); ++seed) {
         std::mt19937 rng(seed);
-        const string z = random(rng, 3000) + random(rng, 30), a = random(rng, shortA ? 190 : 3000), o = random(rng, 30), in = random(rng, inside),
+        const string z2 = random(rng, 30), z = random(rng, 3000) + z2, a = random(rng, shortA ? 190 : 3000), o = random(rng, 30), in = random(rng, inside),
                      b = random(rng, shortB ? 190 : 3000), p = random(rng, 30), c = random(rng, 3000);
         Raw r;
         r.graph.overlap = kOverlap;

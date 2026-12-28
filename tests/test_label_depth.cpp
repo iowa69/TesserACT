@@ -39,7 +39,7 @@ void leftOut() {
     const int k = 21;
     const std::string circle = dna(1675), ring = circle + circle;
     // The chromosome holds two stretches that resemble the circle: one base in 40 differs, and one in 120.
-    const std::string far = changed(circle, 40), near = changed(circle, 120), chrom = dna(9000) + far + dna(6000) + near + dna(5000);
+    const std::string far = changed(circle, 40), near = changed(circle, 120), third = dna(5000), second = dna(6000), chrom = dna(9000) + far + second + near + third;
     std::ofstream a(r1), b(r2);
     size_t n = 0;
     auto pairs = [&](const std::string& from, size_t starts, double depth, size_t length) {

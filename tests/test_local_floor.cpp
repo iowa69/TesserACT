@@ -162,7 +162,7 @@ int main() {
             reads.push_back(r);
             if (i % 4 == 0) reads.push_back(r.substr(0, at + 5));       // the same error twice, and one copy ends there
         }
-        for (int i = 0; i < 40; ++i) reads.push_back(g.substr(rng() % 29000, 50) + g.substr(rng() % 29000, 50));
+        for (int i = 0; i < 40; ++i) { const auto right = g.substr(rng() % 29000, 50); reads.push_back(g.substr(rng() % 29000, 50) + right); }
         SequenceStore st; load(reads, st);
         KmerTable off, on; solid(st, k, false, off); solid(st, k, true, on);
         check(same(off, on), "400 errors, 100 of them seen twice, and 40 chimeras: the table is the same");

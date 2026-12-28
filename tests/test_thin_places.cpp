@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "steady_draws.h"
 #include "test_env.h"
 #include "thin_places.h"
 
@@ -22,13 +23,13 @@ std::string randomSeq(size_t n) { std::string s(n, 'A'); for (char& c : s) c = "
 std::string rc(std::string s) { std::string r(s.rbegin(), s.rend()); for (char& c : r) c = c == 'A' ? 'T' : c == 'C' ? 'G' : c == 'G' ? 'C' : 'A'; return r; }
 struct Files { std::ofstream a, b; size_t n = 0; };
 void pair(Files& f, std::string x, std::string y, double wrong) {
-    for (std::string* s : {&x, &y}) for (char& c : *s) if (std::uniform_real_distribution<>(0, 1)(rng) < wrong) c = "ACGT"[rng() & 3];
+    for (std::string* s : {&x, &y}) for (char& c : *s) if (draws::uniform_real_distribution<>(0, 1)(rng) < wrong) c = "ACGT"[rng() & 3];
     if (rng() & 1) x.swap(y);
     f.a << "@r" << f.n << "/1\n" << x << "\n+\n" << std::string(x.size(), 'I') << "\n";
     f.b << "@r" << f.n++ << "/2\n" << y << "\n+\n" << std::string(y.size(), 'I') << "\n";
 }
 void sequence(Files& f, const std::string& g, double depth) {
-    std::normal_distribution<double> length(400, 60);
+    draws::normal_distribution<double> length(400, 60);
     for (size_t i = 0; i < static_cast<size_t>(static_cast<double>(g.size()) * depth / 300); ++i) {
         const size_t n = static_cast<size_t>(std::max(160.0, length(rng))), p = rng() % (g.size() - n), q = rng() % 500 == 0 ? rng() % (g.size() - n) : p;
         pair(f, g.substr(p, 150), rc(g.substr(q + n - 150, 150)), 0.002);
@@ -185,7 +186,7 @@ int main() {
             Files f;
             f.a.open(d1);
             f.b.open(d2);
-            std::exponential_distribution<double> longer(1.0 / 110);      // short fragments of all lengths, as in many libraries
+            draws::exponential_distribution<double> longer(1.0 / 110);      // short fragments of all lengths, as in many libraries
             for (int i = 0; i < 40000; ++i) {
                 const size_t n = 100 + std::min<size_t>(600, static_cast<size_t>(longer(rng))), p = rng() % (deep.size() - n);
                 pair(f, deep.substr(p, 100), rc(deep.substr(p + n - 100, 100)), 0.002);

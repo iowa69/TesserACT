@@ -366,7 +366,7 @@ int main() {
     {   // the one-pass count against a plain search, on sequence of two letters, where words repeat
         std::vector<std::string> graph, words;
         for (int i = 0; i < 20; ++i) { std::string t(700, 'A'); for (char& c : t) c = "AT"[rng() % 2]; graph.push_back(i % 5 ? t : t + "N" + t.substr(0, 60)); }
-        for (int i = 0; i < 300; ++i) words.push_back(graph[rng() % 20].substr(rng() % 600, 9 + rng() % 12));
+        for (int i = 0; i < 300; ++i) { const auto& from = graph[rng() % 20]; const size_t length = 9 + rng() % 12; words.push_back(from.substr(rng() % 600, length)); }
         words.push_back("ATATATATAT");                 // its own reverse complement: both strands count
         const std::vector<size_t> fast = countCopies(graph, words);
         bool same = fast.size() == words.size();

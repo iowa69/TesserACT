@@ -137,6 +137,29 @@ private:
     double mean_;
 };
 
+template <class T = double>
+class exponential_distribution {
+public:
+    explicit exponential_distribution(T rate = 1) : rate_(rate) {}
+    template <class G> T operator()(G& g) { return -std::log(1 - canonical(g)) / rate_; }
+private:
+    T rate_;
+};
+
+template <class T = int>
+class binomial_distribution {    // waiting times (Devroye): for a share of at most one half and a mean below 8
+public:
+    binomial_distribution(T n, double share) : n_(n), end_(-std::log(1 - share)) {}
+    template <class G> T operator()(G& g) {
+        double sum = 0;
+        for (T k = 0; k < n_; ++k) if ((sum += -std::log(1 - canonical(g)) / (n_ - k)) > end_) return k;
+        return n_;
+    }
+private:
+    T n_;
+    double end_;
+};
+
 template <class T = int>
 class discrete_distribution {
 public:

@@ -29,6 +29,9 @@ void testDraws(const char* name) {
         expect(alike<G>(seed, draws::lognormal_distribution<double>(-0.1, 0.25), std::lognormal_distribution<double>(-0.1, 0.25)), "lognormal" + of);
         for (double shape : {0.4, 1.0, 6.0, 20.0})
             expect(alike<G>(seed, draws::gamma_distribution<double>(shape, 1 / shape), std::gamma_distribution<double>(shape, 1 / shape)), "gamma " + std::to_string(shape) + of);
+        expect(alike<G>(seed, draws::exponential_distribution<double>(0.01), std::exponential_distribution<double>(0.01)), "exponential" + of);
+        for (int n : {1, 12, 99, 1000})
+            expect(alike<G>(seed, draws::binomial_distribution<int>(n, 0.005), std::binomial_distribution<int>(n, 0.005)), "binomial " + std::to_string(n) + of);
         for (double mean : {0.01, 1.0, 11.9})
             expect(alike<G>(seed, draws::poisson_distribution<int>(mean), std::poisson_distribution<int>(mean)), "poisson " + std::to_string(mean) + of);
         expect(alike<G>(seed, draws::discrete_distribution<size_t>(w.begin(), w.end()), std::discrete_distribution<size_t>(w.begin(), w.end())), "discrete" + of);

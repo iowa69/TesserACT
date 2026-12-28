@@ -50,7 +50,8 @@ void makeReads(double main) {
         const size_t starts = circle ? molecule.size() : molecule.size() - 450;
         const size_t count = static_cast<size_t>(depth * static_cast<double>(molecule.size()) / 300);
         for (size_t i = 0; i < count; ++i, ++n) {
-            std::string f = text.substr(rng() % starts, 300 + rng() % 150);
+            const size_t length = 300 + rng() % 150;
+            std::string f = text.substr(rng() % starts, length);
             if (rng() % 2) f = ts::reverseComplement(f);
             write(a, f.substr(0, 150), 1);
             write(b, ts::reverseComplement(f.substr(f.size() - 150)), 2);

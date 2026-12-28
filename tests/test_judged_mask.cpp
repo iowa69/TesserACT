@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "correct.h"
+#include "steady_draws.h"
 #include "test_env.h"
 
 using namespace ts;
@@ -29,7 +30,7 @@ std::string turned(const std::string& s) {
     return r;
 }
 void read(const std::string& genome, double depth, std::vector<std::string>& out) {
-    std::uniform_real_distribution<double> u(0, 1);
+    draws::uniform_real_distribution<double> u(0, 1);
     for (size_t i = 0; i < static_cast<size_t>(depth * static_cast<double>(genome.size()) / kRead); ++i) {
         std::string r = genome.substr(rng() % (genome.size() - kRead), kRead);
         for (char& c : r) if (u(rng) < kWrong) { char w = c; while (w == c) w = "ACGT"[rng() % 4]; c = w; }
@@ -60,7 +61,7 @@ int main() {
     testenv::clearTesseractEnv();
     std::printf("== the chance that all other reads end here ==\n");
     {   // against drawn reads: n reads over a word, each starting anywhere in 130 places
-        std::uniform_int_distribution<int> start(0, 129);
+        draws::uniform_int_distribution<int> start(0, 129);
         for (const auto& c : {std::pair<uint32_t, double>{2, 1.0}, {3, 10.0}, {5, 40.0}, {8, 60.0}}) {
             size_t falls = 0;
             constexpr size_t kDraws = 400000;

@@ -939,7 +939,7 @@ void bridgeTests() {
         const std::string W = randomSeq(6000);
         const uint32_t w = lib.node(W, 20.0);
         lib.cover(W, 20.0, 0, 250);
-        lib.pair(c.seq.substr(c.cut - 70, 70) + randomSeq(10) + W.substr(0, 70), randomSeq(kRead));
+        { const auto mate = randomSeq(kRead); lib.pair(c.seq.substr(c.cut - 70, 70) + randomSeq(10) + W.substr(0, 70), mate); }
         const ts::DropoutBridgeStats st = lib.run("1");
         const ts::SingleDecisionRow* r1 = rowOf(st, c.u, c.v);
         const ts::SingleDecisionRow* r2 = rowOf(st, c.u, w);
@@ -950,7 +950,7 @@ void bridgeTests() {
     {   // MUST REFUSE: another read leaves the left tip into different sequence.
         Library lib;
         const Replicon c = chromosome(lib);
-        lib.pair(c.seq.substr(c.cut - 100, 100) + randomSeq(50), randomSeq(kRead));
+        { const auto mate = randomSeq(kRead); lib.pair(c.seq.substr(c.cut - 100, 100) + randomSeq(50), mate); }
         const ts::DropoutBridgeStats st = lib.run("1");
         const ts::SingleDecisionRow* row = rowOf(st, c.u, c.v);
         expect(st.singleBridged == 0 && row && is(row->decision, false, "contrary_reads") && row->candidate.contrary == 1,

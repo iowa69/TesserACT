@@ -12,6 +12,9 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 pass=0; fail=0
 
+# A Mac has bash 3.2 and no GNU tools: no ${x^}, no sed -i, no grep -P, no {n} above 255, \t only as $'\t', and its wc writes blanks before the number.
+count () { wc "$1" | tr -d ' '; }       # count -l or count -c, of standard input
+
 ok()   { printf "  ok    %s\n" "$1"; pass=$((pass+1)); }
 bad()  { printf "  FAIL  %s -- %s\n" "$1" "$2"; fail=$((fail+1)); }
 
@@ -69,7 +72,8 @@ for m in normal standard; do
   else bad "--mode $m" "another result than without --mode: $(diff -rq -x 'report.*' "$TMP/nomode" "$TMP/fmode$m" | head -3)"; fi
 done
 for m in conservative bold; do
-  n=$(sed -n "/k${m^}\\[\\]/,/^};/p" "$(dirname "$0")/../src/rules.cpp" | grep -c '{"TESSERACT_')
+  M=$(printf '%s' "$m" | cut -c1 | tr a-z A-Z)${m#?}         # kConservative, kBold
+  n=$(sed -n "/k$M\\[\\]/,/^};/p" "$(dirname "$0")/../src/rules.cpp" | grep -c '{"TESSERACT_')
   if grep -q "^\[mode\] name=$m rules=$n in_force=$n\$" "$TMP/fmode$m.log" && grep -q "\"mode\": *\"$m\"" "$TMP/fmode$m/report.json"; then ok "--mode $m: log and report name it, with its $n rules"
   else bad "--mode $m" "$(grep '^\[mode\]' "$TMP/fmode$m.log") against $n rows of its table; report.json: $(grep -m1 '"mode"' "$TMP/fmode$m/report.json")"; fi
   if [ "$n" -gt 0 ] || diff -rq -x 'report.*' "$TMP/nomode" "$TMP/fmode$m" > /dev/null; then ok "--mode $m: nothing changes without a rule"
@@ -585,7 +589,7 @@ lone () {   # lone OUTDIR SWITCH extra-args...: how often contigs.fasta shows th
   local out="$1" on="$2"; shift 2
   TESSERACT_LONE_PIECES=$on "$BIN" -1 "$TMP/lone_R1.fq.gz" -2 "$TMP/lone_R2.fq.gz" -o "$out" -t 4 --meta "$@" > "$out.log" 2>&1 || return 1
   awk '/^>/{if(s!="")print s; s=""; next}{s=s $0}END{print s}' "$out/contigs.fasta" > "$out/lines"
-  echo "$(tr acgt ACGT < "$out/lines" | grep -cFf "$TMP/lone.txt") $(grep -cE '^[acgt]{266}$' "$out/lines")"
+  echo "$(tr acgt ACGT < "$out/lines" | grep -cFf "$TMP/lone.txt") $(awk '/^[acgt]+$/ && length($0) == 266 { n++ } END { print n + 0 }' "$out/lines")"
 }
 mkdir -p "$TMP/lone0" "$TMP/lone1" "$TMP/loneN"
 a=$(lone "$TMP/lone0" 0); b=$(lone "$TMP/lone1" 1); c=$(lone "$TMP/loneN" 1 --uncertain-letters N)
@@ -612,7 +616,7 @@ for name, end in (("R1", lambda s: s[:150]), ("R2", lambda s: rc(s)[:150])):
 PY
 both () {   # both OUTDIR SWITCH: how often contigs.fasta shows the middle of the shared letters, and is there a table of the copies
   TESSERACT_OWN_COPY=$2 "$BIN" -1 "$TMP/both_R1.fq.gz" -2 "$TMP/both_R2.fq.gz" -o "$1" -t 4 --meta > "$1.log" 2>&1 || return 1
-  echo "$(awk '/^>/{if(s!="")print s; s=""; next}{s=s toupper($0)}END{print s}' "$1/contigs.fasta" | grep -oFf "$TMP/both.txt" | wc -l) $([ -e "$1/own_copies.tsv" ] && echo table)"
+  echo "$(awk '/^>/{if(s!="")print s; s=""; next}{s=s toupper($0)}END{print s}' "$1/contigs.fasta" | grep -oFf "$TMP/both.txt" | count -l) $([ -e "$1/own_copies.tsv" ] && echo table)"
 }
 mkdir -p "$TMP/both0" "$TMP/both1"
 a=$(both "$TMP/both0" 0); b=$(both "$TMP/both1" 1)
@@ -675,14 +679,14 @@ print("same" if same else "other", "cut" if cut else "whole", "open" if any("N" 
 PY
 }
 least () { sed -n 's/^\[cut-at-n\] .* minimum=\([0-9]*\) .*/\1/p' "$1.log" "$1/assembly.log" 2>/dev/null | head -1; }
-letters () { grep -v '^>' "$1" 2>/dev/null | tr -cd N | wc -c; }
+letters () { grep -v '^>' "$1" 2>/dev/null | tr -cd N | count -c; }
 few="--uncertain-letters single-read"                   # --meta alone leaves no N here: every letter has its evidence
 all="--uncertain-letters N"
 opened "$TMP/open0" $all; opened "$TMP/open1" $all --cut-at-n; opened "$TMP/open2" --meta $few; opened "$TMP/open3" --meta $few --cut-at-n
 opened "$TMP/open4" --meta $few --cut-at-n --min-contig 1000; opened "$TMP/open5" --meta --cut-at-n
 opened "$TMP/open7" --meta --uncertain-letters N
-small () { grep -v '^>' "$1/contigs.fasta" 2>/dev/null | tr -cd acgt | wc -c; }       # weak ends (p2_edits.tsv) are small in both runs
-a="$(letters "$TMP/open5/contigs.fasta") $(( $(small "$TMP/open5") - $(small "$TMP/open7") ))"; b=$(tail -n +2 "$TMP/open5/base_certainty.tsv" | wc -l)
+small () { grep -v '^>' "$1/contigs.fasta" 2>/dev/null | tr -cd acgt | count -c; }       # weak ends (p2_edits.tsv) are small in both runs
+a="$(letters "$TMP/open5/contigs.fasta") $(( $(small "$TMP/open5") - $(small "$TMP/open7") ))"; b=$(tail -n +2 "$TMP/open5/base_certainty.tsv" | count -l)
 if [ "$(letters "$TMP/open7/contigs.fasta")" -gt 0 ] && [ "$b" -gt 0 ] && [ "$a" = "0 $b" ]; then ok "--meta writes every uncertain letter small and names it in the table, --uncertain-letters N writes N"
 else bad "--uncertain-letters" "expected '0 $b' (N, small letters more than with N), got '$a'; $(letters "$TMP/open7/contigs.fasta") N where N was asked for"; fi
 # Genes choose among small letters only: where an uncertain letter is N the switch changes no file. With letters it says what it did, and the files agree.
@@ -796,36 +800,47 @@ done
 a=$(python3 "$CHECK" -q "$TMP/open4")
 if grep -qE ' 0 broken| 1 broken: agp.text_of_a_contig$' <<< "$a"; then ok "... all files agree (4)"; else bad "--cut-at-n, files of run 4" "$a"; fi
 # The check has to see what is wrong: one thing at a time is spoilt in a copy of the run.
-spoil () {   # spoil RULE WHAT FILE SED-PROGRAM, in a copy of $of
-  rm -rf "$TMP/spoilt"; cp -r "$of" "$TMP/spoilt"; sed -i "$4" "$TMP/spoilt/$3"
+spoil () {   # spoil RULE WHAT FILE CHANGE, in a copy of $of. CHANGE is python: every(), first() or line() say which lines, sub() or drop what becomes of them
+  rm -rf "$TMP/spoilt"; cp -r "$of" "$TMP/spoilt"
+  python3 - "$TMP/spoilt/$3" "$4" <<'PY'
+import re, sys
+t = open(sys.argv[1]).read().splitlines()
+def sub(old, new): return lambda l: re.sub(old, new, l, count=1)
+def drop(l): return None
+def line(n, do): t[n - 1:n] = [x for x in [do(t[n - 1])] if x is not None]
+def every(where, do): t[:] = [x for x in (do(l) if re.search(where, l) else l for l in t) if x is not None]
+def first(where, do): line(next((i for i, l in enumerate(t, 1) if re.search(where, l)), len(t) + 1), do)
+exec(sys.argv[2])
+open(sys.argv[1], "w").write("".join(l + "\n" for l in t))
+PY
   if cmp -s "$of/$3" "$TMP/spoilt/$3"; then bad "check_outputs.py: $2" "nothing was changed"; return; fi
   python3 "$CHECK" "$TMP/spoilt" > "$TMP/spoilt.check" 2>&1
   if [ $? -eq 1 ] && grep -q "^  $1:" "$TMP/spoilt.check"; then ok "check_outputs.py sees $2"; else bad "check_outputs.py: $2" "no word of $1: $(tail -3 "$TMP/spoilt.check")"; fi
 }
 of=$TMP/open6
-spoil agp.rebuilds_the_text "a piece one letter aside in the AGP" scaffolds.agp '/_cut2/{s/\t1\t\([0-9]*\)\t\([+-]\)$/\t2\t\1\t\2/}'
-spoil agp.rebuilds_the_text "a piece turned in the AGP" scaffolds.agp '/_cut2/{s/+$/-/;t;s/-$/+/}'
-spoil agp.names_a_contig "a contig that was cut, named whole" scaffolds.agp 's/_cut1//'
-spoil agp.no_hole "a lost gap row" scaffolds.agp '0,/\tN\t1\t/{/\tN\t1\t/d}'
-spoil cut.no_n_left "an N in a piece" contigs.fasta '2s/^..../ACNT/'
-spoil cut.no_hole "an N that cut_at_n.tsv does not list" cut_at_n.tsv '0,/\tN\t-\tN/{/\tN\t-\tN/d}'
-spoil cut.table_beside "pieces without their table" cut_at_n.tsv 'd'
-spoil cut.name_of_the_piece "a piece with the depth of another contig" cut_at_n.tsv 's/\(_cov_\)[0-9.]*\(_cut1\)/\11.0000\2/'
-spoil edits.names_a_contig "a table that names whole contigs" p2_edits.tsv '$a NODE_1_length_40000_cov_1.0000\tX\tlowercase\t0\t1\t1'
+spoil agp.rebuilds_the_text "a piece one letter aside in the AGP" scaffolds.agp 'every("_cut2", sub(r"\t1\t([0-9]*)\t([+-])$", r"\t2\t\1\t\2"))'
+spoil agp.rebuilds_the_text "a piece turned in the AGP" scaffolds.agp 'every("_cut2", sub("[+-]$", lambda m: "-" if m[0] == "+" else "+"))'
+spoil agp.names_a_contig "a contig that was cut, named whole" scaffolds.agp 'every("_cut1", sub("_cut1", ""))'
+spoil agp.no_hole "a lost gap row" scaffolds.agp 'first(r"\tN\t1\t", drop)'
+spoil cut.no_n_left "an N in a piece" contigs.fasta 'line(2, sub("^....", "ACNT"))'
+spoil cut.no_hole "an N that cut_at_n.tsv does not list" cut_at_n.tsv 'first(r"\tN\t-\tN", drop)'
+spoil cut.table_beside "pieces without their table" cut_at_n.tsv 'every("", drop)'
+spoil cut.name_of_the_piece "a piece with the depth of another contig" cut_at_n.tsv 'every("_cut1", sub("(_cov_)[0-9.]*(_cut1)", r"\g<1>1.0000\2"))'
+spoil edits.names_a_contig "a table that names whole contigs" p2_edits.tsv 't.append("NODE_1_length_40000_cov_1.0000\tX\tlowercase\t0\t1\t1")'
 # The gaps of the same sample without the option (open2): one of an unknown length, with letters beside it that the reads do not prove, and an estimate.
 of=$TMP/open2
-if grep -qP '\tU\t100\tscaffold\tyes\tpaired-ends$' "$of/scaffolds.agp" && grep -qP '\tN\tscaffold\testimated\t[0-9]+\t[0-9.]+\t' "$of/gaps.tsv" && grep -qP '\tN\tscaffold\tcounted\t-\t-\t' "$of/gaps.tsv"; then
+if grep -qE $'\tU\t100\tscaffold\tyes\tpaired-ends$' "$of/scaffolds.agp" && grep -qE $'\tN\tscaffold\testimated\t[0-9]+\t[0-9.]+\t' "$of/gaps.tsv" && grep -qE $'\tN\tscaffold\tcounted\t-\t-\t' "$of/gaps.tsv"; then
   ok "scaffolds.agp and gaps.tsv tell an unknown gap from an estimate, and from letters beside it"
-else bad "scaffolds.agp, gaps.tsv" "$(grep -vP '\tW\t' "$of/scaffolds.agp" | tail -4) / $(tail -4 "$of/gaps.tsv")"; fi
-spoil agp.unknown_is_100 "an unknown gap that takes in the letters beside it" scaffolds.agp '/\tU\t100\t/{s/\tU\t100\t/\tU\t99\t/}'
-spoil gaps.rows_of_the_agp "an estimate that is called unknown in the AGP" scaffolds.agp '0,/\tU\t100\t/s/\tU\t100\t/\tN\t100\t/'
-spoil agp.gap_words "a gap type that AGP does not have" scaffolds.agp '0,/\tscaffold\tyes/s/\tscaffold\tyes/\tunknown\tyes/'
-spoil agp.gap_words "a repeat without linkage" scaffolds.agp '0,/\tscaffold\tyes/s/\tscaffold\tyes/\trepeat\tno/'
-spoil agp.no_hole "a gap row that is lost" scaffolds.agp '/\tU\t100\t/d'
-spoil agp.gap_is_n "a gap over letters" scaffolds.agp '0,/\tW\t/s/\tW\t[^\t]*\t1\t\([0-9]*\)\t+$/\tN\t\1\tscaffold\tyes\tpaired-ends/'
-spoil gaps.rows_of_the_agp "a row that gaps.tsv does not have" gaps.tsv '$d'
-spoil gaps.unknown_is_u "an unknown length that the table calls an estimate" gaps.tsv 's/\tunknown\t/\testimated\t/'
-spoil gaps.repeat_named "a repeat gap that names no repeat it could be checked by" gaps.tsv '$s/\t-\t-\t-\t-$/\t-\t7\t-\t-/'
+else bad "scaffolds.agp, gaps.tsv" "$(grep -v $'\tW\t' "$of/scaffolds.agp" | tail -4) / $(tail -4 "$of/gaps.tsv")"; fi
+spoil agp.unknown_is_100 "an unknown gap that takes in the letters beside it" scaffolds.agp 'every(r"\tU\t100\t", sub(r"\tU\t100\t", r"\tU\t99\t"))'
+spoil gaps.rows_of_the_agp "an estimate that is called unknown in the AGP" scaffolds.agp 'first(r"\tU\t100\t", sub(r"\tU\t100\t", r"\tN\t100\t"))'
+spoil agp.gap_words "a gap type that AGP does not have" scaffolds.agp 'first(r"\tscaffold\tyes", sub(r"\tscaffold\tyes", r"\tunknown\tyes"))'
+spoil agp.gap_words "a repeat without linkage" scaffolds.agp 'first(r"\tscaffold\tyes", sub(r"\tscaffold\tyes", r"\trepeat\tno"))'
+spoil agp.no_hole "a gap row that is lost" scaffolds.agp 'every(r"\tU\t100\t", drop)'
+spoil agp.gap_is_n "a gap over letters" scaffolds.agp 'first(r"\tW\t", sub(r"\tW\t[^\t]*\t1\t([0-9]*)\t\+$", r"\tN\t\1\tscaffold\tyes\tpaired-ends"))'
+spoil gaps.rows_of_the_agp "a row that gaps.tsv does not have" gaps.tsv 'line(len(t), drop)'
+spoil gaps.unknown_is_u "an unknown length that the table calls an estimate" gaps.tsv 'every(r"\tunknown\t", sub(r"\tunknown\t", r"\testimated\t"))'
+spoil gaps.repeat_named "a repeat gap that names no repeat it could be checked by" gaps.tsv 'line(len(t), sub(r"\t-\t-\t-\t-$", r"\t-\t7\t-\t-"))'
 rm -rf "$TMP"/open[0-9]* "$TMP"/open_again* "$TMP/spoilt" "$TMP/spoilt.check"
 
 # --- 4. the model path ------------------------------------------------------
@@ -906,7 +921,7 @@ fi
 mkdir -p "$TMP/wired" "$TMP/wiredump"
 if TESSERACT_CORE_WIRING=1 run "$TMP/wired" && TESSERACT_CORE_WIRING=1 TESSERACT_WIRING_DUMP="$TMP/start" run "$TMP/wiredump" \
    && cmp -s "$TMP/wired/contigs.fasta" "$TMP/wiredump/contigs.fasta" && head -1 "$TMP/start.before.gfa" | grep -q "^H.k.[0-9]" \
-   && grep -q "^S" "$TMP/start.before.gfa" && [ "$(head -1 "$TMP/start.reads")" = "24000 24000" ] && [ "$(wc -l < "$TMP/start.reads")" = 24001 ]; then
+   && grep -q "^S" "$TMP/start.before.gfa" && [ "$(head -1 "$TMP/start.reads")" = "24000 24000" ] && [ "$(count -l < "$TMP/start.reads")" = 24001 ]; then
   ok "TESSERACT_WIRING_DUMP writes the graph and the reads, and changes nothing"
 else
   bad "TESSERACT_WIRING_DUMP" "files missing or not whole, or the assembly changed"

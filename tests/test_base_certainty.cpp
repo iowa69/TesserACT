@@ -90,7 +90,12 @@ static void testJudge() {
         std::vector<Observation> calls;
         const int n = 1 + static_cast<int>(g() % 7);
         const int q[4] = {12, 20, 30, 37};
-        for (int i = 0; i < n; ++i) calls.push_back(call(g() % 5, g() % 3 ? 2 : static_cast<int>(g() % 4), q[g() % 4], g() & 1));
+        for (int i = 0; i < n; ++i) {
+            const bool fourth = g() & 1;
+            const auto third = q[g() % 4];
+            const int second = g() % 3 ? 2 : static_cast<int>(g() % 4);
+            calls.push_back(call(g() % 5, second, third, fourth));
+        }
         const Evidence e = judge(calls, c);
         double sum = 0, truth = 0, p[4];
         for (int t = 0; t < 4; ++t) { p[t] = enumerate(calls, c, t); truth += p[t]; sum += e.of(static_cast<size_t>(t)); }
@@ -478,7 +483,7 @@ static void testMask() {
     std::string foreign = randomSequence(g, 700);
     expect(applyMask(foreign, "f", records, sites, 0, 0, nullptr) == 0 && foreign.find('N') == std::string::npos, "a text without the base stays");
     // A repeat in both pieces, the site in the second one: the first keeps its base, whichever way the pieces are cut.
-    const std::string copy = randomSequence(g, 200), a1 = randomSequence(g, 500) + copy + randomSequence(g, 500), b1 = randomSequence(g, 400) + copy + randomSequence(g, 300);
+    const std::string copy = randomSequence(g, 200), a3 = randomSequence(g, 500), a1 = randomSequence(g, 500) + copy + a3, b3 = randomSequence(g, 300), b1 = randomSequence(g, 400) + copy + b3;
     const std::vector<std::string> two = {a1 + std::string(50, 'N') + b1};
     Site s; s.position = a1.size() + 50 + 500; s.action = Action::Mask; s.written = two[0][s.position]; s.best = 'A'; s.wrong = 0.3;
     std::string pa = a1, pb = b1, turnedA = turn(a1), turnedB = turn(b1);
@@ -651,7 +656,8 @@ static void testForeign(const std::string& f1, const std::string& f2) {
     const std::vector<Case> cases = {{10, 10, 25, 5}, {10, 40, 25, 5}, {10, 100, 25, 5}, {1.5, 41, 25, 1}, {10, 100, 300, 1}, {5, 100, 300, 1}, {3, 30, 300, 1}, {2, 60, 300, 1}};
     for (const Case& k : cases) {
         const std::string genome = randomSequence(g, 90000);
-        std::string foreign = randomSequence(g, 1000) + genome.substr(20000, 15000) + randomSequence(g, 1000);
+        const std::string last = randomSequence(g, 1000);
+        std::string foreign = randomSequence(g, 1000) + genome.substr(20000, 15000) + last;
         std::set<size_t> differ;
         for (size_t p = 1010; p < 16000; p += k.apart) { foreign[p] = other(foreign[p]); differ.insert(p + 19000); }
         simulate(g, {{genome, k.own}, {foreign, k.deep}}, {}, f1, f2);
@@ -1031,7 +1037,7 @@ static void testSecondLook(const std::string& f1, const std::string& f2) {
 // one; by the calls beside it does not.
 static void testThin(const std::string& f1, const std::string& f2) {
     std::mt19937 g(8);
-    std::uniform_real_distribution<double> u(0, 1);
+    draws::uniform_real_distribution<double> u(0, 1);
     const std::string genome = randomSequence(g, 480000);   // learning takes a million calls; from a tenth of that only half of the noise is found
     std::string text(genome.size(), 'N');
     gzFile a = gzopen(f1.c_str(), "wb1");

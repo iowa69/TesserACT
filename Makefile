@@ -22,7 +22,10 @@ CXX       ?= g++
 CXXSTD    := -std=c++17
 WARN      := -Wall -Wextra -Wno-unused-parameter
 OPT       ?= -O3
-CXXFLAGS  += $(CXXSTD) $(WARN) $(OPT) -pthread -MMD -MP
+# a*b+c stays two operations. A compiler that may use FMA instructions (-march=native, x86-64-v3 as the default of a system,
+# every ARM) makes one of them with one rounding less, and then the same reads give other numbers on another computer.
+FP        := -ffp-contract=off
+CXXFLAGS  += $(CXXSTD) $(WARN) $(OPT) $(FP) -pthread -MMD -MP
 LDFLAGS   += -pthread
 LDLIBS    += -lz
 
@@ -85,7 +88,7 @@ evidence-stage: tools/evidence_stage_main.cpp $(UNITOBJS)
 # src/evidence.{h,cpp} on a prepared sample: the same numbers from both.
 # Needs nothing but its own two files.
 evidence-check: tools/evidence_main.cpp $(SRCDIR)/evidence.cpp $(SRCDIR)/evidence.h | $(BUILDDIR)
-	$(CXX) $(CXXSTD) $(WARN) $(OPT) -I$(SRCDIR) tools/evidence_main.cpp $(SRCDIR)/evidence.cpp -o $@
+	$(CXX) $(CXXSTD) $(WARN) $(OPT) $(FP) -I$(SRCDIR) tools/evidence_main.cpp $(SRCDIR)/evidence.cpp -o $@
 
 $(MODELBIN): $(MODELOBJS)
 	$(CXX) $(MODELOBJS) $(LDFLAGS) $(LDLIBS) -o $@

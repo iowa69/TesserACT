@@ -139,7 +139,8 @@ void agps(const string& path) {
             st.push_back(text);
         }
         { std::ofstream f(path); f << agp; }
-        const cutn::Cuts c(t, n, 1 + rng() % 30, rng() & 1);
+        const bool last = rng() & 1;
+        const cutn::Cuts c(t, n, 1 + rng() % 30, last);
         string error;
         expect(c.agp(path, sn, st, error), "the AGP is rewritten");
         const vector<string> pn = c.names(), pt = c.parts(t);

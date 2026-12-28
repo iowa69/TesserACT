@@ -932,7 +932,8 @@ void subCommand(const Fixture& fx, const fs::path& dir, const fs::path& sam) {
 void gcCurve(const fs::path& dir) {
     // 30 kb at 40% GC under 20x, then 30 kb at 60% GC under 40x.
     const size_t half = 30000;
-    const std::vector<std::string> names = {"gc"}, seqs = {randomSeq(half, 0.40) + randomSeq(half, 0.60)};
+    const std::string rich = randomSeq(half, 0.60);
+    const std::vector<std::string> names = {"gc"}, seqs = {randomSeq(half, 0.40) + rich};
     std::string sam = "@SQ\tSN:gc\tLN:" + std::to_string(2 * half) + "\n";
     size_t id = 0;
     const std::string qual(kRead, 'I');

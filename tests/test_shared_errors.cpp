@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "letter_rates.h"
+#include "steady_draws.h"
 #include "test_env.h"
 
 using namespace ts;
@@ -21,7 +22,7 @@ namespace {
 int failures = 0;
 void check(bool ok, const std::string& what) { std::printf("  %s  %s\n", ok ? "PASS" : "FAIL", what.c_str()); if (!ok) ++failures; }
 std::mt19937 rng(std::getenv("SEED") ? std::atoi(std::getenv("SEED")) : 5);      // the limits below hold for draws 5 to 16
-std::uniform_real_distribution<double> u(0, 1);
+draws::uniform_real_distribution<double> u(0, 1);
 constexpr int k = 21, kRead = 150;
 char other(char c) { return c == 'A' ? 'C' : c == 'C' ? 'T' : c == 'G' ? 'A' : 'G'; }
 std::string drawn(size_t n) { std::string s(n, 'A'); for (char& c : s) c = "ACGT"[rng() % 4]; return s; }
@@ -136,7 +137,8 @@ int main() {
             const size_t at = static_cast<size_t>(behind ? more : 24);
             s[at] = other(s[at]);
             const size_t from = g.size() + 300;
-            g += drawn(300) + s + drawn(300);
+            const std::string after = drawn(300);
+            g += drawn(300) + s + after;
             edges.push_back({canon(behind ? g.substr(from + at, k) : g.substr(from + at + 1 - k, k)), canon(g.substr(from + at - k / 2, k))});
         }
         std::ofstream f(path);

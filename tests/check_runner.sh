@@ -19,6 +19,11 @@ fails=0
 ok()  { printf 'PASS  %s\n' "$1"; }
 bad() { printf 'FAIL  %s  %s\n' "$1" "${2:-}"; fails=$((fails+1)); }
 chk() { if [ "$2" -eq 0 ]; then ok "$1"; else bad "$1" "${3:-}"; fi; }
+limit() {   # limit SECONDS COMMAND...: status 124 when it had to be stopped, as timeout says it (a Mac has no timeout)
+    python3 -c 'import subprocess, sys
+try: sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired: sys.exit(124)' "$@"
+}
 
 # Stand-in engine: logs gc_bias=5.00; the GC re-run is the call that has TESSERACT_GC_AWARE_REPEAT set
 # (the runner's GC profile). FAIL_GC=1 makes that call fail. It needs its inputs to exist.
@@ -73,10 +78,10 @@ grep '^  FAIL' "$T/p2/o/SUMMARY.txt" | grep -qv 'report.json' && bad "failed GC 
 
 # 3. an option with no value ends with an error, not a hang
 for o in --evaluate --graph-figure --gc-robust -o -t; do
-    timeout 10 bash "$ROOT/tesseract" -1 a -2 b $o >/dev/null 2>&1; rc=$?
+    limit 10 bash "$ROOT/tesseract" -1 a -2 b $o >/dev/null 2>&1; rc=$?
     [ "$rc" -ne 124 ] && [ "$rc" -ne 0 ]; chk "$o as the last argument is an error" $? "rc=$rc"
 done
-timeout 10 bash "$ROOT/tesseract" check -1 a -2 b --gc-robust >/dev/null 2>&1; rc=$?
+limit 10 bash "$ROOT/tesseract" check -1 a -2 b --gc-robust >/dev/null 2>&1; rc=$?
 [ "$rc" -ne 124 ]; chk "check ... --gc-robust (no value) does not hang" $? "rc=$rc"
 
 # 4. tesseract evaluate reaches the engine
@@ -108,6 +113,21 @@ grep -q 'graph figure.*no report.html' "$T/p6/o2/SUMMARY.txt"; chk "drawn withou
 # macOS has bash 3.2: there "${A[@]}" of an empty list stops the script ("unbound variable").
 bare=$(grep -nE '(^|[^+])"\$\{[A-Za-z_]+\[@\]\}"' "$ROOT/tesseract" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
 chk "every list that may be empty is written for bash 3.2" "$([ -z "$bare" ]; echo $?)" "$bare"
+# And there the bracket behind the pattern of a case ends the $( ) around it: the pattern needs a bracket on both sides.
+bare=$(grep -nE '\$\([^)]*case [^)]* in +[^( ]' "$ROOT/tesseract" "$ROOT/install.sh" "$ROOT"/scripts/tesseract-* | grep -vE '^[^:]*:[0-9]+:[[:space:]]*#' || true)
+chk "every case inside \$( ) is written for bash 3.2" "$([ -z "$bare" ]; echo $?)" "$bare"
+# tesseract-draw-graph names the figure after the folder the graph really lies in, without readlink -f, and a circle of links does not hold it.
+mkdir -p "$T/draw/real run" "$T/draw/links"; echo S > "$T/draw/real run/g.gfa"
+( cd "$T/draw/links" && ln -s "../real run/g.gfa" one && ln -s "$T/draw/links/one" two && ln -s b a && ln -s a b )
+drawn=$(cd "$T/draw" && PLASTR_BIN=/bin/echo bash "$ROOT/scripts/tesseract-draw-graph" links/two o.svg 2>&1)
+case "$drawn" in *"title=Assembly graph (real run)") ok=0 ;; *) ok=1 ;; esac
+chk "tesseract-draw-graph follows links to the folder of the graph" $ok "$drawn"
+mkdir -p "$T/draw/other/elsewhere"; ln -s elsewhere "$T/draw/other/real run"
+drawn=$(cd "$T/draw" && CDPATH="$T/draw/other" PLASTR_BIN=/bin/echo bash "$ROOT/scripts/tesseract-draw-graph" "real run/g.gfa" o.svg 2>&1)
+case "$drawn" in *"title=Assembly graph (real run)") ok=0 ;; *) ok=1 ;; esac
+chk "tesseract-draw-graph is not led elsewhere by CDPATH" $ok "$drawn"
+( cd "$T/draw" && PLASTR_BIN=/bin/echo limit 20 bash "$ROOT/scripts/tesseract-draw-graph" links/a o.svg > circle.out 2>&1 ); rc=$?
+chk "tesseract-draw-graph is not held by a circle of links" "$([ $rc -ne 124 ]; echo $?)" "exit=$rc"
 # 7. --meta: only when it is asked for, and without what is meant for one genome
 mkdir "$T/p7"; mkfq "$T/p7/r1.fq"; mkfq "$T/p7/r2.fq"
 ( cd "$T/p7" && RUN -1 r1.fq -2 r2.fq -o m --meta --genome-size 5 --graph-figure off --evaluate off >run.out 2>&1 )

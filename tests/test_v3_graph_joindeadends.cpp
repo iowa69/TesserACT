@@ -113,7 +113,7 @@ UnitigGraph randomGraph(std::mt19937_64& rng, int k) {
         if (rng() % 2) seg[rng() % seg.size()] = "ACGT"[rng() % 4];
         genome.insert(rng() % genome.size(), seg);
     }
-    genome.insert(rng() % genome.size(), std::string(20 + rng() % 60, "ACGT"[rng() % 4]));
+    { const char c = "ACGT"[rng() % 4]; const std::string same(20 + rng() % 60, c); genome.insert(rng() % genome.size(), same); }
     const double errRate = 0.005 + 0.015 * static_cast<double>(rng() % 100) / 100.0;
     std::unordered_map<std::string, uint32_t> counts;
     const size_t nReads = genome.size() * (8 + rng() % 30) / 150;

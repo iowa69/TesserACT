@@ -136,7 +136,7 @@ int main() {
     {
         GapFlankRecord g;
         g.left = L.substr(168); g.right = R.substr(0, 32); g.nWritten = 40; g.nOpen = 20; g.restore = M.substr(0, 90);
-        const std::string s = L + std::string(40, 'N') + R, plain = dna(100) + "NNN" + dna(100);
+        const std::string s = L + std::string(40, 'N') + R, right = dna(100), plain = dna(100) + "NNN" + right;
         auto a = fillcheck::locate({plain, s}, {g}), b = fillcheck::locate({rc(L).substr(0, 0) + plain, s}, {g, g});
         check(a.size() == 2 && a[0].right.empty() && a[1].right == g.restore && a[1].left.empty(), "found in the second run");
         check(b[1].right.empty(), "a key two records share says nothing");

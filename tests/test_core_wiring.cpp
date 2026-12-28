@@ -305,7 +305,7 @@ void thinPaths() {
         int before = 0, now = 0;
         for (int it = 0; it < 300; ++it) {
             const double g = gammaRate(8);
-            const double third = poisson(m * g * f) + poisson(0.003 * 2 * m * g);
+            const double real = poisson(m * g * f), third = real + poisson(0.003 * 2 * m * g);
             const Evidence e = square(2, {poisson(m * g), third, poisson(0.003 * 2 * m * g), poisson(m * g)}, m);
             const Decision d = corewire::decide(e, c);
             if (d.pairs.empty()) continue;

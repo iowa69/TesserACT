@@ -124,7 +124,7 @@ int main() {
             L2.replace(6000, 7, L1.substr(5993, 7));
             std::vector<Pair> v = rest;
             for (int i = 0; i < 60; ++i) {       // the library's own chimeras
-                const std::string f = farAway.substr(rng() % 170000, 200) + farAway.substr(rng() % 170000, 220);
+                const std::string second = farAway.substr(rng() % 170000, 220), f = farAway.substr(rng() % 170000, 200) + second;
                 v.push_back({f.substr(120, 150), rc(f.substr(270, 150))});
             }
             std::vector<Pair> w = v;
@@ -285,7 +285,8 @@ int main() {
             for (const std::string& path : {lib.r1, lib.r2}) {
                 std::ofstream f(path);
                 for (int i = 0; i < 500; ++i) {
-                    std::string s = dna(40 + r() % 111, r()), q(s.size(), '!');
+                    const auto seed = r();
+                    std::string s = dna(40 + r() % 111, seed), q(s.size(), '!');
                     for (char& b : q) b = static_cast<char>(33 + r() % 42);
                     if (i % 7 == 0) s[r() % s.size()] = 'N';
                     if (i == 9) { s.resize(s.size() - drop); q.resize(q.size() - drop); }

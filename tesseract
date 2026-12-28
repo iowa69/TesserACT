@@ -18,7 +18,8 @@
 set -uo pipefail
 export LC_ALL=C   # numbers with a point: where the locale has a comma, mawk writes 100,00 and then compares it as text
 # macOS comes with bash 3.2, where "${A[@]}" of an empty array counts as an unset variable: lists that may be
-# empty are written ${A[@]+"${A[@]}"}.
+# empty are written ${A[@]+"${A[@]}"}. And a case inside $( ) needs the bracket before its pattern, case x in (x): without it
+# the bracket behind the pattern ends the $( ).
 
 VERSION="1.9.3a0"
 # Where this script really lives, following symlinks without GNU readlink -f (macOS).
@@ -512,7 +513,7 @@ kill "$NOTICE" 2>/dev/null; wait "$NOTICE" 2>/dev/null
 # depth, and only if -k was not given.
 RETRIED=0; THINFAILED=0; GCFAILED=0
 if [ "$rc_v" -eq 0 ] && [ "$META" -eq 0 ] && ! printf '%s\n' "${EXTRA[@]:-}" | grep -qxE -- '-k|--kmers'; then
-    got=$(grep -v '^>' "$OUT/contigs.fasta" 2>/dev/null | tr -d '\n' | wc -c)
+    got=$(grep -v '^>' "$OUT/contigs.fasta" 2>/dev/null | tr -d '\n' | wc -c | tr -d ' ')   # wc of macOS writes blanks before the number
     want=$(awk -v g="${gs:-5}" 'BEGIN { printf "%d", g * 1e6 * 0.2 }')
     # The failure has a signature: the top rung of the ladder is left with almost no k-mer depth
     # ("k-mer depth 0.0x" in the log). A genuinely small genome assembles fine and is not retried.
@@ -645,7 +646,7 @@ check_dir() {   # $1 = assembly dir, $2 = label, $3 = assembler exit status
     fi
     # Steps that were asked for and could not be done: the engine goes on without them.
     local without; without=$(sed -n 's/^ *warning: step left out: //p' "$d/assembly.log" 2>/dev/null | tr '\n' ';' | sed 's/;$//; s/;/; /g')
-    [ -n "$without" ] && pf WARN "steps left out" "$without$(case "$without" in *memory*) printf '. With enough memory the result can be another one: run again with more' ;; esac)"
+    [ -n "$without" ] && pf WARN "steps left out" "$without$(case "$without" in (*memory*) printf '. With enough memory the result can be another one: run again with more' ;; esac)"
     local over; over="$(sed -n 's/^ *warning: memory limit: //p' "$d/assembly.log" 2>/dev/null | head -1)"
     [ -z "$over" ] || pf WARN "memory limit" "$over"
     # A gzip file filled up with zero bytes passes gzip -t: only the engine can say that its text ends there.

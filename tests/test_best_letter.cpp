@@ -468,7 +468,7 @@ static void testPasses() {
     gzclose(b);
     std::vector<std::string> text;
     for (size_t p = 0; p < first.size(); ++p) if (first[p] == 'N' && g() % 4) first[p] = genome[p];
-    for (size_t p = 0, n; p < first.size(); p += n) { n = std::min(first.size() - p, 5000 + g() % 30000); text.push_back(first.substr(p, n)); }
+    for (size_t p = 0, n; p < first.size(); p += n) { n = std::min<size_t>(first.size() - p, 5000 + g() % 30000); text.push_back(first.substr(p, n)); }
     const std::vector<Library> pairs{{r1, r2, false}};
     ::setenv("TESSERACT_THIN_LETTERS", "1", 1);
     ::setenv("TESSERACT_BEST_LETTER", "1", 1);
@@ -505,7 +505,8 @@ static void testComing() {
     const std::string stretch = randomSequence(g, 700);
     std::string second = stretch;
     second[60] = other(second[60]);
-    const std::string genome[2] = {randomSequence(g, kLeft) + stretch + randomSequence(g, 2000), randomSequence(g, kLeft) + second + randomSequence(g, 2000)};
+    const std::string right1 = randomSequence(g, 2000), left1 = randomSequence(g, kLeft), right2 = randomSequence(g, 2000), left2 = randomSequence(g, kLeft);
+    const std::string genome[2] = {left1 + stretch + right1, left2 + second + right2};
     std::vector<std::string> text{genome[0], genome[1]};
     for (const size_t p : {5u, 12u, 19u}) text[0][kLeft + p] = other(text[0][kLeft + p]);
     std::vector<Read> inside, brief, misread;              // of the first copy

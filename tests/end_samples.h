@@ -3,6 +3,7 @@
 // writes every chain of joins out base by base and looks for it in the molecules.
 #pragma once
 #include "end_solver.h"
+#include "steady_draws.h"
 #include "test_v3_resolve_util.h"
 
 #include <cmath>
@@ -68,8 +69,8 @@ struct Raw {
     std::shared_ptr<vector<Pair>> sequence() const {
         auto out = std::make_shared<vector<Pair>>();
         std::mt19937 rng(seed);
-        std::normal_distribution<double> length(insert, spread);
-        std::uniform_real_distribution<double> u(0, 1);
+        draws::normal_distribution<double> length(insert, spread);
+        draws::uniform_real_distribution<double> u(0, 1);
         const int R = readLength;
         for (size_t g = 0; g < genomes.size() && g < depth.size(); ++g) {
             const int n = static_cast<int>(genomes[g].size());

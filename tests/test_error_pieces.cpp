@@ -110,7 +110,7 @@ struct Files {
     }
     void circle(std::mt19937& g, const std::string& s, double depth) {
         const std::string t = s + s.substr(0, 700);
-        for (size_t i = 0; i < static_cast<size_t>(depth * static_cast<double>(s.size()) / 300); ++i) pair(t.substr(g() % s.size(), 320 + g() % 160));
+        for (size_t i = 0; i < static_cast<size_t>(depth * static_cast<double>(s.size()) / 300); ++i) { const size_t length = 320 + g() % 160; pair(t.substr(g() % s.size(), length)); }
     }
 };
 
