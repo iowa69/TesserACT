@@ -1,9 +1,9 @@
 {% set name = "tesseract-assembler" %}
 {% set version = "1.9.3a0" %}
-{# The sha256 below is still that of the v1.9.2 tarball. The one of v1.9.3a0 is pinned in a follow-up commit, after the tag: #}
+{# sha256 of the v1.9.3a0 tag's tarball (same as GitHub's archive), computed as: #}
 {# git archive --prefix=TesserACT-1.9.3a0/ v1.9.3a0 | gzip -n | sha256sum #}
 {# Alpha: there is no conda package for 1.9.3a0; the recipe is kept consistent for the check. #}
-{% set sha256 = "d970924e91d94934682ce641518c554ce9aad3e4878f9b43f0f01123a9c56680" %}
+{% set sha256 = "c2224536fa1d30021321786991b3cf17a42da587d8bc05316cb0d49ac250e48a" %}
 
 package:
   name: {{ name|lower }}
