@@ -14,6 +14,7 @@
 #include "../src/one_place.h"
 #include "../src/resolve.h"
 #include "record_book.h"
+#include "test_env.h"
 
 using namespace ts;
 using std::string;
@@ -168,10 +169,12 @@ void later() {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     helpers();
     rows();
-    repeats(argc > 0 ? argv[0] : "test_gap_note");
+    testenv::Scratch own("gap_note");      // a folder of its own: make -j runs this test in two groups at the same time
+    expect(mkdtemp(own) != nullptr, "a folder of the test's own");
+    repeats(own.path() + "/scaffolds");
     later();
     std::printf("%s %d checks, %d failed\n", failed ? "FAIL" : "PASS", checks, failed);
     return failed ? 1 : 0;

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../src/cut_at_n.h"
+#include "test_env.h"
 
 using namespace ts;
 using std::string;
@@ -199,10 +200,14 @@ void rings() {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     names();
     tables();
-    agps(string(argc > 0 ? argv[0] : "test_cut_at_n") + ".agp");
+    testenv::Scratch agp("cut_at_n");      // a file of its own: make -j runs this test in two groups at the same time
+    const int made = mkstemp(agp);
+    expect(made >= 0, "a file of the test's own");
+    if (made >= 0) close(made);
+    agps(agp.path());
     rings();
     std::printf("%s %d checks, %d failed\n", failed ? "FAIL" : "PASS", checks, failed);
     return failed ? 1 : 0;
