@@ -54,8 +54,9 @@ int main() {
         auto g = k31({a, b});
         check(g.closeGapsByOverlap(10, &nomAB) == 1 && ts::ledger::joinRecords().empty(), "ledger off: no join row");
         setenv("TESSERACT_LEDGER", "1", 1);
-        const std::string dir = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/gapclose_ledger_test";
-        if (std::system(("mkdir -p '" + dir + "'").c_str()) != 0) return 1;
+        testenv::Scratch own("gapclose_ledger");      // a folder of its own: make -j runs this test in two groups at the same time
+        if (!mkdtemp(own)) return 1;
+        const std::string& dir = own.path();
         check(ts::ledger::open(dir), "ledger opens");
         auto h = k31({a, b});
         check(h.closeGapsByOverlap(10, &nomAB) == 1, "closes with the ledger on");
@@ -63,7 +64,6 @@ int main() {
         check(rec.size() == 1 && rec[0].kind == "gapclose" && rec[0].decision == "accept" && rec[0].reason == "overlap_28",
               "the closure is one gapclose join row");
         ts::ledger::close();
-        if (std::system(("rm -rf '" + dir + "'").c_str()) != 0) return 1;
         unsetenv("TESSERACT_LEDGER");
     }
 

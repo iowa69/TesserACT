@@ -1,5 +1,6 @@
 // See end_solver.h.
 #include "end_solver.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +15,11 @@
 #include <unordered_map>
 
 #include "end_bridge.h"
+#include "memory_plan.h"
+#include "shares.h"
 #include "steady_sort.h"
+#include "util.h"
+#include "program.h"
 
 namespace ts {
 namespace endsolver {
@@ -42,6 +47,7 @@ constexpr double kColumnOdds = 12;        // a column with a base that no way of
 constexpr double kLengthOdds = 4.6;       // the lengths fit another distance so much better (log odds): this way is not the true one
 constexpr double kClaim = 0.99;           // a join is written from this probability on (100 : 1, the price of a wrong join)
 constexpr double kCap = 0.999;            // no join is stated surer than this
+constexpr double kLikely = 0.9;           // a neighbour that is at least so likely is one of those that relatives are learned from
 // What the depth can say at most about a second copy of an end's beginning, as odds: an even depth against it (the copy may share so few
 // bases that the depth does not show it), a doubled depth for it. Measured at 996 ends with 20 and more molecules, which prove one
 // neighbour or two by themselves: an even depth stands at 90 % of the ends with one and at 19 % of those with two, a doubled one at 1 %
@@ -201,6 +207,12 @@ class Engine {
     }
 
     const string& oriented(int o) const { return ori[o]; }
+    void letGo() {                                    // when all ends have been asked: of it all only pastGraph() is needed then
+        vector<string>().swap(ori);
+        vector<vector<int>>().swap(way);
+        vector<vector<std::pair<int, int>>>().swap(shared);
+        std::unordered_map<int, vector<int>>().swap(entry);
+    }
     // the tip has more bases than the graph, beyond the few that hardly any read shows: a walk would cut them away
     bool pastGraph(int e) const { return ex[e].seg >= 0 && ex[e].beyond < -kOwnBases; }
     int segLen(int o) const { return int(s.segments[o >> 1].seq.size()); }
@@ -607,6 +619,53 @@ class Engine {
         }
         return best;
     }
+    // The molecules that this way fits (fit: against their best place), laid on the contig and the way: where they lie, and which letters
+    // are not those of the text.
+    vector<endrelatives::Witness> witnesses(const Work& w, int node, const vector<double>& fit) const {
+        const vector<int> path = pathTo(w, node);
+        const int hi = w.n[node].end, F = int(w.lv.size());
+        string t = w.lv + string(size_t(std::max(0, hi)), 'N');
+        for (int u : path) {
+            const string& g = oriented(w.n[u].seg);
+            for (int j = 0; j < int(g.size()); ++j) {
+                const int x = w.n[u].start + j;
+                if (x >= w.c0 && x < hi && x + F >= 0) t[size_t(x + F)] = g[size_t(j)];
+            }
+        }
+        vector<endrelatives::Witness> out;
+        for (size_t m = 0; m < w.m.size(); ++m) {
+            if (fit[m] <= 0.5) continue;
+            const Mol& q = w.m[m];
+            const Fragment& z = s.fragments[q.frag];
+            endrelatives::Witness x;
+            x.molecule = z.id;
+            auto lay = [&](int mate, bool turn, int c) {
+                const ReadO R = orient(z.id, mate, turn);
+                const uint8_t* raw = s.reads.raw(z.id, mate);
+                const int len = int(R.b.size());
+                endrelatives::Read r{c, c + len, {}, {}};
+                for (int y = 0; y < len; ++y) {
+                    const int at = c + y + F;
+                    const int g = at < 0 || at >= int(t.size()) ? 4 : code(t[size_t(at)]);
+                    if (R.b[size_t(y)] > 3 || g > 3) {
+                        r.open.push_back(c + y);
+                    } else if (R.b[size_t(y)] != g) {
+                        r.other.push_back({c + y, uint8_t(raw[turn ? len - 1 - y : y] >> 2), R.b[size_t(y)]});
+                    }
+                }
+                x.reads.push_back(std::move(r));
+            };
+            int done = -1;
+            for (int k = 0; k < 2 && done < 0; ++k) {
+                const Anchor A = anchor(z, k, w.a);
+                if (A.ok && (A.fwd || !q.pair)) { lay(k, !A.fwd, A.x); done = k; }
+            }
+            const int at = placeOn(q, path);
+            if (at >= 0 && q.mate != done) lay(q.mate, true, q.at[size_t(at)].second);
+            out.push_back(std::move(x));
+        }
+        return out;
+    }
     // The same question for the distance. A pair that starts in the contig and whose mate lies wholly beyond the junction has a length on
     // this way; with d bases more between the two ends all these lengths grow by d. Log odds of "another distance, in a share of the
     // copies" (every d within reach, every share alike) against the distance of the way. Only pairs whose mate lies beyond the junction
@@ -698,7 +757,8 @@ class Engine {
     }
 
     // ---- the posterior ---------------------------------------------------------------------------------------------------------------
-    EndResult ask(int a) {
+    using Wanted = std::set<std::tuple<int, int, int>>;       // joins (a, b, gap) whose molecules are to be laid out, letter by letter
+    EndResult ask(int a, const Wanted* wanted = nullptr) {
         EndResult r;
         r.a = a;
         const State::Exit A = ex[a];
@@ -1019,6 +1079,12 @@ class Engine {
                 if (mine < 0.1 && other > 0.5) grp[gi].against += 1;
             }
         }
+        for (int i = 0; wanted && i < K; ++i) {
+            Partner& g = grp[grpOf[order[i]]];
+            if (g.cls[0] == order[i] && g.b >= 0 && wanted->count(std::make_tuple(a, g.b, g.gap))) {
+                g.seen = witnesses(w, cls[order[i]].best, val[i]);
+            }
+        }
         // the text: the walk of the heaviest class; where classes of weight differ in a base, N
         for (Partner& g : grp) {
             if (g.b >= 0 && g.p > 0.01) {
@@ -1146,7 +1212,7 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
         auto work = [&] {
             for (int a; (a = next++) < n;) R[a] = E.ask(a);
         };
-        vector<std::thread> pool;
+        WorkerPool pool;
         for (int i = 1; i < std::max(1, threads); ++i) pool.emplace_back(work);
         work();
         for (auto& t : pool) t.join();
@@ -1184,7 +1250,7 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
     // the molecules of a cannot look through b (b goes on behind their horizon): what b is must then come from b itself
     auto seenWhole = [&](int a, const Partner& g) { return g.gap + s.length(g.b) <= R[a].horizon; };
     // depth of the 10 windows nearest to an end (without the outermost), and of the thinnest stretch of 5 windows of a contig
-    auto nearEnd = [&](int e) {
+    auto depthNear = [&](int e) {
         const vector<float>& d = s.contigs[e >> 1].depth[e & 1];
         vector<float> x;
         const int n = int(d.size());
@@ -1193,7 +1259,7 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
         std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end());
         return double(x[x.size() / 2]);
     };
-    auto thinnest = [&](int c) {
+    auto thinnestOf = [&](int c) {
         double best = 1e300;
         for (const vector<float>& d : s.contigs[c].depth) {  // from either end
             const int n = int(d.size()), lo = n > 3 ? 1 : 0, hi = n > 3 ? n - 1 : n, W = std::min(5, hi - lo);
@@ -1205,6 +1271,12 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
         }
         return best > 1e299 ? 0.0 : best;
     };
+    // asked again for every neighbour that any end has: once for all
+    vector<double> nearDepth(static_cast<size_t>(n)), leastDepth(s.contigs.size());
+    shares::parallel(nearDepth.size(), threads, [&](size_t e) { nearDepth[e] = depthNear(int(e)); });
+    shares::parallel(leastDepth.size(), threads, [&](size_t c) { leastDepth[c] = thinnestOf(int(c)); });
+    auto nearEnd = [&](int e) { return nearDepth[size_t(e)]; };
+    auto thinnest = [&](int c) { return leastDepth[size_t(c)]; };
     // How far the depth wanders by itself in this library: two neighbouring stretches of 500 bases inside the long contigs, all of them,
     // read both ways, the log of their ratio, sorted. No bell curve: a library that loses some places has long tails, and they count.
     vector<double> wander;
@@ -1293,11 +1365,11 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
     };
     // what an end is called by what it reads (outwards, the whole contig): the same in every order and orientation of the contig list
     vector<uint64_t> tag(static_cast<size_t>(n));
-    for (int a = 0; a < n; ++a) {
+    shares::parallel(tag.size(), threads, [&](size_t a) {
         uint64_t h = 1469598103934665603ULL;
-        for (char c : s.leave(a, s.length(a))) h = (h ^ uint8_t(c)) * 1099511628211ULL;
+        for (char c : s.leave(int(a), s.length(int(a)))) h = (h ^ uint8_t(c)) * 1099511628211ULL;
         tag[a] = h;
-    }
+    });
     // an edge is written from side a (= who); text: what both sides that speak agree on; dead: two distances, stays dead
     struct Edge {
         int a, b;
@@ -1347,10 +1419,11 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
         return (g.b >= 0 && (g.b >> 1) != (a >> 1) && !s.contigs[g.b >> 1].closed && !E.pastGraph(g.b) && g.textOk && g.p >= kClaim
             && !r.loop && !deniedBy(a, g)) ? &g : nullptr;
     };
-    for (int a = 0; a < n; ++a) {
+    shares::parallel(static_cast<size_t>(n), threads, [&](size_t end) {     // what an end says itself: nothing is asked here that another end writes
+        const int a = int(end);
         const EndResult& r = R[a];
-        if (!r.asked) { why[a] = r.note; continue; }
-        if (r.grp.empty()) { why[a] = "nothing found"; continue; }
+        if (!r.asked) { why[a] = r.note; return; }
+        if (r.grp.empty()) { why[a] = "nothing found"; return; }
         const Partner& g = r.grp[0];
         char buf[200];
         snprintf(buf, sizeof buf, "best %s %d p %.4f, for %.0f against %.0f, two versions %.3f", g.b == -1 ? "unknown" : g.b == -2
@@ -1366,7 +1439,7 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
                 why[a] += buf;
             } else claim[a] = g.b;
         }
-    }
+    });
     for (int a = 0; a < n; ++a) {
         if (claim[a] >= 0) {
             const int b = claim[a];
@@ -1457,6 +1530,85 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
     }
     vector<Edge> list;
     for (auto& x : edges) if (!x.second.dead && x.second.p > 0) list.push_back(x.second);
+    // Do the molecules of a join that holds in a part of the sample come from its two contigs, or from a relative that the assembly does
+    // not hold (end_relatives.h)? Learned from all joins, and from every further neighbour that one end holds for likely.
+    if constexpr (kMeta) if (P.relatives > 0) {
+        using Key = std::tuple<int, int, int>;
+        auto keyOf = [&](int a, int b, int gap) { return tag[a] <= tag[b] ? Key{a, b, gap} : Key{b, a, gap}; };
+        std::map<Key, int> id;
+        for (const Edge& e : list) id.emplace(keyOf(e.who, e.g->b, e.g->gap), 0);
+        for (int a = 0; a < n; ++a) {
+            for (const Partner& g : R[a].grp) {
+                if (g.b < 0 || !g.textOk || g.exist < kLikely || (g.b >> 1) == (a >> 1) || s.contigs[g.b >> 1].closed || E.pastGraph(g.b)) {
+                    continue;
+                }
+                id.emplace(keyOf(a, g.b, g.gap), 0);
+            }
+        }
+        Engine::Wanted wanted;
+        std::set<int> sides;
+        vector<endrelatives::Candidate> all;
+        for (auto& x : id) {
+            const auto [a, b, gap] = x.first;
+            x.second = int(all.size());
+            all.emplace_back();
+            all.back().gap = gap;
+            all.back().heardA = R[a].mols > 0;
+            all.back().heardB = R[b].mols > 0;
+            wanted.insert({a, b, gap});
+            wanted.insert({b, a, gap});
+            sides.insert(a);
+            sides.insert(b);
+        }
+        const vector<int> asked(sides.begin(), sides.end());
+        std::atomic<size_t> next{0};
+        auto work = [&] {                                     // every side of a join is written by one thread only
+            for (size_t i; (i = next++) < asked.size();) {
+                const int a = asked[i];
+                EndResult r = E.ask(a, &wanted);
+                for (Partner& g : r.grp) {
+                    if (g.b < 0 || g.seen.empty()) continue;
+                    const auto it = id.find(keyOf(a, g.b, g.gap));
+                    if (it == id.end()) continue;
+                    endrelatives::Candidate& c = all[size_t(it->second)];
+                    if (std::get<0>(it->first) == a) { c.a = std::move(g.seen); continue; }
+                    for (const endrelatives::Witness& q : g.seen) c.b.push_back(endrelatives::turned(q, g.gap));
+                }
+            }
+        };
+        WorkerPool pool;
+        for (int i = 1; i < std::max(1, threads); ++i) pool.emplace_back(work);
+        work();
+        for (auto& t : pool) t.join();
+        endrelatives::Learned learned;
+        const vector<double> chance = endrelatives::judge(all, &learned, threads);
+        size_t left = 0, part = 0;
+        for (size_t i = 0; i < list.size(); ++i) {
+            const Edge& e = list[i];
+            const double x = chance[size_t(id.at(keyOf(e.who, e.g->b, e.g->gap)))];
+            part += !e.fromA && !e.fromB;
+            if (!e.fromA && !e.fromB && x * (1 + P.relatives) > 1) {
+                char buf[200];
+                snprintf(buf, sizeof buf, "; its molecules may be those of a relative that the assembly does not hold (chance %.3f)", x);
+                why[e.a] += buf;
+                why[e.b] += buf;
+                const endrelatives::Candidate& c = all[size_t(id.at(keyOf(e.who, e.g->b, e.g->gap)))];
+                std::fprintf(stderr, "[end-solver] open x=%s%c y=%s%c gap=%d p=%.6f relative=%.4f molecules=%zu,%zu\n",
+                    s.contigs[e.who >> 1].name.c_str(), e.who & 1 ? '+' : '-', s.contigs[e.g->b >> 1].name.c_str(), e.g->b & 1 ? '-' : '+',
+                    e.g->gap, e.p, x, c.a.size(), c.b.size());
+                continue;
+            }
+            if (left != i) list[left] = list[i];
+            ++left;
+        }
+        std::fprintf(stderr, "[end-solver] relatives: %d candidates, of %zu joins in a part of the sample %zu left open; chance by "
+            "molecules of the weaker side", learned.candidates, part, list.size() - left);
+        for (const double x : learned.relative) std::fprintf(stderr, " %.3f", x);
+        std::fprintf(stderr, "; distances");
+        for (const double x : learned.distance) std::fprintf(stderr, " %.3f", x);
+        std::fprintf(stderr, "; mixed %.3f\n", learned.mixed);
+        list.erase(list.begin() + long(left), list.end());
+    }
     auto names = [&](const Edge& e) { return std::minmax(tag[e.a], tag[e.b]); };
     std::stable_sort(list.begin(), list.end(), [&](const Edge& x, const Edge& y) {
         const int mx = int(x.fromA) + int(x.fromB), my = int(y.fromA) + int(y.fromB);
@@ -1575,7 +1727,8 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
         }
     }
     Answer ans;
-    auto join = [&](int a, int b, int trimA, int trimB, const string& text, const string& guess, double p, const string& reason) {
+    auto join = [&](int a, int b, int trimA, int trimB, const string& text, const string& guess, double p, const string& reason,
+        const vector<int>& walk) {
         Decision x;
         x.kind = Decision::Join;
         x.a = a;
@@ -1586,6 +1739,8 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
         x.guess = guess;
         x.p = p;
         x.why = reason;
+        x.walked = true;
+        x.walk = walk;
         ans.d.push_back(x);
     };
     vector<char> said(size_t(n), 0);
@@ -1596,14 +1751,16 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
         snprintf(buf, sizeof buf, "%s, %.0f molecules for, %.0f against", e.fromA && e.fromB ? "claimed from both sides"
             : e.fromA || e.fromB ? "claimed from one side" : "holds in a part of the sample (p: the weaker of the two ends that show it)",
             g.sup, g.against);
-        join(e.who, g.b, g.trimA, g.trimB, e.text, g.guess, std::min(kCap, e.p), buf);
+        join(e.who, g.b, g.trimA, g.trimB, e.text, g.guess, std::min(kCap, e.p), buf, R[e.who].cls[g.cls[0]].walk);
         said[e.a] = said[e.b] = 1;
     }
     for (const Thru& x : thru) {
         const Partner& g = *x.g;
         char buf[200];
         snprintf(buf, sizeof buf, "claimed by %s through %s", s.endName(x.from).c_str(), s.contigs[x.x >> 1].name.c_str());
-        join(x.x, x.y, g.trimA2, g.trimB2, g.text2, g.guess2, std::min(kCap, g.p2), buf);
+        const vector<Way>& ways = R[x.from].cls;
+        const auto way = std::find_if(g.cls.begin(), g.cls.end(), [&](int c) { return ways[c].b2 == g.b2 && ways[c].gap2 == g.gap2; });
+        join(x.x, x.y, g.trimA2, g.trimB2, g.text2, g.guess2, std::min(kCap, g.p2), buf, ways[*way].walk2);
         said[x.x] = said[x.y] = 1;
     }
     // Where the graph has no way on, the posterior above has no hypothesis and stays silent. There the bridge prover (end_bridge.h)
@@ -1611,7 +1768,16 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
     // posterior of this solver enters it), so nothing is counted twice. Only ends that are open here are given, and only where no chain
     // through a repeat can arise.
     if (P.bridges) {
-        Answer other = endbridge::solve(s, threads);
+        Answer other;
+        const bool lean = memplan::lean();
+        if (lean) { E.letGo(); util::giveBackMemory(); }
+        try {
+            if (!P.room || P.room(endbridge::needs(s), "bridges between contig ends")) other = endbridge::solve(s, threads);
+        } catch (const std::bad_alloc&) {             // --meta: what the graph says stands without it
+            if (!lean) throw;
+            util::leftOut("bridges between contig ends", "not enough memory");
+        }
+        if (lean) util::giveBackMemory();
         for (Decision& d : other.d) {
             if (d.kind == Decision::Open) continue;
             if (tag[d.a] > tag[d.b]) {
@@ -1657,6 +1823,7 @@ Answer solve(const State& s, int threads, const Params& P, vector<EndResult>* ke
             said[d.a] = said[d.b] = 1;
             Decision x = d;
             x.p = std::min(kCap, d.p);
+            x.offReads = true;
             x.why = "no way in the graph: " + d.why;
             ans.d.push_back(x);
         }

@@ -7,10 +7,12 @@
 namespace ts {
 class UnitigGraph;
 class SequenceStore;
+class UniqueWords;
 using ReadThreadPath = std::vector<uint64_t>;  // (node << 1) | traversal orientation
 struct ReadThreadLimits {
     size_t maxSearchStates = 4096;
     size_t maxPathNodes = 64;
+    bool ownCopy = false;    // a read from a unitig to its own next copy is a route (TESSERACT_OWN_LOOP)
 };
 struct ReadThreadRoute {
     // Canonical between this full path and its reverse-conjugate. Includes
@@ -43,8 +45,10 @@ ReadThreadPath reverseReadThreadPath(const ReadThreadPath& path);
 // No insert model, reference sequence, graph mutation or support decision is
 // involved. Integration must separately reject conflicting routes and exclude
 // fragments already supplying paired support; these are not insert spans.
+// `words`: the unique words of min(31, graph.k()) bases, when the caller holds them.
 ReadThreadEvidence collectReadThreadEvidence(
     const UnitigGraph& graph, const SequenceStore& reads,
     const std::vector<uint8_t>& eligibleEndpoint,
-    const ReadThreadLimits& limits = ReadThreadLimits{});
+    const ReadThreadLimits& limits = ReadThreadLimits{}, int threads = 1,
+    const UniqueWords* words = nullptr);
 }  // namespace ts

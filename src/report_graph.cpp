@@ -28,7 +28,7 @@ namespace {
 std::string htmlEscape(const std::string& s) {
     std::string o;
     o.reserve(s.size());
-    for (char c : s) {
+    for (char c : util::validUtf8(s)) {
         switch (c) {
             case '&': o += "&amp;"; break;
             case '<': o += "&lt;"; break;

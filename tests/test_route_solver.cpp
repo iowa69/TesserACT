@@ -5,7 +5,7 @@
 //      count gives the same result, too large knots are not asked, how walks are laid into chains;
 //   2. the real solver on a small genome (k=55) whose truth is known: a loop with one turn missing, two and three
 //      copies of a repeat, an inverted repeat longer than the molecules, missing partners, a mixed sample; the
-//      limit of work; depth alone never says who belongs to whom;
+//      limit of work; depth alone never says who belongs to whom; a deep relative inside a knot;
 //   3. the resolver: nothing laid = the sequences of before; a laid walk stays, also with the joint repeat solver.
 #include "steady_draws.h"
 #include "test_v3_resolve_util.h"
@@ -532,6 +532,68 @@ void depthIsNoWitness() {
     }
 }
 
+// ---- 2c. a deep relative inside a knot ------------------------------------------------------------------------------
+// A mixture: D is 2.5 times as deep as T and shares two stretches of 300 bases with it. To the knots every unitig deeper than
+// 1.6 times the sample is a repeat, however long: D's own stretches lie inside the knot. Few pieces, but many bases, and the
+// work grows with the cube of the bases. In a made-up metagenome four such knots (11 to 14 pieces, 71 to 79 kb inside) stood
+// at the limit of work at 12 of their 22 exits, and the step took five minutes without a line in the log.
+World makeDeepInside() {
+    World w;
+    for (unsigned i = 0; i < 6; ++i) w.S.push_back(dna(9000, 3000 + i));
+    const std::string R1 = dna(300, 3010), R2 = dna(300, 3011);
+    w.genome = w.S[0] + R1 + w.S[1] + R2 + w.S[2] + w.S[3] + w.S[4] + w.S[5];
+    w.other = dna(2500, 3020) + R1 + dna(4000, 3021) + R2 + dna(2500, 3022);
+    std::mt19937 rng(78);
+    const double perBase = 20.0 / (2 * kRead);
+    sequence(w.genome, perBase, rng, "", w.pairs);
+    sequence(w.other, 2.5 * perBase, rng, "", w.pairs);
+    w.g = graphOf({{w.genome, 1.0}, {w.other, 2.5}}, 20.0 * (kRead - kK + 1) / kRead);
+    write(w);
+    return w;
+}
+void deepInside() {
+    const World w = makeDeepInside();
+    const auto good = [&](const Walk& x) { const std::string t = spell(w.g, x); return inGenome(w, t) || w.other.find(t) != std::string::npos || w.other.find(rc(t)) != std::string::npos; };
+    const auto places = ts::knots::findKnots(w.g);
+    size_t longest = 0;
+    int inner = 0;
+    for (const auto& p : places) { inner = std::max(inner, p.inner()); for (const auto& x : p.knot.pieces) if (!x.end) longest = std::max(longest, x.seq.size()); }
+    expect(places.size() == 1 && inner == 5 && longest > 3500, "the deep relative's own stretches lie inside the knot");
+    const auto solver = ts::knots::makeRouteSolver();
+    const auto r = ts::knots::run(inputOf(w, 1), *solver);
+    double most = 0;
+    size_t wrong = 0;
+    for (const auto& x : r.rows) {
+        most = std::max(most, x.answer.work);
+        wrong += x.verdict == "agreed" && !good(x.walk);
+        std::printf("  deep inside: from %llu %s p %.4f work %.2f %s\n", static_cast<unsigned long long>(x.from), x.verdict.c_str(), x.answer.p, x.answer.work, x.answer.why.c_str());
+    }
+    expect(r.idle.empty() && r.rows.size() == 4 && most > 0 && wrong == 0, "it is solved, nothing wrong is agreed on, and every exit says what it cost");
+    // A tenth of the work the dearest exit needs: no solve goes further than its limit, three ends of two solves are asked at
+    // most, and what was not finished stays open and says so.
+    const double limit = most / 10;
+    const auto poor = ts::knots::makeRouteSolver(limit);
+    ts::knots::Result q[2];
+    for (int i = 0; i < 2; ++i) q[i] = ts::knots::run(inputOf(w, i ? 4 : 1), *poor);
+    size_t cut = 0;
+    bool within = q[0].idle.empty(), open = true, same = q[0].rows.size() == q[1].rows.size();
+    for (size_t i = 0; i < q[0].rows.size(); ++i) {
+        const auto& x = q[0].rows[i];
+        within = within && x.answer.work <= 6 * 1.05 * limit;
+        if (x.answer.why.compare(0, 10, "work limit") == 0) { ++cut; open = open && x.verdict == "open" && x.answer.work > limit; }
+        same = same && x.answer.work == q[1].rows[i].answer.work && x.answer.p == q[1].rows[i].answer.p && x.walk == q[1].rows[i].walk;
+    }
+    expect(within && cut > 0 && open && q[0].walks.empty(), "the work ends at the limit, and the exits that needed more stay open");
+    expect(same, "the limit counts work, not time: the same with 1 and with 4 threads");
+    StderrCapture cap;
+    cap.start();
+    ts::knots::log(q[0], w.g, 1);
+    const std::string said = cap.stop();
+    expect(said.find("[route-solver-work] all=") != std::string::npos && said.find("exits_left_open_at_the_limit=" + std::to_string(cut) + " dearest_knot=0") != std::string::npos &&
+           said.find("longest_inside=" + std::to_string(longest)) != std::string::npos, "the log says how many exits, which knot and how much lies inside it");
+    std::filesystem::remove_all(w.dir);
+}
+
 // ---- 3. in the resolver -----------------------------------------------------------------------------------------
 struct Out { std::vector<std::string> seqs; std::string log; std::vector<ts::ResolvedPath> paths; };
 Out resolver(const World& w, const ts::SequenceStore& reads, const std::vector<Walk>* laid, const char* joint, int support = 0) {
@@ -607,6 +669,7 @@ int main(int argc, char** argv) {
     ts::knots::Result r;
     if (argc < 2) realSolver(w, r);
     if (argc < 2) depthIsNoWitness();
+    if (argc < 2) deepInside();
     if (argc < 2) inResolver(w, r);
     std::filesystem::remove_all(w.dir);
     return finish("test_route_solver");

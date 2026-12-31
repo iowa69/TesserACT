@@ -62,7 +62,7 @@ struct Insert {
 // The insert sizes as the known sequences show them: fragments with both reads on one of them, each weighted
 // by the places it could have had there. Falls back to `prior` below 500 fragments.
 Insert measureInsert(const std::vector<Site>& sites, size_t first, const std::vector<std::string>& known, size_t n, const Insert& prior,
-                     const Loader& load = {});
+                     const Loader& load = {}, int threads = 1);
 
 struct Site {
     std::string left, right;                   // flanks, no N, the gap between them

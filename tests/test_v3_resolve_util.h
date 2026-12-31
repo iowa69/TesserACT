@@ -82,6 +82,12 @@ public:
         size_t n = 0;
         while ((n = std::fread(buf, 1, sizeof(buf), file_)) > 0) out.append(buf, n);
         std::fclose(file_);
+        // The clock is no result: two equal runs may say seconds=0.00 and seconds=0.01, and the tests compare whole logs.
+        const std::string clock = " seconds=";
+        for (size_t at = out.find(clock); at != std::string::npos; at = out.find(clock, at + 1)) {
+            const size_t from = at + clock.size();
+            out.erase(from, out.find_first_not_of("0123456789.", from) - from);
+        }
         return out;
     }
 private:

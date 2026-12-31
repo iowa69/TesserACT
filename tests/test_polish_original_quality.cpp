@@ -42,10 +42,10 @@ Read observation(const std::string& contig,char allele,int q,int strand,int star
     r.qual[strand?150-center:center]=char(q+33);return r;
 }
 void fastq(std::ostream& f,const Read& r,size_t id,int mate){f<<'@'<<id<<'/'<<mate<<'\n'<<r.seq<<"\n+\n"<<r.qual<<'\n';}
-ts::SequenceStore load(const std::vector<Pair>& pairs,const char* value="1",int threads=2){
+ts::SequenceStore load(const std::vector<Pair>& pairs,const char* value="1",int threads=2,bool trim=true){
     flag(value);auto prefix=dir/std::to_string(serial++);std::string a=prefix.string()+".1.fq",b=prefix.string()+".2.fq";
     {std::ofstream x(a),y(b);for(size_t i=0;i<pairs.size();++i){fastq(x,pairs[i].first,i,1);fastq(y,pairs[i].second,i,2);}}
-    ts::Library l;l.r1=a;l.r2=b;ts::SequenceStore s;std::string error;check(s.load({l},threads,error),"paired FASTQ load");return s;
+    ts::Library l;l.r1=a;l.r2=b;ts::SequenceStore s;ts::QualityTrim q;q.enabled&=trim;s.setQualityTrim(q);std::string error;check(s.load({l},threads,error),"paired FASTQ load");return s;
 }
 std::vector<Pair> fixture(const std::string& s,int fragments=20,int highQ=30,int lowQ=2){
     std::vector<Pair> pairs;
@@ -56,6 +56,24 @@ void nativeStats(const ts::PolishStats& a,const ts::PolishStats& b){
           a.lowCoveragePositions==b.lowCoveragePositions && a.meanDepth==b.meanDepth,"native counters identity");
 }
 }
+// Whatever the number of different qualities, the lengths and the threads: every quality comes back, and one outside Q0..93 as unavailable.
+void packedQualities(){
+    std::mt19937 g(4);
+    for(const int values:{1,2,3,5,40,64,94}){
+        std::vector<Pair> pairs(700);
+        for(Pair& p:pairs)for(Read* r:{&p.first,&p.second}){r->seq.assign(40+g()%140,'A');r->qual=r->seq;for(char& c:r->seq)c="ACGTN"[g()%5];for(char& c:r->qual)c=char(33+g()%values);}
+        if(values==40)pairs[3].second.qual[7]=' ';
+        for(const int threads:{1,2}){
+            const auto s=load(pairs,"1",threads,false);
+            size_t wrong=0;
+            for(size_t i=0;i<pairs.size();++i)for(size_t m=0;m<2;++m){
+                const Read& r=m?pairs[i].second:pairs[i].first;
+                for(uint32_t p=0;p<r.seq.size();++p){const int q=r.qual[p]-33;wrong+=s.originalQualityAt(2*i+m,p)!=(q<0?-1:q)||s.originalBaseAt(2*i+m,p)!=ts::baseCode(r.seq[p]);}}
+            check(wrong==0,"packed qualities come back as they were");
+        }
+    }
+    flag("1");
+}
 int main(){
     testenv::clearTesseractEnv();  // first: flags are cached in statics on first use
     // This file pins the polisher's own provenance contract, so the 1.7.0 gap-filler switch that
@@ -64,7 +82,8 @@ int main(){
     dir=std::filesystem::temp_directory_path()/("test-original-quality-"+std::to_string(getpid()));std::filesystem::create_directory(dir);
     const std::string s=sequence(91526);auto pairs=fixture(s);auto reads=load(pairs);
     check(reads.hasOriginalQualities() && reads.size()==40 && reads.pairedReads()==40,"original Q enabled with stable paired IDs");
-    check(reads.originalQualityBytes()==reads.totalBases()+((reads.totalBases()+31)/32+(reads.totalBases()+63)/64)*8,"exact retained buffer bytes");
+    check(reads.originalQualityBytes()==((reads.totalBases()*2+63)/64+(reads.totalBases()+31)/32+(reads.totalBases()+63)/64)*8,"exact retained buffer bytes: two bits for three qualities");
+    packedQualities();
     check(reads.originalBaseAt(0,75)==0 && reads.originalBaseAt(1,75)==3 && reads.originalQualityAt(1,75)==30,"original alleles/Q remain in raw orientation");
     std::vector<std::string> before{s};auto ordinary=nativeBaselinePolish(before,reads,2,31,15,.9);
     check(before[0]==s && ordinary.basesChanged==0,"fixture has mixed unchanged native pile");

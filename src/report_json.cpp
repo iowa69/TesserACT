@@ -4,14 +4,17 @@
 #include <string>
 #include <vector>
 
+#include "base_certainty.h"
+#include "version.h"
 #include "report.h"
+#include "util.h"
 
 namespace ts {
 
 namespace {
 
 void esc(const std::string& in, std::string& out) {
-    for (char c : in) {
+    for (char c : util::validUtf8(in)) {
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -93,10 +96,12 @@ bool writeJsonReport(const std::string& path, const AssemblyReport& rep, std::st
     w.indent = 1;
 
     w.str("tool", "TesserACT");
+    w.str("program", commandFor(rep.metagenome));
     w.str("version", rep.version);
     w.str("author", "Giovanni Lorenzin");
     w.str("organisation", "IOWA-BioTech");
     w.str("mode", rep.mode);
+    if (rep.metagenome) w.boolean("metagenome", true);
     w.str("started_at", rep.startedAt);
     w.str("command", rep.command);
     w.uint("threads", static_cast<unsigned long long>(rep.threads));
@@ -306,7 +311,26 @@ bool writeJsonReport(const std::string& path, const AssemblyReport& rep, std::st
         w.s += ",\n";
     }
 
+    // From which save point the run went on (src/save_point.h); absent for a run from the start.
+    if (!rep.continuedJson.empty()) {
+        w.key("continued");
+        w.s += rep.continuedJson;
+        w.s += ",\n";
+    }
+
+    // Steps that could not be done; absent when there is none.
+    if (!util::stepsLeftOut().empty()) {
+        w.openObj("steps_left_out");
+        for (const auto& l : util::stepsLeftOut()) w.str(l.first.c_str(), l.second);
+        w.close('}');
+    }
+
     // The late steps (src/late_steps.h): each absent unless its switch makes it act.
+    if (!rep.readsJson.empty()) {
+        w.key("reads_kept");
+        w.s += rep.readsJson;
+        w.s += ",\n";
+    }
     if (!rep.mosaicJson.empty()) {
         w.key("mosaic");
         w.s += rep.mosaicJson;
@@ -315,6 +339,16 @@ bool writeJsonReport(const std::string& path, const AssemblyReport& rep, std::st
     if (!rep.secondLayerJson.empty()) {
         w.key("second_layer");
         w.s += rep.secondLayerJson;
+        w.s += ",\n";
+    }
+    if (!rep.lastLinksJson.empty()) {
+        w.key("last_links");
+        w.s += rep.lastLinksJson;
+        w.s += ",\n";
+    }
+    if (!rep.secondCopyJson.empty()) {
+        w.key("second_copies");
+        w.s += rep.secondCopyJson;
         w.s += ",\n";
     }
 
@@ -339,6 +373,17 @@ bool writeJsonReport(const std::string& path, const AssemblyReport& rep, std::st
     w.uint("contig_total_length", rep.contigTotal);
     w.uint("contig_largest", rep.contigLargest);
     w.uint("contig_n50", rep.contigN50);
+    if (certainty::allN()) {
+        w.uint("letters_n", certainty::allNCounts().written);
+        w.uint("letters_n_else_in_lower_case", certainty::allNCounts().hidden);
+    }
+    if (rep.cutAtN.on) {
+        w.uint("cut_at_n_contigs", rep.cutAtN.cut);
+        w.uint("cut_at_n_pieces", rep.cutAtN.pieces);
+        w.uint("cut_at_n_letters", rep.cutAtN.open);
+        w.uint("cut_at_n_too_short", rep.cutAtN.tooShort);
+        w.uint("cut_at_n_too_short_letters", rep.cutAtN.tooShortLetters);
+    }
     w.uint("trimmed_overlaps", rep.trimmedOverlaps);
     w.uint("trimmed_overlap_bases", rep.trimmedOverlapBases);
     w.uint("gfa_segments", rep.gfaSegments);

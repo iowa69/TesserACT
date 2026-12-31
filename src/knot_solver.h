@@ -43,6 +43,7 @@ struct Answer {
     double p = 0, p2 = 0;                           // probability that the walk is right, letter by letter, and that the second is
     std::string why;                                // what stands against the walk most; for the log
     std::string more;                               // the solver's own numbers, "name=value ..."; for the log
+    double work = 0;                                // what was spent on it, in the unit of makeRouteSolver's limit; for the log
 };
 
 // What there is to learn from, once per library.
@@ -51,6 +52,7 @@ struct Library {
     std::vector<Pair> pairs;                        // pairs drawn at random from all of the library
     double kept = 1;                                // the share of the library's pairs that was drawn
     int word = 0;                                   // k of the graph (overlap + 1)
+    int threads = 1;                                // to learn with; what is learned does not depend on it
 };
 
 class Solver {

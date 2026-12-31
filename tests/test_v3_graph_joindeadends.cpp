@@ -15,6 +15,7 @@
 //     overlap are still joined and merged by simplify().
 //  3. Counter line (fails on release, which prints none), in forked children because the
 //     release reads TESSERACT_JOIN_DEADENDS once per process: default, =40 and =0.
+#include "test_env.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -112,7 +113,7 @@ UnitigGraph randomGraph(std::mt19937_64& rng, int k) {
         if (rng() % 2) seg[rng() % seg.size()] = "ACGT"[rng() % 4];
         genome.insert(rng() % genome.size(), seg);
     }
-    genome.insert(rng() % genome.size(), std::string(20 + rng() % 60, "ACGT"[rng() % 4]));
+    { const char c = "ACGT"[rng() % 4]; const std::string same(20 + rng() % 60, c); genome.insert(rng() % genome.size(), same); }
     const double errRate = 0.005 + 0.015 * static_cast<double>(rng() % 100) / 100.0;
     std::unordered_map<std::string, uint32_t> counts;
     const size_t nReads = genome.size() * (8 + rng() % 30) / 150;
@@ -149,7 +150,7 @@ UnitigGraph randomGraph(std::mt19937_64& rng, int k) {
 // Runs `fn` in a child with stderr captured; returns the captured text.
 template <typename Fn>
 std::string captureStderrInChild(const char* envName, const char* envValue, Fn&& fn) {
-    char path[] = "/tmp/tess_v3_jde.XXXXXX";
+    testenv::Scratch path("tess_v3_jde");
     const int fd = mkstemp(path);
     if (fd < 0) return "";
     std::fflush(stdout);

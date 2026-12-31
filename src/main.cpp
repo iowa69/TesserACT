@@ -2,6 +2,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -9,6 +11,7 @@
 
 #include <sys/stat.h>
 
+#include "rule_count.h"
 #include "rules.h"
 #include "assembler.h"
 #include "defaults.h"
@@ -20,6 +23,7 @@
 #include "organism.h"
 #include "organism_detect.h"
 #include "util.h"
+#include "program.h"
 
 namespace {
 
@@ -45,19 +49,41 @@ constexpr const char* kLogo =
     "        ##                                 ##\n"
     "        #####################################\n";
 
+// The two programs share most of the help. A piece in FOR_ISOLATES(...) or FOR_METAGENOMES(...) is in the help of the one program alone.
+#if TS_FOR_ISOLATES
+#define ENGINE "tesseract-asm"
+#define COMMAND "tesseract"
+#define FOR_ISOLATES(...) __VA_ARGS__
+#define FOR_METAGENOMES(...)
+#else
+#define ENGINE "metatesseract-asm"
+#define COMMAND "metatesseract"
+#define FOR_ISOLATES(...)
+#define FOR_METAGENOMES(...) __VA_ARGS__
+#endif
+#if TS_FOR_ISOLATES && TS_FOR_METAGENOMES
+#define FOR_TRIALS(...) __VA_ARGS__
+#else
+#define FOR_TRIALS(...)
+#endif
+
 void usage() {
     std::printf("%s\n", kLogo);
+    // This is a printf format string, so a bare % begins a conversion. `% o` is not a valid one, and printf stopped there -- `tesseract-asm --help`
+    // printed four lines and no option list at all. A conda recipe test that greps the help for a flag is what surfaced it.
     std::printf(
-        "TesserACT %s - de novo short-read assembler (de Bruijn, multi-k)\n"
+        FOR_ISOLATES("TesserACT %s - de novo short-read assembler (de Bruijn, multi-k)\n")
+        FOR_METAGENOMES("MetaTesserACT %s - de novo short-read assembler for metagenomes (de Bruijn, multi-k)\n")
         "  %s  \u00b7  %s\n"
         "\n"
         "USAGE\n"
-        "  tesseract-asm -1 R1.fq.gz -2 R2.fq.gz -o OUTDIR [options]\n"
-        "  tesseract-asm --12 interleaved.fq.gz -o OUTDIR\n"
-        "  tesseract-asm -s single.fq.gz -o OUTDIR\n"
+        "  " ENGINE " -1 R1.fq.gz -2 R2.fq.gz -o OUTDIR [options]\n"
+        "  " ENGINE " --12 interleaved.fq.gz -o OUTDIR\n"
+        "  " ENGINE " -s single.fq.gz -o OUTDIR\n"
         "\n"
         "INPUT\n"
-        "  -1, --read1 FILE        forward reads (FASTQ/FASTA, optionally gzipped)\n"
+        "  -1, --read1 FILE        forward reads (FASTQ/FASTA, optionally gzipped; qualities\n"
+        "                          in Phred+33)\n"
         "  -2, --read2 FILE        reverse reads\n"
         "      --12 FILE           interleaved paired reads in one file\n"
         "  -s, --single FILE       unpaired reads\n"
@@ -66,6 +92,44 @@ void usage() {
         "  -o, --out DIR           output directory (default: tesseract_out)\n"
         "      --min-contig N      minimum contig length to report (default: 2*k)\n"
         "\n"
+        FOR_TRIALS(
+        "METAGENOMES\n"
+        "      --meta              the sample is a mixture of organisms: assemble it as\n"
+        "                          metatesseract-asm does. Without it: as tesseract-asm\n"
+        "\n")
+        "UNCERTAIN LETTERS\n"
+        "      --uncertain-letters N|single-read|lower\n"
+        "                          how a letter is written that the reads do not prove.\n"
+        "                          lower (default): the most probable letter, in lower\n"
+        "                          case. An N then means: no read shows a letter\n"
+        FOR_ISOLATES(
+        "                          there, or the most probable letter is uncertain and\n"
+        "                          would have broken a gene. All reads are asked about\n"
+        "                          these letters once more, on the finished text. N:\n"
+        "                          every one of these letters is an N, and no letter is\n"
+        "                          in lower case, also not in a\n")
+        FOR_METAGENOMES(
+        "                          there. N: every one of these letters is an N, and no\n"
+        "                          letter is in lower case, also not in a\n")
+        "                          stretch that a single read holds or at a weak contig\n"
+        "                          end, so a contig may begin or end with N. Everything\n"
+        "                          else is as with lower. single-read: in lower case\n"
+        "                          when one read shows it and none contradicts,\n"
+        "                          otherwise N, but single-read stretches and weak ends\n"
+        "                          stay in lower case. base_certainty.tsv lists the\n"
+        "                          uncertain letters, with the chance that each is wrong\n"
+        "      --cut-at-n          cut every contig at each N and leave the N out (default:\n"
+        "                          off): contigs.fasta then holds none. Letters in lower\n"
+        "                          case are not cut at; with --uncertain-letters N each of\n"
+        "                          them is an N, and so a cut. The pieces keep the number\n"
+        "                          of their contig\n"
+        "                          and are counted, ..._cut1, ..._cut2; a circle that is cut\n"
+        "                          is linear. Pieces shorter than --min-contig (without it:\n"
+        "                          2*k, but the longest piece of a contig always stays) are\n"
+        "                          left out. scaffolds.fasta keeps every letter and every N;\n"
+        "                          cut_at_n.tsv lists all pieces, the N and what was left out\n"
+        "\n"
+        FOR_ISOLATES(
         "ORGANISM MODEL\n"
         "      --organism NAME     use the bundled model for this organism, the file\n"
         "                          NAME.tsm. Run tesseract-get-models once to install\n"
@@ -90,15 +154,12 @@ void usage() {
         "                          chromosome instead of leaving the end unjoined\n"
         "      --no-layout         do not order and orient the finished contigs against\n"
         "                          the panel chromosome they most resemble. Layout is what\n"
-        // Escaped, and it matters: this is a printf format string, so a bare % begins a
-        // conversion. `% o` is not a valid one, and printf stopped there -- `tesseract-asm --help`
-        // printed four lines and no option list at all. A conda recipe test that greps the
-        // help for a flag is what surfaced it.
         "                          closes the chromosome -- on this cohort 95.6%% of\n"
         "                          isolates reach 90%% of their chromosome in one contig\n"
         "                          with it and 23%% without -- but the ORDER it produces is\n"
         "                          inferred from a different genome, not observed in these\n"
-        "                          reads. Use this when that distinction matters.\n"
+        "                          reads. Use this when that distinction matters.\n")
+        FOR_METAGENOMES("READ ALIGNMENT\n")
         "      --map-polish NAME   polish the finished contigs against a full read\n"
         "                          alignment: bowtie2 | bwa | none (default none)\n"
         "      --mapper-dir DIR    where to find the mapper binaries\n"
@@ -114,9 +175,27 @@ void usage() {
         "                          is an error, not a warning.\n"
         "\n"
         "MODES\n"
-        "      --mode NAME         fast | standard (default) | careful | aggressive\n"
+        "      --mode NAME         conservative | normal (default) | bold: how far a contig\n"
+        "                          may go\n"
+        "                          conservative  shorter contigs, fewer wrong joins: open\n"
+        "                                     ends are joined from 100 to 1 on; the steps\n"
+        "                                     that join on a few read pairs and a short\n"
+        "                                     overlap, or lengthen an end by one molecule,\n"
+        "                                     are off"
+        FOR_ISOLATES(
+        ". A letter in doubt is N; stretches\n"
+        "                                     that a single read holds and weak contig ends\n"
+        "                                     stay in lower case (all are N with\n"
+        "                                     --uncertain-letters N)")
+        "\n"
+        "                          normal     balanced; what the benchmarks use, also called\n"
+        "                                     standard\n"
+        "                          bold       goes on where the evidence is thin: longer\n"
+        "                                     contigs, and more errors in them\n"
+        "                          A switch that is set by hand wins over its mode; the log\n"
+        "                          says how many rules of its own the mode has. Or one of\n"
+        "                          the older modes: fast | careful | aggressive\n"
         "                          fast       fewer k values, no polishing\n"
-        "                          standard   balanced; what the benchmarks use\n"
         "                          careful    denser k ladder, more simplification, 2 polish\n"
         "                                     passes; its tie ratio (1.4) is below the 1.4.0\n"
         "                                     standard default (3.0), so it is no longer the\n"
@@ -127,8 +206,8 @@ void usage() {
         "      --no-gfa            skip assembly_graph.gfa\n"
         "      --no-html           skip report.html (report.json is always written)\n"
         "      --unitigs           also write unitigs.fasta (pre-resolution graph)\n"
-        "  Report-only switches, set in the environment and off by default (the tesseract\n"
-        "  command sets them: --ledger, --evaluate, --graph-figure). None changes a contig:\n"
+        "  Report-only switches, set in the environment and off by default (the command\n"
+        "  " COMMAND " sets them: --ledger, --evaluate, --graph-figure). None changes a contig:\n"
         "      TESSERACT_LEDGER=1           write decisions.tsv, one row per decision taken on\n"
         "                                   a graph node or a join, with the numbers behind it\n"
         "      TESSERACT_EVALUATE=1         evaluate the finished assembly without a reference;\n"
@@ -140,10 +219,29 @@ void usage() {
         "                                   evaluation.junctions.tsv, evaluation.disputed.tsv,\n"
         "                                   evaluation.events.tsv, evaluation.linkage.tsv\n"
         "  The same evaluation on contigs that already exist, from any assembler:\n"
-        "      tesseract-asm evaluate --contigs F [--gfa G] -1 R1 -2 R2 -o DIR [-t N]\n"
-        "      (tesseract-asm evaluate --help)\n"
+        "      " ENGINE " evaluate --contigs F [--gfa G] -1 R1 -2 R2 -o DIR [-t N]\n"
+        "      (" ENGINE " evaluate --help)\n"
         "      TESSERACT_GRAPH_FIGURE_CMD=CMD   draw the graph into report.html and graph.svg:\n"
         "                                   CMD <gfa> <svg-out> is run after the GFA is written\n"
+        "\n"
+        "SAVE POINTS\n"
+        "  A long run can write down what it knows at named places, and another run can go\n"
+        "  on from there: after a power cut, or to try the later steps again. The result is\n"
+        "  that of a run in one piece. Off by default; the files are large.\n"
+        "      --save-points LIST  all, or names with commas, in the order in which a run\n"
+        "                          comes by:\n"
+        "                          corrected  after the read correction, before the first graph\n"
+        "                          graph      after the last graph, before the repeats are solved\n"
+        "                          polished   after the polishing, before the last steps\n"
+        "                          written to save_point.NAME in the output folder. One of\n"
+        "                          a run before stays until the new one is whole\n"
+        "      --one-save-point    each save point takes the place of the one before it\n"
+        "      --continue-from DIR go on from the latest save point in DIR, the output folder\n"
+        "                          of an earlier run, that is whole and fits: the reads\n"
+        "                          and all that acts before the point must be the same.\n"
+        "                          Threads, memory, -o and what acts only behind it may\n"
+        "                          differ\n"
+        "      --continue-at NAME  go on from this one and no other\n"
         "\n"
         "ASSEMBLY\n"
         "  -k, --kmers LIST        comma-separated k values, e.g. 21,33,55,77\n"
@@ -175,11 +273,26 @@ void usage() {
         "\n"
         "GENERAL\n"
         "  -t, --threads N         worker threads (default: all cores)\n"
-        "      --max-memory GB     abort cleanly above this much RAM (default: 80%% of total)\n"
+        "      --max-memory GB     memory limit (default: 80%% of total RAM). The run stops when\n"
+        "                          the counting of k-mers goes above it. After the counting the\n"
+        "                          run also foretells its memory, and stops if the counted part\n"
+        "                          of this forecast is far above GB (without this option: far\n"
+        "                          above the free memory and swap). A part that is only\n"
+        "                          estimated warns, it does not stop. "
+        FOR_ISOLATES(
+        "The limit of a\n"
+        "                          memory box or container is not seen: give its size here.\n")
+        FOR_METAGENOMES(
+        "The last steps\n"
+        "                          keep the reads in memory, in a file in the output folder\n"
+        "                          or nowhere, as this leaves room for them, and the limit\n"
+        "                          of a memory box or container is seen.\n")
+        "                          A warning says when the run went above GB\n"
         "  -q, --quiet             suppress progress output\n"
         "  -v, --version           print version\n"
         "  -h, --help              print this message\n"
         "\n"
+        FOR_ISOLATES(
         "DEFAULTS (1.7.0)\n"
         "  1.7.0 turns on the low-depth gap closer: dead ends that read pairs link are joined on\n"
         "  an exact overlap of >= 10 bp (TESSERACT_GAPCLOSE), also after shedding up to 3\n"
@@ -214,13 +327,13 @@ void usage() {
         "  TESSERACT_EXCLUDE_SHARED_REPEAT_SUPPORT=0 TESSERACT_DROPOUT_BRIDGE=0 \\\n"
         "  TESSERACT_GAPCLOSE=0 TESSERACT_GAPFILL_BACKOFF_UNSPANNED=0 TESSERACT_GAPFILL_FLOOR1=0 \\\n"
         "  TESSERACT_GAPFILL_MULTIK=0 TESSERACT_GAPFILL_OVERLAP=0 TESSERACT_GAPFILL_ORIGINAL=0 \\\n"
-        "    tesseract-asm --tie-ratio 1.02 ...\n"
+        "    " ENGINE " --tie-ratio 1.02 ...\n"
         "  One fix alone is turned off with TESSERACT_FIX_<NAME>=0, for example\n"
         "  TESSERACT_FIX_REVISIT_GUARD=0 (fix 7) or TESSERACT_FIX_CARRY_READ_GATE=0 (fix 1).\n"
-        "\n"
+        "\n")
         "EXAMPLES\n"
-        "  tesseract-asm -1 R1.fq.gz -2 R2.fq.gz -o asm -t 16\n"
-        "  tesseract-asm -1 R1.fq.gz -2 R2.fq.gz -o asm -k 21,33,55 --min-contig 500\n",
+        "  " ENGINE " -1 R1.fq.gz -2 R2.fq.gz -o asm -t 16\n"
+        "  " ENGINE " -1 R1.fq.gz -2 R2.fq.gz -o asm -k 21,33,55 --min-contig 500\n",
         kVersion, kAuthor, kOrg, ts::defaults::kDefaultTieRatio);
 }
 
@@ -266,8 +379,19 @@ static bool sameFile(const std::string& a, const std::string& b) {
 }
 
 int main(int argc, char** argv) {
+    ts::util::keepLittleFreed();
     // One button: the rules of this version act unless the user says otherwise (rules.h).
-    ts::rules::apply();
+    // A metagenome only on request: the option is looked for here because the rules have to be set before anything
+    // reads them, and it is read again with the others below.
+    // metatesseract is for nothing else; there the option may be given and says nothing new.
+    bool metaWord = !ts::kIsolate;
+    for (int i = 1; i < argc; ++i) metaWord = metaWord || std::strcmp(argv[i], "--meta") == 0;
+    const char* modeWord = "normal";    // of --mode; the last one counts, as below
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) modeWord = argv[i + 1];
+        if (std::strcmp(argv[i], "--aggressive") == 0) modeWord = "aggressive";
+    }
+    ts::rules::apply(metaWord, modeWord);
     // Recorded verbatim so the reports can say what produced them.
     std::string invocation;
     for (int i = 0; i < argc; ++i) {
@@ -277,6 +401,7 @@ int main(int argc, char** argv) {
     using namespace ts;
 
     AssemblyOptions opt;
+    opt.metagenome = !kIsolate;
     Library lib;
     std::vector<Library> singles;
     bool haveLib = false;
@@ -302,7 +427,7 @@ int main(int argc, char** argv) {
         else if (a == "-v" || a == "--version") {
             // First line stays exactly "TesserACT <version>" -- scripts, the conda package
             // test and provenance records all read it. Attribution goes underneath.
-            std::printf("TesserACT %s\n%s, %s\n", kVersion, kAuthor, kOrg);
+            std::printf("TesserACT %s\n%s%s, %s\n", kVersion, kIsolate ? "" : "metatesseract, the program for metagenomes\n", kAuthor, kOrg);
             return 0;
         }
         // One paired library per run, each of its files given once. Each of these used to
@@ -423,11 +548,29 @@ int main(int argc, char** argv) {
         else if (a == "--simplify-rounds") { opt.simplifyRounds = static_cast<int>(intInRange(needValue(i, "--simplify-rounds"), "--simplify-rounds", 1, 200)); opt.userSetRounds = true; }
         else if (a == "--polish-passes") { opt.polishPasses = static_cast<int>(intInRange(needValue(i, "--polish-passes"), "--polish-passes", 0, 100)); opt.userSetPolishPasses = true; }
         else if (a == "--aggressive") opt.mode = RunMode::Aggressive;
+        else if (a == "--meta") {
+            if constexpr (!kMeta) {
+                std::fprintf(stderr, "error: this engine is for isolates; metagenomes have a program of their own, metatesseract (engine: metatesseract-asm)\n");
+                return 2;
+            }
+            opt.metagenome = true;
+        }
+        else if (a == "--cut-at-n") ::setenv("TESSERACT_CUT_AT_N", "1", 1);
+        else if (a == "--uncertain-letters") {
+            const std::string w = needValue(i, "--uncertain-letters");
+            const char* v = w == "N" || w == "n" ? "0" : w == "single-read" ? "1" : w == "lower" ? "2" : nullptr;
+            if (!v) {
+                std::fprintf(stderr, "error: unknown value '%s' for --uncertain-letters (expected N, single-read or lower)\n", w.c_str());
+                return 1;
+            }
+            ::setenv("TESSERACT_SMALL_LETTERS", v[0] == '1' ? "1" : "2", 1);
+            ::setenv("TESSERACT_ALL_N", v[0] == '0' ? "1" : "0", 1);      // the run is that of small letters; each of them is an N in the files
+        }
         else if (a == "--mode") {
             const std::string m = needValue(i, "--mode");
             if (!parseRunMode(m, opt.mode)) {
                 std::fprintf(stderr,
-                             "error: unknown mode '%s' (expected fast, standard, careful or aggressive)\n",
+                             "error: unknown mode '%s' (expected conservative, normal, bold, fast, careful or aggressive)\n",
                              m.c_str());
                 return 1;
             }
@@ -457,8 +600,27 @@ int main(int argc, char** argv) {
         else if (a == "--no-polish") opt.polish = false;
         else if (a == "-t" || a == "--threads") opt.threads = static_cast<int>(intInRange(needValue(i, "-t"), "-t/--threads", 1, 4096));
         else if (a == "-q" || a == "--quiet") opt.verbose = false;
+        else if (a == "--save-points") {
+            const std::string list = needValue(i, "--save-points");
+            std::string wrong;
+            if (!save::parsePoints(list, opt.savePoints, wrong)) {
+                std::fprintf(stderr, "error: --save-points: there is no save point '%s' (all, or of %s)\n", wrong.c_str(), save::pointNames().c_str());
+                return 1;
+            }
+        }
+        else if (a == "--one-save-point") opt.oneSavePoint = true;
+        else if (a == "--continue-from") opt.continueFrom = needValue(i, "--continue-from");
+        else if (a == "--continue-at") {
+            const std::string name = needValue(i, "--continue-at");
+            save::Point p;
+            if (!save::parsePoint(name, p)) {
+                std::fprintf(stderr, "error: --continue-at: there is no save point '%s' (one of %s)\n", name.c_str(), save::pointNames().c_str());
+                return 1;
+            }
+            opt.continueAt = {p};
+        }
         else {
-            std::fprintf(stderr, "error: unknown option '%s'\nRun 'tesseract-asm --help' for usage.\n", a.c_str());
+            std::fprintf(stderr, "error: unknown option '%s'\nRun '" ENGINE " --help' for usage.\n", a.c_str());
             return 1;
         }
     }
@@ -468,8 +630,38 @@ int main(int argc, char** argv) {
     // is an unknown option and `--organism auto` names a model file auto.tsm like any other name.
     const bool detectCli = env::isSet("TESSERACT_OM2_DETECT");
     if (organismForce && !detectCli) {
-        std::fprintf(stderr, "error: unknown option '--organism-force'\nRun 'tesseract-asm --help' for usage.\n");
+        std::fprintf(stderr, "error: unknown option '--organism-force'\nRun '" ENGINE " --help' for usage.\n");
         return 1;
+    }
+    if (opt.metagenome != metaWord) {   // "-o --meta": the word was the value of another option
+        std::fprintf(stderr, "error: '--meta' was read as the value of another option\n");
+        return 2;
+    }
+    if (opt.metagenome && !opt.organism.empty()) {
+        std::fprintf(stderr, "error: %s: a model describes one organism, a metagenome holds many\n", kIsolate ? "--meta and --organism cannot be used together" : "--organism is for one isolate (tesseract)");
+        return 2;
+    }
+    if ((!opt.continueAt.empty() && opt.continueFrom.empty()) || (opt.oneSavePoint && opt.savePoints.empty())) {
+        std::fprintf(stderr, "error: %s\n", opt.oneSavePoint && opt.savePoints.empty() ? "--one-save-point needs --save-points" : "--continue-at needs --continue-from DIR");
+        return 2;
+    }
+    RunMode asked = RunMode::Standard;
+    if (!parseRunMode(modeWord, asked) || asked != opt.mode) {
+        std::fprintf(stderr, "error: '--mode' or '--aggressive' was read as the value of another option\n");
+        return 2;
+    }
+    if (const char* set = env::text("TESSERACT_RULES")) if ((opt.mode == RunMode::Conservative || opt.mode == RunMode::Bold) && std::strcmp(set, "release") == 0) {
+        std::fprintf(stderr, "error: --mode %s needs the rules of this version; TESSERACT_RULES=%s switches them off\n", runModeName(opt.mode), set);
+        return 2;
+    }
+    if (opt.mode == RunMode::Conservative || opt.mode == RunMode::Bold) {
+        size_t count = 0;
+        rules::modeTable(runModeName(opt.mode), count, opt.metagenome);
+        std::fprintf(stderr, "[mode] name=%s rules=%zu in_force=%zu\n", runModeName(opt.mode), count, rules::modeInForce(runModeName(opt.mode), opt.metagenome));
+    }
+    if (const char* set = env::text("TESSERACT_RULES")) if (opt.metagenome && std::strcmp(set, "release") == 0) {
+        std::fprintf(stderr, "error: %s needs the rules of this version; TESSERACT_RULES=%s switches them off\n", kIsolate ? "--meta" : "metatesseract", set);
+        return 2;
     }
     // Every TESSERACT_* flag is checked against its declared kind and range before any
     // work starts, and each one that is set is recorded as "[config] NAME=<parsed value>".
@@ -588,8 +780,18 @@ int main(int argc, char** argv) {
     opt.commandLine = invocation;
     Assembler asmb(std::move(opt));
     std::string error;
-    if (!asmb.run(error)) {
+    bool finished = false;
+    try {
+        finished = asmb.run(error);
+    } catch (const std::bad_alloc&) {
+        error = "not enough memory: a step asked for more than this process may have; " + util::humanBytes(static_cast<double>(util::peakMemoryBytes())) + " were in use at most";
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    fired::log();
+    if (!finished) {
         std::fprintf(stderr, "error: %s\n", error.c_str());
+        if (!util::saved().empty()) std::fprintf(stderr, "The contigs as they were before the steps that were still running are in %s\n", util::saved().c_str());
         return 1;
     }
 

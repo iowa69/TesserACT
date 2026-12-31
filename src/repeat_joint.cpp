@@ -4,6 +4,7 @@
 // text of the learned numbers and the constant below that used to come from the environment). Part 2 makes
 // its tables from the graph and the reads; part 3 applies the answers to the resolver's chains.
 #include "repeat_joint.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <array>
@@ -2097,18 +2098,23 @@ void placeRead(const Input& in, size_t read, std::vector<Hit>& hits) {
     std::vector<Cluster> cl;
     Kmer f = 0, r = 0;
     int valid = 0;
+    struct Word { Kmer canon; int at; bool turned; };
+    thread_local std::vector<Word> words;
+    words.clear();
     for (int p = 0; p < len; ++p) {
         const int c = rs.baseAt(read, static_cast<uint32_t>(p));
         if (c < 0) { valid = 0; continue; }
         f = pushBack(f, c, w);
         r = pushFrontRc(r, c, w);
-        if (++valid < w) continue;
-        const Kmer canon = f < r ? f : r;
+        if (++valid >= w) words.push_back({f < r ? f : r, p + 1 - w, !(f < r) && !(f == r)});
+    }
+    if (in.ahead) for (int stage = 0; stage < 2; ++stage) for (const Word& x : words) in.ahead(x.canon, stage);
+    for (const Word& x : words) {
         uint32_t u = 0, up = 0;
         int strand = 0;
-        if (!in.lookup(canon, u, up, strand)) continue;
-        const int rp = p + 1 - w;
-        const bool fwd = (((f == canon) ? 0 : 1) ^ strand) == 0;
+        if (!in.lookup(x.canon, u, up, strand)) continue;
+        const int rp = x.at;
+        const bool fwd = ((x.turned ? 1 : 0) ^ strand) == 0;
         const int pos = fwd ? static_cast<int>(up) - rp : static_cast<int>(up) - (len - rp - w);
         size_t q = cl.size();
         while (q > 0 && !(cl[q - 1].u == u && cl[q - 1].fwd == fwd && cl[q - 1].pos == pos)) --q;
@@ -2314,7 +2320,7 @@ Tables collect(const Input& in, const std::vector<Site>& sites) {
             }
         }
     };
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 0; t < in.threads; ++t) pool.emplace_back(worker, t);
     for (auto& t : pool) t.join();
     Tables all;

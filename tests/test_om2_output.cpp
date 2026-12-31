@@ -109,7 +109,7 @@ Junction blank(uint32_t id) {
 }
 
 std::string counterLine(const SurfaceStats& s) {
-    char path[] = "/tmp/om2_counterXXXXXX";
+    testenv::Scratch path("om2_counter");
     const int fd = mkstemp(path);
     std::FILE* f = fdopen(fd, "w+");
     logSurfaceCounters(s, f);
@@ -356,7 +356,7 @@ void testRrnCase(const std::string& dir) {
                 if (g > e) {
                     ++part;
                     agp << names[i] << '\t' << e + 1 << '\t' << g << '\t' << part << "\tN\t" << g - e
-                        << "\tscaffold\tyes\talign_genus\n";
+                        << "\tscaffold\tyes\twithin_clone\n";
                 }
                 pos = g > e ? g : e;
             }
@@ -527,8 +527,9 @@ void testRrnCase(const std::string& dir) {
         const std::string agpText = slurp(dir + "/scaffolds.agp");
         check(agpText.find("\trepeat\tyes\talign_genus;map\n") != std::string::npos,
               "scaffolds.agp: an operon gap carries gap type repeat and evidence align_genus;map");
-        check(agpText.find("\tscaffold\tyes\tunspecified\n") != std::string::npos,
-              "scaffolds.agp: the unrecorded seam keeps `unspecified` (a model ran)");
+        const size_t kept = agpText.find("\twithin_clone\n");
+        check(kept != std::string::npos && agpText.find("\twithin_clone\n", kept + 1) == std::string::npos,
+              "scaffolds.agp: the unrecorded seam alone keeps what the writer of the gap said");
     }
 
     // ---- junctions.tsv ----

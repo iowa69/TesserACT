@@ -55,9 +55,10 @@ struct SelfQaResult {
     double spikeMedianCn = 0;
     uint64_t solidBin[kSqaBins] = {0, 0, 0, 0, 0, 0};
     uint64_t missBin[kSqaBins] = {0, 0, 0, 0, 0, 0};
-    uint64_t missingBpEst(int b) const { return missBin[b] * kSqaSample; }
+    uint64_t sample = kSqaSample;     // one word in so many was counted: more than kSqaSample where the memory did not hold them (SelfQa::keepSmall)
+    uint64_t missingBpEst(int b) const { return missBin[b] * sample; }
     uint64_t shortHi = 0;             // solid, >10x, held by short records or pieces alone: repeat copies, or a plasmid in crumbs
-    uint64_t shortOnlyBpEst() const { return shortHi * kSqaSample; }
+    uint64_t shortOnlyBpEst() const { return shortHi * sample; }
     bool alarm = false;
     std::vector<SqaContig> contigs;
     std::vector<std::pair<uint64_t, uint32_t>> missingHi;    // solid, absent, count/peak >= 3 (sorted)
@@ -69,16 +70,18 @@ struct SelfQaResult {
 
 class SelfQa {
 public:
+    // Before prepare(), for --meta: a table of 20 bytes a word at most, and of no more than `most` words (0: as many as come). ShardedCountTable::keepSmall.
+    void keepSmall(size_t most) { table_.keepSmall(most, kSqaSample); }
     // Records shorter than kSqaMinRecord are skipped (kqa -m 500). `spike` holds the spike-in
     // reference sequences (PhiX174 by default).
     void prepare(const std::vector<std::string>& records, const std::vector<std::string>& names,
-                 const std::vector<std::string>& spike);
+                 const std::vector<std::string>& spike, int threads = 1);
     // Sequence that contigs.fasta holds in records the check does not read: those under kSqaMinRecord (prepare() adds
     // them itself) and the short graph pieces behind the contigs. Their words are not missing; nothing else counts them.
     void alsoWritten(const std::vector<std::string>& pieces);
     ShardedCountTable& table() { return table_; }
-    // Everything after the read pass. `reads`/`readBases` come from the pass statistics.
-    SelfQaResult finish(uint64_t reads, uint64_t readBases) const;
+    // Everything after the read pass. `reads`/`readBases` come from the pass statistics. Not run (`ran` false) when the table was given up for lack of memory.
+    SelfQaResult finish(uint64_t reads, uint64_t readBases, int threads = 1) const;
 
 private:
     ShardedCountTable table_;

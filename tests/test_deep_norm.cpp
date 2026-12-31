@@ -141,7 +141,7 @@ bool untouched(const ts::SequenceStore& r, size_t i) {
 }
 
 void apply() {
-    char templ[] = "/tmp/tesseract-deep-norm-XXXXXX";
+    testenv::Scratch templ("tesseract-deep-norm");
     const char* tmp = mkdtemp(templ);
     check(tmp != nullptr, "temporary directory");
     const std::string dir = tmp;
@@ -413,7 +413,7 @@ Grouping twoPlasmids(double level, double rate, unsigned seed, double target = 2
         for (size_t x = 0; x < frag; ++x) f.push_back(g[i][(p + x) % g[i].size()]);
         return rng() & 1 ? rc(f) : f;
     };
-    char tmpl[] = "/tmp/deepgrp.XXXXXX";
+    testenv::Scratch tmpl("deepgrp");
     const std::string dir = mkdtemp(tmpl);
     {
         std::ofstream a(dir + "/1.fa"), b(dir + "/2.fa");

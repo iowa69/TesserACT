@@ -51,6 +51,7 @@ struct EmitConfig {
     bool spikein = false;           // TESSERACT_P2_SPIKEIN
     int circleLr = 0;               // TESSERACT_CIRCLE_LR: 0 off, 1 act, 2 audit (circle_lr.h)
     int ringProof = 0;              // TESSERACT_RING_PROOF: 0 off, 1 act, 2 log only
+    bool ringRoutes = false;        // TESSERACT_RING_PROOF_ROUTES: also asked of circles that the reads closed through several segments
     bool recordStage() const { return circ != CircMode::Off || spikein; }
     bool any() const { return libGuard || recordStage(); }
 };
@@ -195,6 +196,8 @@ struct RecordRow {
     size_t lenBefore = 0, lenAfter = 0;
     size_t trimBp = 0, insertBp = 0, kMinusOneTrim = 0;
     std::string edit;            // none | closed | trimmed_duplicate | kminus1_trim
+    int untied = 0;              // TESSERACT_RING_TIED: a place inside that no molecule ties while others leave and come (mosaic.h), 1-based; 0: none
+    double untiedOdds = 0;       // bits for two texts there
 };
 struct EditRow {
     size_t piece = 0;
@@ -244,6 +247,18 @@ RecordStageResult applyRecordStage(RecordStageIn& in);
 std::string dropCircular(const std::string& tag);
 // `_plas_<n>...` without the group number; any other tag as it is.
 std::string dropGroup(const std::string& tag);
+
+// TESSERACT_PLASMID_BY_CIRCLE (1 with --meta): what the files call a contig that the depth of the sample made a plasmid. In a mixture a
+// contig that is deeper than most belongs to a more frequent organism, far more often than to a plasmid. So only a proven circle keeps the
+// name, without the number of a group; every other one is called unknown. A circle that was not called plasmid is not renamed: it may
+// be a phage. Only the names that are written change. Whatever asks inside whether a contig was called plasmid still finds the old answer.
+bool plasmidByCircle();
+std::string writtenTag(const std::string& tag);      // the same tag when the switch is 0
+
+// All names of the records at once, before the first file is written. The renamed records join those of unknown origin in the order of the file.
+struct PlasmidNames { size_t circles = 0, renamed = 0; };        // contigs
+PlasmidNames nameByCircle(std::vector<EmitPiece>& pieces, std::vector<std::string>& scaffoldTags, std::vector<std::string>& scaffoldNames,
+                          std::vector<size_t>& blocks, std::vector<GfaPath>& paths);
 
 // TESSERACT_RING_PROOF: is the length of the circle proven? The pairs across the join have shown that the end is followed by the
 // start (circle_lr.h). They cannot show how often the molecule goes round a loop on the way when one turn fits into the reach of a

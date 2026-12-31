@@ -18,6 +18,7 @@
 #include <vector>
 #include <unistd.h>
 
+#include "rule_count.h"
 #include "steady_draws.h"
 #include "circle_lr.h"
 #include "p2_emit.h"
@@ -124,7 +125,7 @@ void testReadModel() {
 Background backgroundOf(size_t sites, double depth, double rate) {
     std::vector<std::vector<double>> l;
     draws::poisson_distribution<int> thr(depth), ex(depth * rate);
-    for (size_t i = 0; i < sites; ++i) l.push_back(exitLikelihood(thr(rng), ex(rng)));
+    for (size_t i = 0; i < sites; ++i) { const int out = ex(rng); l.push_back(exitLikelihood(thr(rng), out)); }
     return fitBackground(l);
 }
 
@@ -452,7 +453,7 @@ bool circular(const Outcome& o) { return o.tag.find("_circular") != std::string:
 void testStage() {
     // a chromosome with homopolymers of 6 to 14, so that the slip rates can be learnt
     std::string chr;
-    for (int i = 0; i < 260; ++i) chr += dna(440 + rng() % 40) + std::string(6 + rng() % 9, "ACGT"[rng() % 4]);
+    for (int i = 0; i < 260; ++i) { const char c = "ACGT"[rng() % 4]; const std::string same(6 + rng() % 9, c); chr += dna(440 + rng() % 40) + same; }
     size_t gained = 0, thinRight = 0;
     for (const size_t run : {size_t(9), size_t(12), size_t(14)}) {
         std::string P = dna(K1), Q = dna(K1);
@@ -580,7 +581,8 @@ void testStage() {
             Net n;
             const uint32_t a = n.add(rec, 24);
             n.link(a, a);
-            const auto reads = simulate({{chr, false, 40}, {dna(20000) + u + u + dna(20000), false, 12}});
+            const std::string right = dna(20000), left = dna(20000);
+            const auto reads = simulate({{chr, false, 40}, {left + u + u + right, false, 12}});
             const Outcome o = stage({chr}, rec, n, a, reads, 1);
             wrong += circular(o);
             if (circular(o)) std::printf("      %s\n", o.lr.c_str());
@@ -599,6 +601,53 @@ void testStage() {
     }
 }
 
+// TESSERACT_RING_PROOF_ROUTES: a circle with a tandem unit inside, written with one turn where the sample has two. When the ends are closed by
+// one segment the ring proof sees the unit; closed through two bubbles the circle is one that only the reads chose, and was never asked.
+std::string ringTag(const std::string& chr, bool bubbles, bool tandem, bool routes) {
+    const std::string U = dna(90), b1 = dna(1500), b2 = dna(1400), x1 = dna(17), mid = dna(34), x2 = dna(17), turn = U.substr(0, K1);
+    auto other = [](std::string s) { s[8] = s[8] == 'A' ? 'C' : 'A'; return s; };
+    const std::string truth = b1 + U + (tandem ? U : "") + turn + b2 + x1 + mid + x2, rec = b1 + U + turn + b2;
+    const auto reads = simulate({{chr, false, 40}, {truth, true, 200}});
+    Net n;
+    const uint32_t a = n.add(b1 + turn, 200), r = n.add(U + turn, tandem ? 400 : 200), b = n.add(turn + b2, 200);
+    n.link(a, r);
+    if (tandem) n.link(r, r);
+    n.link(r, b);
+    const std::string out = b2.substr(b2.size() - K1), in0 = b1.substr(0, K1);
+    if (bubbles) {
+        const std::string m0 = mid.substr(0, K1), m1 = mid.substr(mid.size() - K1);
+        const uint32_t c = n.add(out + x1 + m0, 180), d = n.add(out + other(x1) + m0, 20), m = n.add(mid, 200), e = n.add(m1 + x2 + in0, 180), f = n.add(m1 + other(x2) + in0, 20);
+        n.link(b, c); n.link(b, d); n.link(c, m); n.link(d, m); n.link(m, e); n.link(m, f); n.link(e, a); n.link(f, a);
+    } else {
+        const uint32_t v = n.add(out + x1 + mid + x2 + in0, 200);
+        n.link(b, v); n.link(v, a);
+    }
+    std::vector<std::string> scaf = {chr, rec}, tags = {"_chr", "_plas_circular"};
+    std::vector<double> cov = {40, 200};
+    std::vector<ts::EmitPiece> pieces = ts::splitAtGaps(scaf, tags, cov);
+    std::vector<ts::GfaPath> paths(2);
+    paths[1].oriented = {fwd(a), fwd(r), fwd(b)};
+    paths[1].gaps = {0, 0, 0};
+    ts::p2::RecordStageIn in;
+    in.cfg.circ = ts::p2::CircMode::Verify;
+    in.cfg.circleLr = in.cfg.ringProof = 1;
+    in.cfg.ringRoutes = routes;
+    in.pieces = &pieces; in.scaffolds = &scaf; in.scaffoldTags = &tags; in.scaffoldPaths = &paths;
+    in.graph = &n.g; in.reads = &reads; in.ladder = {21, K}; in.threads = 4;
+    auto res = ts::p2::applyRecordStage(in);
+    ts::p2::takeBackCircles(pieces, tags, res, true);
+    return pieces.back().tag;
+}
+void testRingRoutes() {
+    std::string chr;
+    for (int i = 0; i < 130; ++i) { const char c = "ACGT"[rng() % 4]; const std::string same(6 + rng() % 9, c); chr += dna(440 + rng() % 40) + same; }
+    check(ringTag(chr, false, true, false) == "_plas", "ring proof: a tandem unit in a circle closed by one segment takes the claim back");
+    check(ringTag(chr, true, true, false) == "_plas_circular", "ring proof: closed through two bubbles it is not asked without the switch");
+    check(ringTag(chr, true, true, true) == "_plas", "ring proof: with the switch it is, and the claim goes");
+    check(ts::fired::count(ts::fired::RingProofRoutes) == 1, "ring proof: the log names that circle");
+    check(ringTag(chr, true, false, true) == "_plas_circular", "ring proof: with the switch a circle without a unit keeps its name");
+}
+
 }  // namespace
 
 int main() {
@@ -609,6 +658,7 @@ int main() {
     testAllele();
     testRoutes();
     testStage();
+    testRingRoutes();
     std::printf("test_circle_lr: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

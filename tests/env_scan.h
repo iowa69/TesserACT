@@ -72,12 +72,12 @@ inline int lineOf(const std::string& s, size_t pos) {
 
 inline bool isIdent(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
 
-// Violations found in the sources directly under `dir`, one line each.
+// Violations found in the sources under `dir` and its folders, one line each.
 inline std::vector<std::string> scan(const std::filesystem::path& dir, bool strict) {
     std::vector<std::string> v;
     std::vector<std::filesystem::path> files;
     if (std::filesystem::is_directory(dir)) {
-        for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        for (const auto& e : std::filesystem::recursive_directory_iterator(dir)) {
             const std::string ext = e.path().extension().string();
             if (ext == ".cpp" || ext == ".h") files.push_back(e.path());
         }

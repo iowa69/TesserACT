@@ -57,6 +57,8 @@ struct ErrorModel {
 };
 // Index of a base into the model. A base without a quality counts as quality 1; a library without any is not judged.
 int errorKey(int quality, double around, int letter);
+// The keys of all letters of a read as sequenced.
+void errorKeys(const SequenceStore& reads, size_t read, std::vector<int>& keys);
 
 struct Evidence {
     uint32_t agree = 0;       // molecules that cross W and match both sides

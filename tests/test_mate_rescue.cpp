@@ -55,7 +55,7 @@ size_t kmers(const ts::SequenceStore& reads, size_t r, int k) {
 
 int main() {
     testenv::clearTesseractEnv();  // first: flags are cached in statics on first use
-    char templ[] = "/tmp/tesseract-mate-rescue-XXXXXX";
+    testenv::Scratch templ("tesseract-mate-rescue");
     const char* tmp = mkdtemp(templ);
     check(tmp != nullptr, "temporary directory"); directory = tmp;
     const std::string fragment = randomSeq(400);

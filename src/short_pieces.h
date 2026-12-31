@@ -7,17 +7,49 @@
 //
 // A piece is written when it shows kWord new words in a row: that is one base, or more, that is new. Fewer are
 // only the seam between two records. Longest first; what a written piece shows is not new any more.
+//
+// TESSERACT_LONE_PIECES=1 adds the records that one molecule made from end to end (thin_places.h, `alone`). Among the contigs
+// they are left out: in the sample of one organism a foreign read or an adapter looks the same. In a sample of many organisms a foreign
+// read is a thin organism, and a genome or plasmid read once has nothing else. Pieces below two word lengths are written whoever
+// shows them, so between those and the first record of two molecules the letters of whole fragments were missing. They stand
+// behind the contigs like the others, in small letters, and only where the user wants to see letters that one read shows
+// (--uncertain-letters). No contig, scaffold or join changes.
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
+
+#include "memory_plan.h"
+#include "p2_kmer.h"
+#include "second_layer_parallel.h"
 #include "steady_sort.h"
 
 namespace ts { namespace shortpieces {
 
 constexpr int kWord = 31;
+
+struct Lone {                              // the records that one molecule made
+    std::vector<std::string> text;
+    std::vector<double> depth;
+    void add(std::string record, double d) {
+        if (record.empty()) return;
+        known.insert(record);
+        text.push_back(std::move(record));
+        depth.push_back(d);
+    }
+    bool holds(const std::string& record) const { return known.count(record) != 0; }
+private:
+    std::unordered_set<std::string> known;
+};
+
+inline std::string small(std::string s) {  // as one read shows it; N stays N
+    for (char& c : s) if (c == 'A' || c == 'C' || c == 'G' || c == 'T') c = static_cast<char>(c | 32);
+    return s;
+}
 
 // Calls f(word) for every word of kWord bases, the same for both strands; a letter other than ACGT breaks the row
 // and calls none(). Lower case counts as the base.
@@ -41,18 +73,19 @@ void eachWord(const std::string& s, F f, G none) {
     }
 }
 
+// The most words that these texts have, and what a table of them takes that expects as many (FixedCountTable::expect).
+inline size_t wordsIn(const std::vector<std::string>& texts) {
+    size_t n = 0;
+    for (const std::string& s : texts) if (s.size() >= static_cast<size_t>(kWord)) n += s.size() + 1 - static_cast<size_t>(kWord);
+    return n;
+}
+constexpr double kWordBytes = 18;
+
 // The pieces to write, longest first. `skip` (may be empty) marks pieces that a record already walks through:
 // where such a record differs from the graph, it was corrected on purpose.
 inline std::vector<size_t> missing(const std::vector<std::string>& records, const std::vector<std::string>& pieces,
-                                   const std::vector<char>& skip) {
-    std::vector<uint64_t> have;
-    size_t total = 0;
-    for (const std::string& s : records) total += s.size();
-    have.reserve(total);
+                                   const std::vector<char>& skip, int threads = 1) {
     const auto nothing = [] {};
-    for (const std::string& s : records) eachWord(s, [&](uint64_t w) { have.push_back(w); }, nothing);
-    ::steady::sort(have.begin(), have.end());
-    have.erase(std::unique(have.begin(), have.end()), have.end());
     std::vector<size_t> order;
     for (size_t i = 0; i < pieces.size(); ++i) if (i >= skip.size() || !skip[i]) order.push_back(i);
     ::steady::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
@@ -60,22 +93,25 @@ inline std::vector<size_t> missing(const std::vector<std::string>& records, cons
         if (pieces[x] != pieces[y]) return pieces[x] < pieces[y];
         return x < y;
     });
-    std::vector<uint64_t> added;                              // sorted; the words of the pieces written so far
+    // Only the words of the pieces are ever looked up: a count above 0 says that a record, or a piece written so far, shows the word.
+    static_assert(kWord == p2::kK, "the table holds words of another length");
+    p2::FixedCountTable shown;
+    if (memplan::lean()) {
+        shown.expect(wordsIn(pieces));
+        secondlayer::parallel(order.size(), threads, [&](size_t j) { eachWord(pieces[order[j]], [&](uint64_t w) { shown.addKey(w); }, nothing); });
+    } else for (const size_t i : order) eachWord(pieces[i], [&](uint64_t w) { shown.addKey(w); }, nothing);
+    shown.freeze(true, threads);
+    secondlayer::parallel(records.size(), threads, [&](size_t r) { eachWord(records[r], [&](uint64_t w) { shown.hit(w); }, nothing); });
     std::vector<size_t> out;
     for (const size_t i : order) {
         int run = 0, best = 0;
-        std::vector<uint64_t> own;
         eachWord(pieces[i], [&](uint64_t w) {
-            const bool known = std::binary_search(have.begin(), have.end(), w) || std::binary_search(added.begin(), added.end(), w);
-            run = known ? 0 : run + 1;
+            run = shown.count(w) ? 0 : run + 1;
             best = std::max(best, run);
-            own.push_back(w);
         }, [&] { run = 0; });
         if (best < kWord) continue;
         out.push_back(i);
-        added.insert(added.end(), own.begin(), own.end());
-        ::steady::sort(added.begin(), added.end());
-        added.erase(std::unique(added.begin(), added.end()), added.end());
+        eachWord(pieces[i], [&](uint64_t w) { shown.hitSerial(w); }, nothing);
     }
     return out;
 }

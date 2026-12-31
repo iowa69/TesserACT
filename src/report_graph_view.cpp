@@ -206,10 +206,14 @@ std::vector<Walk> placeBySequence(const Graph& g, const std::vector<std::string>
 }
 
 // What is left: a contig that is the smaller part of a segment, for it was opened there or ends there. It gets the segment that holds most of the
-// words taken from it, if that is more than half of them.
+// words taken from it, if that is more than half of them. A contig that was joined from parts of several segments has no such one: it gets the
+// segments that hold more than half of its words together, each of them at least an eighth of the words that the others do not hold.
 void placeInside(const Graph& g, const std::vector<std::string>& seqs, const std::vector<std::size_t>& which, std::vector<Walk>& walks) {
-    constexpr std::size_t kPerContig = 48;
-    std::vector<std::pair<std::uint64_t, std::uint32_t>> index;   // word -> walk
+    constexpr std::size_t kPerContig = 48, kParts = 8;
+    static_assert(kPerContig <= 64, "a word of a contig is one bit");
+    struct Part { std::uint64_t held; std::size_t segment; };
+    const auto count = [](std::uint64_t held) { return static_cast<std::uint32_t>(__builtin_popcountll(held)); };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> index;   // word -> walk and which of its words
     std::vector<std::uint32_t> taken(walks.size(), 0);
     for (std::size_t i = 0; i < walks.size(); ++i) {
         const std::string& s = seqs[which[i]];
@@ -220,28 +224,53 @@ void placeInside(const Graph& g, const std::vector<std::string>& seqs, const std
         ::steady::sort(mine.begin(), mine.end());
         mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
         taken[i] = static_cast<std::uint32_t>(mine.size());
-        for (const std::uint64_t w : mine) index.emplace_back(w, static_cast<std::uint32_t>(i));
+        for (std::size_t j = 0; j < mine.size(); ++j) index.emplace_back(mine[j], static_cast<std::uint64_t>(i) << 6 | j);
     }
     if (index.empty()) return;
     ::steady::sort(index.begin(), index.end());
-    std::vector<std::uint32_t> best(walks.size(), 0), found(walks.size(), 0);
-    std::vector<std::size_t> in(walks.size(), 0), last(index.size(), g.segs.size());   // last: the segment that showed this word before
+    std::vector<std::uint32_t> best(walks.size(), 0);
+    std::vector<std::uint64_t> found(walks.size(), 0);
+    std::vector<std::size_t> in(walks.size(), 0);
+    std::unordered_map<std::uint32_t, std::vector<Part>> parts;   // only of contigs that no segment holds so far
     for (std::size_t s = 0; s < g.segs.size(); ++s) {
         std::vector<std::uint32_t> hit;
         words(g.segs[s].seq, false, [&](std::uint64_t w) {
-            for (auto it = std::lower_bound(index.begin(), index.end(), std::make_pair(w, std::uint32_t(0))); it != index.end() && it->first == w; ++it) {
-                std::size_t& seen = last[static_cast<std::size_t>(it - index.begin())];
-                if (seen == s) continue;
-                seen = s;
-                if (!found[it->second]++) hit.push_back(it->second);
+            for (auto it = std::lower_bound(index.begin(), index.end(), std::make_pair(w, std::uint64_t(0))); it != index.end() && it->first == w; ++it) {
+                const std::uint32_t i = static_cast<std::uint32_t>(it->second >> 6);
+                if (!found[i]) hit.push_back(i);
+                found[i] |= std::uint64_t(1) << (it->second & 63);
             }
         });
         for (const std::uint32_t i : hit) {
-            if (found[i] > best[i]) { best[i] = found[i]; in[i] = s; }
+            const std::uint64_t held = found[i];
             found[i] = 0;
+            if (count(held) > best[i]) { best[i] = count(held); in[i] = s; }
+            if (2 * best[i] > taken[i]) { parts.erase(i); continue; }
+            // A copy of what another segment holds says nothing new; of the others the largest are kept.
+            std::vector<Part>& p = parts[i];
+            if (std::any_of(p.begin(), p.end(), [&](const Part& x) { return (held & ~x.held) == 0; })) continue;
+            p.erase(std::remove_if(p.begin(), p.end(), [&](const Part& x) { return (x.held & ~held) == 0; }), p.end());
+            p.push_back({held, s});
+            if (p.size() > kParts) p.erase(std::min_element(p.begin(), p.end(), [&](const Part& x, const Part& y) { return count(x.held) < count(y.held); }));
         }
     }
-    for (std::size_t i = 0; i < walks.size(); ++i) if (2 * best[i] > taken[i]) walks[i].segs.push_back(in[i]);
+    for (std::size_t i = 0; i < walks.size(); ++i) {
+        if (2 * best[i] > taken[i]) { walks[i].segs.push_back(in[i]); continue; }
+        const auto of = parts.find(static_cast<std::uint32_t>(i));
+        if (of == parts.end()) continue;
+        std::vector<std::size_t> segs;
+        std::uint64_t held = 0;
+        for (;;) {
+            const auto next = std::max_element(of->second.begin(), of->second.end(), [&](const Part& x, const Part& y) { return count(x.held & ~held) < count(y.held & ~held); });
+            const std::uint32_t more = count(next->held & ~held);
+            if (more == 0 || 8 * more < taken[i]) break;
+            held |= next->held;
+            segs.push_back(next->segment);
+        }
+        if (2 * count(held) <= taken[i]) continue;
+        ::steady::sort(segs.begin(), segs.end());
+        walks[i].segs = std::move(segs);
+    }
 }
 
 std::string text(const std::string& s) {   // a JSON string

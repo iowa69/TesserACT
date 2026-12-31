@@ -72,7 +72,7 @@ Data makeData() {
     std::mt19937 rng(7);
     auto dna = [&](size_t n) { std::string s(n, 'A'); for (char& c : s) c = "ACGT"[rng() % 4]; return s; };
     const std::string rep = dna(700);
-    const std::string g = dna(14000) + rep + dna(14000) + rep + dna(14000);
+    const std::string third = dna(14000), second = dna(14000), g = dna(14000) + rep + second + rep + third;
     Data d;
     d.dir = (fs::temp_directory_path() / ("v3emit-e2e-" + std::to_string(getpid()))).string();
     fs::create_directories(d.dir);
@@ -226,7 +226,7 @@ int main() {
             if (b != next[o] + 1) ++bad;
             next[o] = e;
             const std::string region = s.substr(b - 1, e - b + 1);
-            if (t == "N") {
+            if (t == "N" || t == "U") {
                 ++nRows;
                 if (line.find("align_genus") != std::string::npos) ++alignGenus;
                 if (region.find_first_not_of("Nn") != std::string::npos) ++bad;

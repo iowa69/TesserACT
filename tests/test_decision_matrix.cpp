@@ -1091,7 +1091,7 @@ int main(int argc, char** argv) {
         return o ? 0 : 1;
     }
     testenv::clearTesseractEnv();
-    char tmpl[] = "/tmp/dm_test_XXXXXX";
+    testenv::Scratch tmpl("dm_test");
     const char* made = mkdtemp(tmpl);
     if (!made) { std::printf("mkdtemp failed\n"); return 1; }
     const fs::path dir = made;

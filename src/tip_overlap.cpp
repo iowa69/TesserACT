@@ -1,5 +1,6 @@
 // OV: overlapping dead ends that disagree; see tip_overlap.h. Default OFF (TESSERACT_TIP_OVERLAP).
 #include "tip_overlap.h"
+#include "word_tables.h"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +12,6 @@
 #include <string>
 #include <thread>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,6 +22,7 @@
 #include "tandem_cert.h"
 #include "util.h"
 #include "steady_sort.h"
+#include "worker_pool.h"
 
 namespace ts {
 namespace tipov {
@@ -445,47 +446,73 @@ bool pinsDistance(const std::string& read, const std::vector<double>& err, int f
     return true;
 }
 
-double distanceOdds(const std::vector<int64_t>& sums, int gap, const std::vector<uint32_t>& lengths, int lowest, int& best) {
-    best = gap;
+namespace {
+constexpr int kLengthBin = 16;   // as in longerOdds()
+}
+
+PairDistances::PairDistances(const std::vector<uint32_t>& lengths, int lowest) : lowest_(lowest) {
     double total = 0;
     size_t longest = 0;
     for (size_t f = 0; f < lengths.size(); ++f) { total += lengths[f]; if (lengths[f]) longest = f; }
-    if (sums.empty() || total < kMinControls) return 0;
-    // Bins of 16 bases as in longerOdds(); one pair in a hundred may be no fragment of this place.
-    constexpr int kBin = 16;
-    const int reach = static_cast<int>(longest) * 2 + kBin;
-    std::vector<double> h(static_cast<size_t>(reach / kBin) + 1, 0.5);
-    double mass = 0.5 * static_cast<double>(h.size());
-    for (size_t f = 0; f <= longest; ++f) { h[f / kBin] += lengths[f]; mass += lengths[f]; }
-    for (double& x : h) x = 0.99 * x / mass + 0.01 / static_cast<double>(h.size());
+    known_ = !(total < kMinControls);
+    if (!known_) return;
+    // One pair in a hundred may be no fragment of this place.
+    reach_ = static_cast<int>(longest) * 2 + kLengthBin;
+    share_.assign(static_cast<size_t>(reach_ / kLengthBin) + 1, 0.5);
+    double mass = 0.5 * static_cast<double>(share_.size());
+    for (size_t f = 0; f <= longest; ++f) { share_[f / kLengthBin] += lengths[f]; mass += lengths[f]; }
+    for (double& x : share_) x = 0.99 * x / mass + 0.01 / static_cast<double>(share_.size());
+    for (const double x : share_) logShare_.push_back(std::log(x));
+    logNone_ = std::log(0.01 / static_cast<double>(share_.size()));
+    rooms_.resize(static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(share_.size()) * kLengthBin - lowest_)));
+}
+
+double PairDistances::roomAt(int64_t taken) const {
+    double z = 0;   // from the first bin whose middle lies beyond `taken`: the ones before it add nothing
+    for (size_t b = taken < kLengthBin / 2 ? 0 : static_cast<size_t>((taken + kLengthBin / 2) / kLengthBin); b < share_.size(); ++b)
+        z += share_[b] * ((static_cast<double>(b) + 0.5) * kLengthBin - static_cast<double>(taken));
+    return z;
+}
+
+PairDistances::Room PairDistances::room(int64_t taken) {
+    const int64_t at = taken - lowest_;
+    if (at >= static_cast<int64_t>(rooms_.size())) return {0.0, -std::numeric_limits<double>::infinity()};
+    if (at < 0) { const double z = roomAt(taken); return {z, std::log(z)}; }
+    Room& r = rooms_[static_cast<size_t>(at)];
+    if (r.bases < 0) { r.bases = roomAt(taken); r.log = std::log(r.bases); }
+    return r;
+}
+
+double PairDistances::odds(const std::vector<int64_t>& sums, int gap, int& best) {
+    best = gap;
+    if (sums.empty() || !known_) return 0;
     const int64_t least = *std::min_element(sums.begin(), sums.end());
-    // `room`: the smallest sum a pair can have here. The reads may be thin next to the tips, so both the
+    // `taken`: the smallest sum a pair can have here. The reads may be thin next to the tips, so both the
     // smallest possible and the smallest seen are tried, and the kinder one to `gap` counts.
     double kindest = std::numeric_limits<double>::infinity();
-    for (const int64_t room : {std::min<int64_t>(least, 2 * kA), least}) {
-        auto places = [&](int g) {
-            double z = 0;
-            for (size_t b = 0; b < h.size(); ++b) z += h[b] * std::max(0.0, (static_cast<double>(b) + 0.5) * kBin - g - static_cast<double>(room));
-            return z;
-        };
+    for (const int64_t taken : {std::min<int64_t>(least, 2 * kA), least}) {
         // A distance hardly any pair could span is no better account of the pairs seen: at most a hundredfold.
-        const double floor = 0.01 * places(lowest);
+        const double floor = 0.01 * room(lowest_ + taken).bases, logFloor = std::log(floor);
         auto fit = [&](int g) {
-            const double z = std::max(floor, places(g));
+            const Room z = room(g + taken);
             double l = 0;
             for (const int64_t s : sums) {
                 const int64_t f = s + g;
-                l += std::log(f > 0 && f / kBin < static_cast<int64_t>(h.size()) ? h[static_cast<size_t>(f / kBin)] : 0.01 / static_cast<double>(h.size()));
+                l += f > 0 && f / kLengthBin < static_cast<int64_t>(share_.size()) ? logShare_[static_cast<size_t>(f / kLengthBin)] : logNone_;
             }
-            return z > 0 ? l - static_cast<double>(sums.size()) * std::log(z) : -std::numeric_limits<double>::infinity();
+            return std::max(floor, z.bases) > 0 ? l - static_cast<double>(sums.size()) * (floor < z.bases ? z.log : logFloor) : -std::numeric_limits<double>::infinity();
         };
         const double own = fit(gap);
         double top = own;
         int at = gap;
-        for (int g = lowest; g < reach; g += kBin / 2) { const double l = fit(g); if (l > top) { top = l; at = g; } }
+        for (int g = lowest_; g < reach_; g += kLengthBin / 2) { const double l = fit(g); if (l > top) { top = l; at = g; } }
         if (top - own < kindest) { kindest = top - own; best = at; }
     }
     return kindest;
+}
+
+double distanceOdds(const std::vector<int64_t>& sums, int gap, const std::vector<uint32_t>& lengths, int lowest, int& best) {
+    return PairDistances(lengths, lowest).odds(sums, gap, best);
 }
 
 namespace {
@@ -818,12 +845,13 @@ bool leavesTip(const std::string& tip, bool atEnd, const std::string& other, lon
 // like true ones. A copy near a facing dead end is a pair to judge and counts as neither. A word of
 // kMinOverlap / 3 bases finds them all: that many differences leave one such stretch without any.
 struct TipCopies { size_t whole = 0, broken = 0; };
-TipCopies copiedTips(const UnitigGraph& g) {
+TipCopies copiedTips(const UnitigGraph& g, int threads) {
     constexpr int kWord = kMinOverlap / 3;
     constexpr uint64_t kMask = (uint64_t{1} << (2 * kWord)) - 1;
     struct Tip { uint32_t u; uint8_t e; std::string s; };   // s: the last bases as the unitig's forward strand has them
     std::vector<Tip> tips;
-    std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, int>>> at;   // word -> tip * 2 + strand, offset
+    using Places = ValuesOf<uint64_t, std::pair<uint32_t, int>>;   // word -> tip * 2 + strand, offset
+    std::vector<Places::Item> given;
     auto words = [&](const std::string& s, auto&& fn) {
         uint64_t w = 0;
         int n = 0;
@@ -845,40 +873,40 @@ TipCopies copiedTips(const UnitigGraph& g) {
             spelled.push_back(reverseComplement(tips.back().s));
             for (uint32_t w = 0; w < 2; ++w) {
                 const uint32_t id = static_cast<uint32_t>(tips.size() - 1) * 2 + w;
-                words(spelled[id], [&](uint64_t key, int p) { at[key].push_back({id, p}); });
+                words(spelled[id], [&](uint64_t key, int p) { given.push_back({key, {id, p}}); });
             }
         }
     }
-    std::vector<uint8_t> found(tips.size(), 0);
+    const Places at(given, threads);
+    std::vector<Places::Item>().swap(given);
+    std::vector<std::atomic<uint8_t>> found(tips.size());
+    for (auto& f : found) f = 0;
     const int bar = allowedDiff(kMinOverlap);
-    for (uint32_t u = 0; u < g.nodes.size() && !tips.empty(); ++u) {
+    if (!at.empty()) eachUnitig(g, threads, [&](uint32_t u) {
         const Unitig& U = g.nodes[u];
-        if (U.deleted) continue;
         const long n = static_cast<long>(U.seq.size());
         words(U.seq, [&](uint64_t key, int p) {
-            const auto it = at.find(key);
-            if (it == at.end()) return;
-            for (const auto& h : it->second) {
+            at.each(key, [&](const std::pair<uint32_t, int>& h) {
                 const size_t t = h.first / 2;
                 const long from = static_cast<long>(p) - h.second;
-                if ((found[t] & 2) || from < 0 || from + kMinOverlap > n) continue;
-                if (u == tips[t].u && (h.first & 1) == 0 && from == (tips[t].e ? n - kMinOverlap : 0)) continue;   // itself
+                if ((found[t] & 2) || from < 0 || from + kMinOverlap > n) return;
+                if (u == tips[t].u && (h.first & 1) == 0 && from == (tips[t].e ? n - kMinOverlap : 0)) return;   // itself
                 const long near = 2L * (g.k() - 1);
                 const bool first = U.ends[0].empty() && from < near, second = U.ends[1].empty() && from + kMinOverlap > n - near;
                 const bool outward = tips[t].e != (h.first & 1);   // the copy leads out of U at its second end
                 if (first || second) {
-                    if (first == second || second != outward) continue;               // it faces the tip
-                    if (u == tips[t].u && (h.first & 1) == 0) continue;               // an array at the tip itself
+                    if (first == second || second != outward) return;                 // it faces the tip
+                    if (u == tips[t].u && (h.first & 1) == 0) return;                 // an array at the tip itself
                 }
                 int diff = 0;
                 for (int x = 0; x < kMinOverlap && diff <= bar; ++x)
                     diff += spelled[h.first][static_cast<size_t>(x)] != U.seq[static_cast<size_t>(from + x)];
                 if (diff <= bar && leavesTip(g.nodes[tips[t].u].seq, tips[t].e != 0, U.seq, from, (h.first & 1) != 0)) found[t] |= first || second ? 2 : 1;
-            }
+            });
         });
-    }
+    });
     TipCopies out;
-    for (uint8_t f : found) { out.broken += (f & 2) != 0; out.whole += f == 1; }
+    for (const uint8_t f : found) { out.broken += (f & 2) != 0; out.whole += f == 1; }
     return out;
 }
 
@@ -887,18 +915,36 @@ TipCopies copiedTips(const UnitigGraph& g) {
 // Returns what the graph itself holds of repeats: the share of its words seen more than once in a
 // unitig, and the tandem arrays with a period of kMinOverlap..maxL.
 struct RepeatContent { double share = 0; size_t tandems = 0; };
-RepeatContent addDecoys(const UnitigGraph& g, int W, int maxL, std::vector<Layout>& layouts) {
+RepeatContent addDecoys(const UnitigGraph& g, int W, int maxL, int threads, std::vector<Layout>& layouts) {
     RepeatContent content;
     size_t repeated = 0;
     std::set<std::tuple<uint32_t, long, long>> arrays;   // unitig, period, stretch of it
     struct Word { uint64_t key; uint32_t u, pos; bool fwd; };
-    std::vector<Word> words;
-    for (uint32_t u = 0; u < g.nodes.size(); ++u)
-        if (!g.nodes[u].deleted)
-            forEachWord(g.nodes[u].seq, [&](uint64_t key, bool fwd, size_t p) {
-                if ((mix64(key) & 3) == 0) words.push_back({key, u, static_cast<uint32_t>(p), fwd});   // one in four: a repeat of 60 bases holds 30
-            });
-    ::steady::sort(words.begin(), words.end(), [](const Word& a, const Word& b) { return std::tie(a.key, a.u, a.pos) < std::tie(b.key, b.u, b.pos); });
+    // One word in four (a repeat of 60 bases holds 30), sorted; words with the same first three bases together, so that each such part is
+    // sorted by itself.
+    constexpr size_t kParts = 64;
+    const std::vector<size_t> group = unitigGroups(g, threads);
+    const size_t groups = group.size() - 1;
+    auto each = [&](size_t q, auto&& give) {
+        for (size_t u = group[q]; u < group[q + 1]; ++u)
+            if (!g.nodes[u].deleted)
+                forEachWord(g.nodes[u].seq, [&](uint64_t key, bool fwd, size_t p) {
+                    if ((mix64(key) & 3) == 0) give(Word{key, static_cast<uint32_t>(u), static_cast<uint32_t>(p), fwd});
+                });
+    };
+    std::vector<std::array<size_t, kParts>> at(groups, std::array<size_t, kParts>{});
+    shareOut(groups, threads, [&](size_t q) { each(q, [&](const Word& w) { ++at[q][w.key >> (2 * kA - 6)]; }); });
+    std::vector<size_t> part(kParts + 1, 0);
+    for (size_t b = 0, sum = 0; b < kParts; ++b) {
+        for (size_t q = 0; q < groups; ++q) { const size_t n = at[q][b]; at[q][b] = sum; sum += n; }
+        part[b + 1] = sum;
+    }
+    std::vector<Word> words(part[kParts]);
+    shareOut(groups, threads, [&](size_t q) { each(q, [&](const Word& w) { words[at[q][w.key >> (2 * kA - 6)]++] = w; }); });
+    shareOut(kParts, threads, [&](size_t b) {
+        ::steady::sort(words.begin() + static_cast<long>(part[b]), words.begin() + static_cast<long>(part[b + 1]),
+                       [](const Word& x, const Word& y) { return std::tie(x.key, x.u, x.pos) < std::tie(y.key, y.u, y.pos); });
+    });
     std::map<std::tuple<uint32_t, uint32_t, bool, long>, std::vector<std::pair<long, long>>> tried;   // stretches seen on each diagonal
     size_t made = 0;
     for (size_t i = 0; i < words.size();) {
@@ -972,7 +1018,7 @@ RepeatContent addDecoys(const UnitigGraph& g, int W, int maxL, std::vector<Layou
 
 }  // namespace
 
-std::vector<Candidate> findCandidates(const UnitigGraph& g, int maxOverlap) {
+std::vector<Candidate> findCandidates(const UnitigGraph& g, int maxOverlap, int threads) {
     std::vector<Candidate> out;
     const int K = g.k();
     if (K < 2) return out;
@@ -996,39 +1042,41 @@ std::vector<Candidate> findCandidates(const UnitigGraph& g, int maxOverlap) {
     if (ends.size() < 2) return out;
 
     // Seeds of every head (the sequence a traversal entering the end reads first).
-    std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> seeds;
+    using Seeds = ValuesOf<uint32_t, std::pair<uint32_t, uint32_t>>;
+    std::vector<Seeds::Item> given;
+    given.reserve(ends.size() * Lmax);
     for (uint32_t j = 0; j < ends.size(); ++j) {
         const std::string& h = ends[j].head;
         for (size_t p = 0; p + kSeed <= h.size(); ++p) {
             uint32_t code;
-            if (seedCode(h, p, code)) seeds[code].push_back({j, static_cast<uint32_t>(p)});
+            if (seedCode(h, p, code)) given.push_back({code, {j, static_cast<uint32_t>(p)}});
         }
     }
+    const Seeds seeds(given, threads);
+    std::vector<Seeds::Item>().swap(given);
     // Every (partner, overlap) within the bar, exact overlaps included: they are partners too.
     struct Hit { int overlap; int diff; };
     std::vector<std::map<uint32_t, std::vector<Hit>>> partners(ends.size());
-    for (uint32_t i = 0; i < ends.size(); ++i) {
+    shareOut(ends.size(), threads, [&](size_t i) {
         const std::string& t = ends[i].tail;
         std::set<std::pair<uint32_t, int>> tried;
         for (size_t q = 0; q + kSeed <= t.size(); ++q) {
             uint32_t code;
             if (!seedCode(t, q, code)) continue;
-            const auto it = seeds.find(code);
-            if (it == seeds.end()) continue;
-            for (const auto& jp : it->second) {
+            seeds.each(code, [&](const std::pair<uint32_t, uint32_t>& jp) {
                 const uint32_t j = jp.first;
                 const size_t L = (t.size() - q) + jp.second;
                 const std::string& h = ends[j].head;
-                if (L < static_cast<size_t>(kMinOverlap) || L > t.size() || L > h.size()) continue;
-                if (!tried.insert({j, static_cast<int>(L)}).second) continue;
+                if (L < static_cast<size_t>(kMinOverlap) || L > t.size() || L > h.size()) return;
+                if (!tried.insert({j, static_cast<int>(L)}).second) return;
                 const int bar = allowedDiff(static_cast<int>(L));
                 int diff = 0;
                 for (size_t x = 0; x < L && diff <= bar; ++x)
                     if (t[t.size() - L + x] != h[x]) ++diff;
                 if (diff <= bar) partners[i][j].push_back({static_cast<int>(L), diff});
-            }
+            });
         }
-    }
+    });
 
     for (uint32_t i = 0; i < ends.size(); ++i) {
         for (const auto& kv : partners[i]) {
@@ -1067,8 +1115,9 @@ std::vector<Candidate> findCandidates(const UnitigGraph& g, int maxOverlap) {
     // A near-identical copy elsewhere: any other placement in the graph of either tip's spelling
     // of the overlap, over at least kMinOverlap bases, within the bar an overlap of that length
     // has. Seeds of both spellings in both orientations, then the whole graph once.
-    struct SeedAt { uint32_t cand; uint8_t which; uint32_t pos; };   // which: bit 0 = tip B's spelling, bit 1 = reverse complement
-    std::unordered_map<uint32_t, std::vector<SeedAt>> oseeds;
+    struct SeedAt { uint32_t cand = 0; uint8_t which = 0; uint32_t pos = 0; };   // which: bit 0 = tip B's spelling, bit 1 = reverse complement
+    using Spelled = ValuesOf<uint32_t, SeedAt>;
+    std::vector<Spelled::Item> spelled;
     std::vector<std::string> spell;   // 4 per candidate: A, B, rc(A), rc(B)
     spell.resize(out.size() * 4);
     for (uint32_t ci = 0; ci < out.size(); ++ci) {
@@ -1083,24 +1132,24 @@ std::vector<Candidate> findCandidates(const UnitigGraph& g, int maxOverlap) {
             const std::string& s = spell[ci * 4 + w];
             for (size_t p = 0; p + kSeed <= s.size(); ++p) {
                 uint32_t code;
-                if (seedCode(s, p, code)) oseeds[code].push_back({ci, w, static_cast<uint32_t>(p)});
+                if (seedCode(s, p, code)) spelled.push_back({code, {ci, w, static_cast<uint32_t>(p)}});
             }
         }
     }
-    if (!oseeds.empty()) {
-        std::set<std::tuple<uint32_t, uint8_t, uint32_t, long>> seen;
-        for (uint32_t u = 0; u < g.nodes.size(); ++u) {
-            const Unitig& U = g.nodes[u];
-            if (U.deleted) continue;
-            const std::string& s = U.seq;
+    if (!spelled.empty()) {
+        const Spelled oseeds(spelled, threads);
+        std::vector<Spelled::Item>().swap(spelled);
+        std::vector<std::atomic<uint8_t>> copied(out.size());
+        for (auto& c : copied) c = 0;
+        eachUnitig(g, threads, [&](uint32_t u) {
+            const std::string& s = g.nodes[u].seq;
+            std::set<std::tuple<uint32_t, uint8_t, long>> seen;
             for (size_t p = 0; p + kSeed <= s.size(); ++p) {
                 uint32_t code;
                 if (!seedCode(s, p, code)) continue;
-                const auto it = oseeds.find(code);
-                if (it == oseeds.end()) continue;
-                for (const SeedAt& sa : it->second) {
-                    Candidate& c = out[sa.cand];
-                    if (c.refused[0]) continue;
+                oseeds.each(code, [&](const SeedAt& sa) {
+                    const Candidate& c = out[sa.cand];
+                    if (copied[sa.cand]) return;
                     const long L = c.overlap;
                     const long s0 = static_cast<long>(p) - static_cast<long>(sa.pos);   // where the spelling starts on the unitig
                     // The two tips' own placements, whichever spelling is laid there.
@@ -1113,19 +1162,20 @@ std::vector<Candidate> findCandidates(const UnitigGraph& g, int maxOverlap) {
                         const bool forward = tipB ? end == 0 : end == 1;
                         return rcw == !forward && s0 == (end == 1 ? len - L : 0);
                     };
-                    if (own(c.ua, c.ea, false) || own(c.ub, c.eb, true)) continue;
-                    if (!seen.insert(std::make_tuple(sa.cand, sa.which, u, s0)).second) continue;
+                    if (own(c.ua, c.ea, false) || own(c.ub, c.eb, true)) return;
+                    if (!seen.insert(std::make_tuple(sa.cand, sa.which, s0)).second) return;
                     const std::string& o = spell[sa.cand * 4 + sa.which];
                     const long lo = std::max(0L, -s0), hi = std::min(L, static_cast<long>(s.size()) - s0);
-                    if (hi - lo < kMinOverlap) continue;
+                    if (hi - lo < kMinOverlap) return;
                     const int bar = allowedDiff(static_cast<int>(hi - lo));
                     int diff = 0;
                     for (long x = lo; x < hi && diff <= bar; ++x)
                         if (o[static_cast<size_t>(x)] != s[static_cast<size_t>(s0 + x)]) ++diff;
-                    if (diff <= bar) c.refused = "copy_elsewhere";
-                }
+                    if (diff <= bar) copied[sa.cand] = 1;
+                });
             }
-        }
+        });
+        for (size_t ci = 0; ci < out.size(); ++ci) if (copied[ci]) out[ci].refused = "copy_elsewhere";
     }
     ::steady::sort(out.begin(), out.end(), [](const Candidate& x, const Candidate& y) {
         if (x.ua != y.ua) return x.ua < y.ua;
@@ -1162,7 +1212,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
     };
     if (mode == 0 || K < 2) return st;
 
-    std::vector<Candidate> cands = findCandidates(g);
+    std::vector<Candidate> cands = findCandidates(g, 0, threads);
     std::vector<size_t> eligible;
     for (size_t i = 0; i < cands.size(); ++i) {
         const Candidate& c = cands[i];
@@ -1226,7 +1276,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
     }
     const size_t nCal = layouts.size();   // [nJunctions, nCal) are the control windows
     RepeatContent content;
-    if (tips) content = addDecoys(g, W, 2 * (K - 1), layouts);   // the longest overlap the graph's words can hide
+    if (tips) content = addDecoys(g, W, 2 * (K - 1), threads, layouts);   // the longest overlap the graph's words can hide
 
     // ---- anchors -------------------------------------------------------------------------------
     // Every word of a layout that covers no differing base. It is kept when the graph holds it as
@@ -1236,9 +1286,11 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
     std::vector<Anchor> anchors;
     std::vector<uint64_t> anchorKey;
     std::vector<uint8_t> expected, drop;
-    std::vector<uint32_t> graphCount;
+    std::vector<std::atomic<uint32_t>> graphCount;
     {
-        std::unordered_map<uint64_t, uint32_t> idx;
+        size_t most = 0;
+        for (const Layout& lay : layouts) most += lay.seq.size();
+        NumberOf idx(most);
         for (uint32_t li = 0; li < layouts.size(); ++li) {
             const Layout& lay = layouts[li];
             forEachWord(lay.seq, [&](uint64_t canon, bool fwdCanon, size_t p) {
@@ -1246,41 +1298,40 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
                 for (int s = 0; s < lay.sites; ++s)
                     if (lay.siteX[s] >= x && lay.siteX[s] < x + kA) return;
                 const uint64_t key = lay.decoy ? canon | kDecoyKey : canon;
-                const auto it = idx.find(key);
-                if (it != idx.end()) {
-                    const bool mineControl = lay.control, theirsControl = layouts[anchors[it->second].layout].control;
+                uint32_t& id = idx[key];
+                if (id != NumberOf::kNew) {
+                    const bool mineControl = lay.control, theirsControl = layouts[anchors[id].layout].control;
                     if (mineControl && !theirsControl) return;
-                    if (!mineControl && theirsControl) { drop[it->second] = 1; idx.erase(it); }
-                    else { drop[it->second] = 1; return; }
+                    drop[id] = 1;
+                    if (mineControl || !theirsControl) return;
                 }
                 Anchor an;
                 an.layout = li;
                 an.x = x;
                 an.canonIsForward = fwdCanon;
                 an.side = x + kA <= 0 ? 1 : (x >= lay.L ? 2 : 0);
-                idx.emplace(key, static_cast<uint32_t>(anchors.size()));
+                id = static_cast<uint32_t>(anchors.size());
                 anchors.push_back(an);
                 anchorKey.push_back(key);
                 expected.push_back(!lay.control && x >= 0 && x + kA <= lay.L ? 2 : 1);
                 drop.push_back(0);
-                graphCount.push_back(0);
             });
         }
+        graphCount = std::vector<std::atomic<uint32_t>>(anchors.size());
+        for (auto& c : graphCount) c.store(0, std::memory_order_relaxed);
         std::vector<std::pair<uint64_t, uint32_t>> items;
         items.reserve(anchors.size());
         for (uint32_t id = 0; id < anchors.size(); ++id) if (!drop[id]) items.push_back({anchorKey[id], id});
         WordMap all;
         all.build(items);
-        for (const Unitig& U : g.nodes) {
-            if (U.deleted) continue;
-            forEachWord(U.seq, [&](uint64_t canon, bool, size_t) {
+        eachUnitig(g, threads, [&](uint32_t u) {
+            forEachWord(g.nodes[u].seq, [&](uint64_t canon, bool, size_t) {
                 for (const uint64_t key : {canon, canon | kDecoyKey}) {
-                    const uint32_t* id = all.find(key);
-                    if (id && graphCount[*id] < 0xffffffffu) ++graphCount[*id];
+                    if (const uint32_t* id = all.find(key)) graphCount[*id].fetch_add(1, std::memory_order_relaxed);
                     if (!tips) break;
                 }
             });
-        }
+        });
     }
     WordMap table;
     std::vector<uint8_t> hasLeft(layouts.size(), 0), hasRight(layouts.size(), 0);
@@ -1305,7 +1356,8 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
     // position the reads for tip A's base, tip B's and another.
     std::vector<size_t> colOff(layouts.size() + 1, 0);
     for (size_t i = 0; i < layouts.size(); ++i) colOff[i + 1] = colOff[i] + layouts[i].seq.size();
-    std::vector<uint32_t> colCov(colOff.back(), 0), colMis(colOff.back(), 0);
+    std::vector<std::atomic<uint32_t>> colCov(colOff.back()), colMis(colOff.back());   // one for all threads
+    for (size_t i = 0; i < colCov.size(); ++i) { colCov[i].store(0, std::memory_order_relaxed); colMis[i].store(0, std::memory_order_relaxed); }
     std::vector<uint32_t> siteCount(nJunctions * kMaxDiff * 3, 0);
     struct Seen { uint32_t layout; uint64_t pairId; int32_t start, end; uint8_t strand; int8_t allele[kMaxDiff]; float err[kMaxDiff]; };   // one read on a junction
     std::vector<Seen> seen;
@@ -1320,16 +1372,11 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
         const double bar = std::log(2.0 * graphBases / alpha);
         const double sureBar = sureErrorOf(reads);
         std::vector<std::vector<Placed>> local(static_cast<size_t>(threads));
-        std::vector<std::vector<uint32_t>> localCov(static_cast<size_t>(threads)), localMis(static_cast<size_t>(threads));
         std::vector<std::vector<Seen>> localSeen(static_cast<size_t>(threads));
         std::vector<std::vector<uint32_t>> localOff(static_cast<size_t>(threads));
         auto worker = [&](int tid) {
             auto& outv = local[static_cast<size_t>(tid)];
-            auto& covT = localCov[static_cast<size_t>(tid)];
-            auto& misT = localMis[static_cast<size_t>(tid)];
             auto& seenT = localSeen[static_cast<size_t>(tid)];
-            covT.assign(colOff.back(), 0);
-            misT.assign(colOff.back(), 0);
             struct Hit { uint32_t layout; uint8_t strand; int32_t dx; int32_t x; };
             std::vector<Hit> hits;
             std::vector<double> odds;   // TIPS: per base, "this sequence" against "any sequence"
@@ -1418,8 +1465,8 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
                         const size_t col = colOff[h.layout] + static_cast<size_t>(x - lay.x0);
                         // TIPS: a base the sequencer itself doubts is no sign of a second version.
                         const bool sure = !tips || err <= sureBar;
-                        if (sure) ++covT[col];
-                        if (differs && sure) ++misT[col];
+                        if (sure) colCov[col].fetch_add(1, std::memory_order_relaxed);
+                        if (differs && sure) colMis[col].fetch_add(1, std::memory_order_relaxed);
                         if (differs) ++mmAll;
                         if (x >= -kA && x < lay.L + kA && differs) ++mm;
                         if (x >= 0 && x < lay.L) {
@@ -1451,16 +1498,13 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
                 }
             }
         };
-        std::vector<std::thread> pool;
+        WorkerPool pool;
         pool.reserve(static_cast<size_t>(threads));
         for (int t = 0; t < threads; ++t) pool.emplace_back(worker, t);
         for (auto& th : pool) th.join();
         for (auto& v : local) { placed.insert(placed.end(), v.begin(), v.end()); std::vector<Placed>().swap(v); }
         for (size_t t = 0; t < static_cast<size_t>(threads); ++t) {
-            for (size_t i = 0; i < colCov.size(); ++i) { colCov[i] += localCov[t][i]; colMis[i] += localMis[t][i]; }
             seen.insert(seen.end(), localSeen[t].begin(), localSeen[t].end());
-            std::vector<uint32_t>().swap(localCov[t]);
-            std::vector<uint32_t>().swap(localMis[t]);
             if (tips) for (size_t i = 0; i < nJunctions; ++i) otherDistances[i] += localOff[t][i];
         }
     }
@@ -1826,7 +1870,7 @@ Stats run(UnitigGraph& g, const SequenceStore& reads, int threads, int mode, dou
         priorTandem = std::min(1.0, std::max(dsingle::poissonUpper(kTandemPlaces) / kPlaces,
                                              dsingle::poissonUpper(static_cast<double>(content.tandems)) * thin / std::max(1.0, pairsSeen)));
         if (last != 0) {
-            const TipCopies tc = copiedTips(g);
+            const TipCopies tc = copiedTips(g, threads);
             breaks = {ends, static_cast<double>(tc.whole), static_cast<double>(tc.broken), static_cast<double>(content.tandems), thin};
         }
         // What the linkage test says of the decoys (each judged by the others) and of the control windows.

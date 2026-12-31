@@ -23,12 +23,16 @@
 #include "seqio.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
+#include <new>
 #include <random>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 #include <utility>
@@ -37,6 +41,21 @@
 #include "test_env.h"
 
 namespace ds = ts::dsingle;
+
+static std::atomic<size_t> largest{0};             // piece of memory that was asked for at once
+__attribute__((noinline)) static void* take(size_t n) noexcept {
+    for (size_t was = largest; n > was && !largest.compare_exchange_weak(was, n);) {}
+    return std::malloc(n ? n : 1);
+}
+__attribute__((noinline)) static void give(void* p) noexcept { std::free(p); }
+void* operator new(size_t n, const std::nothrow_t&) noexcept { return take(n); }
+void* operator new(size_t n) {
+    if (void* p = take(n)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { give(p); }
+void operator delete(void* p, size_t) noexcept { give(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { give(p); }
 
 namespace {
 
@@ -422,6 +441,61 @@ void abundanceTests() {
     }
 }
 
+// TESSERACT_LEAN takes the junctions with short flanks or open letters into the one pass over the records; without it each has a search of its own.
+void piecesTests() {
+    std::printf("one pass for all junctions\n");
+    std::mt19937 rng(29);
+    auto randomSeq = [&](size_t n) { std::string s(n, 'A'); for (char& c : s) c = "ACGT"[rng() % 4]; return s; };
+    size_t different = 0, rows = 0, tolerated = 0, located = 0, letters = 0;
+    for (int round = 0; round < 8; ++round) {
+        std::vector<std::string> upper, names;
+        std::vector<ds::Junction> all;
+        for (int i = 0; i < 60; ++i) upper.push_back(randomSeq(100 + rng() % 500));
+        for (int i = 0; i < 25; ++i) {                        // copies, whole or in part, on either strand, with changed and open letters
+            const std::string& of = upper[rng() % upper.size()];
+            std::string x = of.substr(rng() % (of.size() / 2), 60 + rng() % 400);
+            for (char& c : x) if (rng() % 90 == 0) c = "ACGT"[rng() % 4];
+            if (round % 2 && rng() % 2) for (int k = 0; k < 3; ++k) x[rng() % x.size()] = "NNan"[rng() % 4];
+            upper.push_back(rng() % 2 ? x : ts::reverseComplement(x));
+        }
+        for (size_t i = 0; i < upper.size(); ++i) names.push_back("c" + std::to_string(i));
+        for (int i = 0; i < 250; ++i) {
+            const std::string& s = upper[rng() % upper.size()];
+            const auto flank = [&] { return rng() % 3 == 0 ? rng() % 14 : rng() % 60; };
+            const size_t l = flank(), g = 1 + rng() % 12, r = flank();
+            if (l + g + r >= s.size()) continue;
+            const size_t at = rng() % (s.size() - l - g - r);
+            ds::Junction j;
+            j.left = s.substr(at, l);
+            j.gap = s.substr(at + l, g);
+            j.right = s.substr(at + l + g, r);
+            std::string* const parts[3] = {&j.left, &j.gap, &j.right};
+            for (int k = 0; k < 3; ++k) if (std::string& x = *parts[k]; !x.empty() && rng() % 4 == 0) x[rng() % x.size()] = "ACGTNN"[rng() % 6];
+            j.weak.assign(g, 1);
+            all.push_back(j);
+        }
+        std::vector<std::string> edits[2], written[2];
+        ds::MarkStats st[2];
+        std::vector<ts::certainty::GenomeLetter> said[2];
+        for (int lean = 0; lean < 2; ++lean) {
+            ::setenv("TESSERACT_LEAN", lean ? "1" : "0", 1);
+            written[lean] = upper;
+            st[lean] = ds::markWeak(upper, names, all, written[lean], edits[lean], 2, true);
+            said[lean] = ds::genomeLetters(upper, all, 2);
+            ::unsetenv("TESSERACT_LEAN");
+        }
+        different += edits[0] != edits[1] || written[0] != written[1] || st[0].located != st[1].located || st[0].tolerated != st[1].tolerated || said[0].size() != said[1].size();
+        for (size_t i = 0; i < std::min(said[0].size(), said[1].size()); ++i)
+            different += said[0][i].record != said[1][i].record || said[0][i].position != said[1][i].position || said[0][i].best != said[1][i].best;
+        rows += edits[0].size();
+        located += st[0].located;
+        tolerated += st[0].tolerated;
+        letters += said[0].size();
+    }
+    expect(different == 0 && located > 1000 && tolerated > 100, "the same places as with a search for each: " + std::to_string(rows) + " rows, " + std::to_string(located) + " junctions located, " +
+           std::to_string(tolerated) + " of them with changed letters, " + std::to_string(letters) + " letters");
+}
+
 void markTests() {
     std::printf("weak bases\n");
     std::mt19937 rng(11);
@@ -461,6 +535,41 @@ void markTests() {
         const ds::MarkStats st = ds::markWeak(upper, names, {j}, written, edits);
         expect(st.ambiguous == 1 && st.located == 1 && written[0] == written[1] && written[0].substr(400, 10) == "acGTtGCAAc" && edits.size() == 2,
                "a junction found twice is marked at both places");
+    }
+    {   // The letter of one of two genomes, and how likely it is that of the other one.
+        ds::Junction open = j;
+        open.gap = "C";
+        open.other = 'A';
+        open.reads = 20;
+        open.otherReads = 33;
+        open.blank = true;
+        open.wrong = 0.02;
+        ds::Junction partner = open;               // the two genomes have the same letters around the place: each junction is found in both contigs
+        partner.gap = "A";
+        partner.other = 'C';
+        std::swap(partner.reads, partner.otherReads);
+        // for each contig (the first one is turned) the letter that is said to be its own; "?" where nothing is known of it, "-" where nothing was said
+        const auto said = [&](const std::string& first, const std::string& second, const std::vector<ds::Junction>& all) {
+            const std::vector<std::string> now = {ts::reverseComplement(A + first + B), A + second + B};
+            std::string out = "--";
+            for (const ts::certainty::GenomeLetter& l : ds::genomeLetters(now, all)) {
+                const bool back = l.record == 0;
+                expect(l.record < 2 && l.position == 400 && l.written == now[l.record][400], "the place and the letter that stands there");
+                expect(back ? (l.best == 'T' && l.other == 'G') || (l.best == 'G' && l.other == 'T') : (l.best == 'A' && l.other == 'C') || (l.best == 'C' && l.other == 'A'), "both letters, on the strand of the contig");
+                expect((l.best == (back ? 'G' : 'C')) == (l.reads == 20) && l.reads + l.otherReads == 53, "the reads behind either");
+                if (l.wrong < 1) expect(l.wrong == 0.02 && l.best == l.written, "the chance speaks of the letter that stands there");
+                char& at = out[l.record];
+                at = at == '?' || l.wrong >= 1 ? '?' : l.best;
+            }
+            return out;
+        };
+        expect(said("A", "C", {open, partner}) == "TC" && said("C", "A", {open, partner}) == "GA", "each junction speaks for the contig that shows its letter, in either order");
+        expect(said("A", "A", {open, partner}) == "??" && said("C", "C", {open, partner}) == "??", "both contigs show the same letter: one of them has been changed, nothing is known");
+        expect(said("A", "T", {open, partner}) == "??", "a letter that neither genome has");
+        expect(said("A", "C", {open}) == "-C", "one junction, one contig");
+        const std::vector<std::string> one = {std::string(600, 'G'), A + "A" + B};
+        const auto alone = ds::genomeLetters(one, {open});
+        expect(alone.size() == 1 && alone[0].record == 1 && alone[0].wrong == 1, "the only contig found shows the letter of the other genome: nothing is known");
     }
     {   // Flank bases the crossing read contradicts: the base next to the gap on the left, the third behind it on the right.
         ds::Junction f = j;
@@ -904,7 +1013,7 @@ void bridgeTests() {
         const std::string W = randomSeq(6000);
         const uint32_t w = lib.node(W, 20.0);
         lib.cover(W, 20.0, 0, 250);
-        lib.pair(c.seq.substr(c.cut - 70, 70) + randomSeq(10) + W.substr(0, 70), randomSeq(kRead));
+        { const auto mate = randomSeq(kRead); lib.pair(c.seq.substr(c.cut - 70, 70) + randomSeq(10) + W.substr(0, 70), mate); }
         const ts::DropoutBridgeStats st = lib.run("1");
         const ts::SingleDecisionRow* r1 = rowOf(st, c.u, c.v);
         const ts::SingleDecisionRow* r2 = rowOf(st, c.u, w);
@@ -915,7 +1024,7 @@ void bridgeTests() {
     {   // MUST REFUSE: another read leaves the left tip into different sequence.
         Library lib;
         const Replicon c = chromosome(lib);
-        lib.pair(c.seq.substr(c.cut - 100, 100) + randomSeq(50), randomSeq(kRead));
+        { const auto mate = randomSeq(kRead); lib.pair(c.seq.substr(c.cut - 100, 100) + randomSeq(50), mate); }
         const ts::DropoutBridgeStats st = lib.run("1");
         const ts::SingleDecisionRow* row = rowOf(st, c.u, c.v);
         expect(st.singleBridged == 0 && row && is(row->decision, false, "contrary_reads") && row->candidate.contrary == 1,
@@ -1518,9 +1627,69 @@ void guardTests() {
 
 }  // namespace
 
+// --meta: the open ends of a deep mixture lie on short unitigs, and their counters go no further than these. Every number in the log and the graph are the same.
+void shortEndsTest() {
+    std::printf("many open ends on short unitigs\n");
+    struct Result { ts::UnitigGraph g; std::string said; size_t largest = 0; };
+    const auto run = [&](const char* lean) {
+        rng.seed(77);
+        Library lib;
+        const Replicon c = chromosome(lib);
+        // Thin junctions between unitigs of 1000 bases and more. Fragments leave some of them for another place, and enter the stretch of others from there.
+        for (size_t i = 0; i < 60; ++i) {
+            const Replicon t = lib.thin(1000 + 97 * i + (i % 2 ? 32 * i : 0), i % 21, 6.0 + static_cast<double>(i % 9));
+            lib.crosser(t, 60 + i % 30, 380);
+            const std::string there = c.seq.substr(3000 * (i + 1), 1000), left = t.U();
+            for (size_t n = 0; n < i % 3; ++n) lib.pair(left.substr(left.size() - 240 + 11 * n, static_cast<size_t>(kRead)), rc(there.substr(500 + 20 * n, static_cast<size_t>(kRead))));
+            for (size_t n = 0; n < i % 4; ++n) lib.pair(rc(left.substr(left.size() - 330 + 17 * n, static_cast<size_t>(kRead))), there.substr(100 + 13 * n, static_cast<size_t>(kRead)));
+        }
+        for (size_t i = 0; i < 2500; ++i) {
+            const std::string s = randomSeq(i < 40 ? 2000 + i * 900 : 190 + i % 700);      // on either side of what one counter more holds, and of what an end counts at most
+            lib.node(s, 6);
+            lib.cover(s, 6);
+        }
+        Result r;
+        const std::string log = directory + "/log";
+        ::setenv("TESSERACT_LEAN", lean, 1);
+        std::fflush(stderr);
+        const int was = ::dup(2), to = ::open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        ::dup2(to, 2);
+        ts::SequenceStore reads = lib.load();
+        setenv(flagName, "1", 1);
+        largest = 0;
+        r.said = ts::formatDropoutBridgeStats(ts::bridgeDropouts(lib.g, reads, 2, 2, false));
+        r.largest = largest;
+        unsetenv(flagName);
+        std::fflush(stderr);
+        ::dup2(was, 2);
+        ::close(was);
+        ::close(to);
+        ::unsetenv("TESSERACT_LEAN");
+        std::ostringstream all;
+        all << std::ifstream(log).rdbuf();
+        r.said += "\n" + all.str();
+        for (const char* own : {" seconds=", " rss_delta_mb="})      // these two are of the run and not of the result
+            for (size_t at = 0; (at = r.said.find(own, at)) != std::string::npos; ++at) r.said.erase(at, r.said.find_first_of(" \n", at + 1) - at);
+        r.g = lib.g;
+        std::remove(log.c_str());
+        return r;
+    };
+    const Result plain = run("0"), lean = run("1");
+    std::string differs;
+    std::istringstream p(plain.said), l(lean.said);
+    for (std::string x, y; differs.empty() && std::getline(p, x);) if (!std::getline(l, y) || x != y) differs = "\n  " + x + "\n  " + y;
+    expect(plain.said == lean.said && plain.said.find("[dropout-single]") != std::string::npos, "the same decisions, for the same reasons, with the same numbers" + differs);
+    size_t rows = 0, away = 0;
+    std::istringstream all(plain.said);
+    for (std::string x; std::getline(all, x);) { rows += x.find("[dropout-single] decision=") == 0; away += x.find("reason=pairs_away") != std::string::npos || x.find("reason=pairs_enter") != std::string::npos; }
+    expect(rows >= 50 && away >= 10, "there is something to decide: " + std::to_string(rows) + " junctions, " + std::to_string(away) + " with fragments to other places");
+    expect(sameGraph(plain.g, lean.g), "the same graph");
+    expect(plain.largest >= 5000 * 4096 && lean.largest < plain.largest / 2, "the largest piece of memory: " + std::to_string(plain.largest) + " bytes, and with --meta " + std::to_string(lean.largest));
+}
+
 int main() {
     testenv::clearTesseractEnv();
-    char templ[] = "/tmp/tesseract-dropout-single-XXXXXX";
+    testenv::Scratch templ("tesseract-dropout-single");
     const char* tmp = mkdtemp(templ);
     if (!tmp) { std::fprintf(stderr, "FAIL: temporary directory\n"); return 1; }
     directory = tmp;
@@ -1530,11 +1699,13 @@ int main() {
     repeatTests();
     abundanceTests();
     markTests();
+    piecesTests();
     bridgeTests();
     std::printf("the same with TESSERACT_SINGLE_GUARD\n");
     flagName = "TESSERACT_SINGLE_GUARD";
     bridgeTests();
     guardTests();
+    shortEndsTest();
 
     const std::string cleanup = "rm -rf '" + directory + "'";
     if (std::system(cleanup.c_str()) != 0) std::fprintf(stderr, "warning: could not remove %s\n", directory.c_str());

@@ -6,7 +6,7 @@
 bytes=0; [ "$1" = --bytes ] && { bytes=1; shift; }
 a=$1; b=$2; bad=0
 differ() { echo "same_records: $1 differs"; bad=1; }
-for f in contigs.fasta scaffolds.fasta scaffolds.agp assembly_graph.gfa base_certainty.tsv replicons.tsv p2_edits.tsv; do
+for f in contigs.fasta scaffolds.fasta scaffolds.agp gaps.tsv assembly_graph.gfa base_certainty.tsv replicons.tsv p2_edits.tsv; do
   if [ ! -e "$a/$f" ] || [ ! -e "$b/$f" ]; then [ ! -e "$a/$f" ] && [ ! -e "$b/$f" ] || differ "$f (one of them has none)"
   elif [ $bytes = 1 ]; then cmp -s "$a/$f" "$b/$f" || differ "$f"
   elif [ $f = contigs.fasta ]; then cmp -s <(tr a-z A-Z < "$a/$f") <(tr a-z A-Z < "$b/$f") || differ "$f"

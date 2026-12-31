@@ -1,6 +1,6 @@
 // Component tests for the 1.5 release additions:
 //
-// 1. The layout-only genome view (TESSERACT_OM2_LAYOUT_ONLY, src/om2_output.cpp). One scaffold
+// 1. The layout-only genome view (TESSERACT_OM2_LAYOUT_ONLY, src/isolate/om2_output.cpp). One scaffold
 //    record carries eight junctions of every kind the confirmation rule separates:
 //      a resolver N-run (read_pairs_scaffolder), a panel-only join (cut), a join that read pairs
 //      cross (read_pairs), a layout gap with C1 verdict PASS_WALK (cut under `isolate`, kept under
@@ -14,7 +14,7 @@
 //    sequence of the uncut view with the cut junctions removed; the report.json layout block and
 //    the scaffold record table handed back to the caller. Then `c1pass`, and the flag unset (no cut,
 //    no layout.agp, no extra columns: the round-3c writer).
-// 2. The `salmonella` alias of --organism (src/organism.cpp).
+// 2. The `salmonella` alias of --organism (src/isolate/organism.cpp).
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>

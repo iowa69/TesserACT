@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "evaluate.h"
+#include "p2_json.h"
 #include "report.h"
 #include "report_graph.h"
 #include "test_env.h"
@@ -188,6 +189,31 @@ void reportWriters(const fs::path& dir) {
     const Written base = write(rep, dir, "base");
     check(base.ok && !base.json.empty() && !base.html.empty(), "writers: the sample report is written");
     check(!has(base.json, "\"evaluation\""), "off: report.json has no evaluation key");
+    {   // Contigs are placed beside each other by later steps, too: where a gap is left the report does not say that there is none.
+        AssemblyReport gap = rep;
+        gap.resolveRun = true;
+        const std::string none = "no N placeholders", later = "The N in scaffolds.fasta come from later steps", look = "The N in scaffolds.fasta come from a later look";
+        const Written whole = write(gap, dir, "gap0");
+        check(has(whole.html, none) && !has(whole.html, "The N in scaffolds.fasta"), "no gap: the report says so");
+        gap.contigs[0].gapBases = 25;
+        gap.finalize();
+        const Written other = write(gap, dir, "gap1");
+        check(!has(other.html, none) && has(other.html, later), "a gap of a later step: no word that there is none");
+        gap.secondLayerLinks = 1;
+        const Written layer = write(gap, dir, "gap2");
+        check(!has(layer.html, none) && has(layer.html, look), "a gap of the second layer: the report names it");
+    }
+    {   // A file name may hold any byte; the reports are UTF-8. A valid name stays as it is.
+        AssemblyReport odd = rep;
+        odd.inputFiles = {"bad\xFF_\xE2\x82.fq", "dr\xC3\xA4w_\xF0\x9F\xA7\xAC.fq"};
+        const Written w = write(odd, dir, "odd");
+        for (const std::string& t : {w.json, w.html})
+            check(util::validUtf8(t) == t && has(t, "bad\xEF\xBF\xBD_\xEF\xBF\xBD\xEF\xBF\xBD.fq") && has(t, "dr\xC3\xA4w_\xF0\x9F\xA7\xAC.fq"),
+                  "a file name that is not UTF-8 leaves the reports valid");
+        check(util::validUtf8(base.json) == base.json && util::validUtf8(base.html) == base.html, "the reports are valid UTF-8 anyway");
+        check(p2::jsonEscape("a\xC0\xAF\xED\xA0\x80z") == "a\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBDz",
+              "too long forms and half pairs are no UTF-8 either");
+    }
     check(!has(base.html, "id=\"evaluation\"") && !has(base.html, "id=\"graph\"") && !has(base.html, "SECTION 13"),
           "off: report.html has no optional section");
     check(count(base.html, "<section id=") == 12 && has(base.html, ">12 Configuration</a>") && !has(base.html, "SECTION #"),
@@ -451,6 +477,20 @@ void figure(const fs::path& root) {
     testenv::clearTesseractEnv();
 }
 
+// A step the run had to do without: in report.json, once; nothing there in every other run.
+void leftOut(const fs::path& dir) {
+    const std::string before = write(sampleReport(), dir, "whole").json;
+    check(!has(before, "steps_left_out"), "no step left out: report.json says nothing of it");
+    std::fprintf(stderr, "  (one warning about a step left out is expected)\n");
+    util::leftOut("base-certainty", "not enough memory");
+    util::leftOut("base-certainty", "not enough memory");
+    std::string now = write(sampleReport(), dir, "without").json;
+    const std::string said = "    \"steps_left_out\": {\n        \"base-certainty\": \"not enough memory\"\n    },\n";
+    check(util::stepsLeftOut().size() == 1 && has(now, said), "a step left out is in report.json, once");
+    if (has(now, said)) now.erase(now.find(said), said.size());
+    check(now == before, "the rest of report.json stays");
+}
+
 }  // namespace
 
 int main() {
@@ -463,6 +503,7 @@ int main() {
     evaluation(root / "eval");
     reportWriters(root / "rep");
     figure(root);
+    leftOut(root / "rep");
 
     fs::remove_all(root);
     std::printf("test_v18_hooks: %s (%d checks, %d failure%s)\n", failures ? "FAILED" : "ALL PASSED", checks,

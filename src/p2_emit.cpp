@@ -1,6 +1,7 @@
 // Phase 2 W1 emit-A: R3 exact / verified circles and F5 spike-in labels on the written records,
 // plus the counter lines and the report.json "p2" block of R2, R3 and F5. See p2_emit.h.
 #include "p2_emit.h"
+#include "worker_pool.h"
 
 #include <iterator>
 #include <limits>
@@ -15,12 +16,16 @@
 #include <queue>
 #include <set>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 #include "envflags.h"
 #include "kmer.h"
+#include "rule_count.h"
 #include "steady_sort.h"
+#include "word_places.h"
+#include "program.h"
 
 namespace ts {
 namespace p2 {
@@ -35,6 +40,7 @@ EmitConfig readConfig() {
     c.spikein = env::on("TESSERACT_P2_SPIKEIN", false);
     c.circleLr = static_cast<int>(env::integer("TESSERACT_CIRCLE_LR", 0));
     c.ringProof = static_cast<int>(env::integer("TESSERACT_RING_PROOF", 0));
+    c.ringRoutes = env::on("TESSERACT_RING_PROOF_ROUTES", false);
     return c;
 }
 
@@ -70,8 +76,8 @@ size_t takeBackCircles(std::vector<EmitPiece>& pieces, std::vector<std::string>&
         if (p.drop || of[p.scaffold] != 1 || p.tag.find("_circular") == std::string::npos) continue;
         ++claims;
         const ClosureResult& c = row.closure;
-        const bool proven = oneLength(c, reach);
-        const std::string why = !c.pathN || !c.closed ? "not_asked" : c.isolated == 0 ? "other_roads_out_of_the_ends" : c.turn < 0 ? "no_turn" : c.turn > reach ? "turn_beyond_reach" : "turn_within_reach";
+        const bool proven = oneLength(c, reach) && !row.untied;
+        const std::string why = row.untied ? "place_not_tied:" + std::to_string(row.untied) + ":" + std::to_string(row.untiedOdds).substr(0, 4) : !c.pathN || !c.closed ? "not_asked" : c.isolated == 0 ? "other_roads_out_of_the_ends" : c.turn < 0 ? "no_turn" : c.turn > reach ? "turn_beyond_reach" : "turn_within_reach";
         std::fprintf(stderr, "[ring-proof] piece=%zu length=%zu %s why=%s turn=%ld at=%s reach=%ld closure=%s closing_piece=%s closing_length=%zu closing_depth=%.1f "
                              "neighbours=%s spans=%zu near=%zu exits=%zu lr=(%s)\n",
                      row.piece, p.seq.size(), proven ? "kept" : "not_proven", why.c_str(), c.turn, c.turnAt.empty() ? "-" : c.turnAt.c_str(), reach,
@@ -79,8 +85,9 @@ size_t takeBackCircles(std::vector<EmitPiece>& pieces, std::vector<std::string>&
                      row.junction.spanReads, row.junction.nearJoin, row.junction.exitsNearJoin, row.lr.c_str());
         if (proven || !act) continue;
         ++back;
+        if (row.untied && oneLength(c, reach)) fired::add(fired::RingTied);          // the [ring-proof] line above names it
         p.tag = scaffoldTags[p.scaffold] = dropCircular(p.tag);
-        row.verdict = "linear_length_open";
+        row.verdict = row.untied ? "linear_place_not_tied" : "linear_length_open";
         row.topology = "linear";
         if (r.st.writtenCircular > 0) { --r.st.writtenCircular; ++r.st.writtenLinear; }
     }
@@ -102,6 +109,38 @@ std::string dropGroup(const std::string& tag) {
     while (e < tag.size() && tag[e] >= '0' && tag[e] <= '9') ++e;
     if (e == kPlasmid.size() || (e < tag.size() && tag[e] != '_')) return tag;
     return "_plas" + tag.substr(e);
+}
+
+bool plasmidByCircle() { return kMeta && env::on("TESSERACT_PLASMID_BY_CIRCLE", false); }
+
+std::string writtenTag(const std::string& tag) {
+    if (tag.compare(0, 5, "_plas") != 0 || !plasmidByCircle()) return tag;
+    return tag.find("_circular") != std::string::npos ? dropGroup(tag) : "_unk";
+}
+
+PlasmidNames nameByCircle(std::vector<EmitPiece>& pieces, std::vector<std::string>& scaffoldTags, std::vector<std::string>& scaffoldNames,
+                          std::vector<size_t>& blocks, std::vector<GfaPath>& paths) {
+    PlasmidNames n;
+    if (!plasmidByCircle()) return n;
+    for (EmitPiece& p : pieces) {
+        const std::string tag = writtenTag(p.tag);
+        if (!p.drop && p.tag.compare(0, 5, "_plas") == 0) ++(tag == "_unk" ? n.renamed : n.circles);
+        p.tag = tag;
+    }
+    std::unordered_map<std::string, std::string> renamed;
+    for (size_t s = 0; s < scaffoldTags.size(); ++s) {
+        const std::string was = scaffoldTags[s], tag = writtenTag(was);
+        scaffoldTags[s] = tag;
+        if (s < blocks.size()) blocks[s] = tag.compare(0, 4, "_chr") == 0 ? 0 : tag.compare(0, 5, "_plas") == 0 ? 1 : 2;
+        if (tag == was || s >= scaffoldNames.size()) continue;
+        std::string& name = scaffoldNames[s];
+        if (name.size() < was.size() || name.compare(name.size() - was.size(), was.size(), was) != 0) continue;
+        const std::string before = name;
+        name.replace(name.size() - was.size(), was.size(), tag);
+        renamed.emplace(before, name);
+    }
+    for (GfaPath& p : paths) if (const auto it = renamed.find(p.name); it != renamed.end()) p.name = it->second;
+    return n;
 }
 
 // ---- graph helpers ---------------------------------------------------------------------------
@@ -489,40 +528,8 @@ struct Placed {
     bool ok() const { return rec != UINT32_MAX; }
 };
 
-// Every occurrence of every 31-mer of the records, sorted. A k-mer present more than kMaxOcc
-// times is ignored (it says nothing about where a read belongs).
-constexpr size_t kMaxOcc = 16;
-struct Index31 {
-    std::vector<uint64_t> keys, vals;
-    std::pair<size_t, size_t> find(uint64_t k) const {
-        const auto lo = std::lower_bound(keys.begin(), keys.end(), k);
-        if (lo == keys.end() || *lo != k) return {0, 0};
-        const auto hi = std::upper_bound(lo, keys.end(), k);
-        return {static_cast<size_t>(lo - keys.begin()), static_cast<size_t>(hi - keys.begin())};
-    }
-};
-
-Index31 buildIndex(const std::vector<const std::string*>& recs) {
-    std::vector<std::pair<uint64_t, uint64_t>> all;
-    size_t total = 0;
-    for (const std::string* s : recs) total += s->size();
-    all.reserve(total);
-    for (size_t r = 0; r < recs.size(); ++r) {
-        forEach31(*recs[r], [&](uint64_t c, size_t pos, int strand) {
-            all.emplace_back(c, (static_cast<uint64_t>(r) << 33) | (static_cast<uint64_t>(pos) << 1) |
-                                    static_cast<uint64_t>(strand));
-        });
-    }
-    ::steady::sort(all.begin(), all.end());
-    Index31 ix;
-    ix.keys.reserve(all.size());
-    ix.vals.reserve(all.size());
-    for (const auto& kv : all) {
-        ix.keys.push_back(kv.first);
-        ix.vals.push_back(kv.second);
-    }
-    return ix;
-}
+// A k-mer present more than kMaxOcc times is ignored (it says nothing about where a read belongs).
+constexpr int64_t kMaxOcc = 16;
 
 uint64_t mix64(uint64_t x) {   // splitmix64 finaliser: a fixed pseudo-random choice per read
     x += 0x9E3779B97F4A7C15ULL;
@@ -536,7 +543,7 @@ uint64_t mix64(uint64_t x) {   // splitmix64 finaliser: a fixed pseudo-random ch
 // kMaxTies of them. One placement = a unique placement; several = a read inside sequence the
 // records share, which an aligner places on one copy at random (MAPQ 0) and so does the caller.
 constexpr size_t kMaxTies = 8;
-std::vector<Placed> placeCandidates(const SequenceStore& reads, size_t r, const Index31& ix) {
+std::vector<Placed> placeCandidates(const SequenceStore& reads, size_t r, const WordPlaces& ix) {
     std::vector<Placed> out;
     const uint32_t len = reads.length(r);
     if (len < static_cast<uint32_t>(kAnchorK)) return out;
@@ -549,14 +556,13 @@ std::vector<Placed> placeCandidates(const SequenceStore& reads, size_t r, const 
         uint64_t f = 0, rc = 0;
         for (int q = 0; q < kAnchorK; ++q) {
             const int b = reads.rawBaseAt(r, rp + static_cast<uint32_t>(q));
-            f = ((f << 2) | static_cast<uint64_t>(b)) & kKmerMask;
-            rc = (rc >> 2) | (static_cast<uint64_t>(3 - b) << kTopShift);
+            WordPlaces::push(f, rc, b, kAnchorK);
         }
         const bool fwdCanon = f <= rc;
-        const std::pair<size_t, size_t> rg = ix.find(fwdCanon ? f : rc);
-        if (rg.second == rg.first || rg.second - rg.first > kMaxOcc) continue;
-        for (size_t x = rg.first; x < rg.second; ++x) {
-            const uint64_t v = ix.vals[x];
+        const auto rg = ix.find(fwdCanon ? f : rc);
+        if (rg.second - rg.first > kMaxOcc) continue;
+        for (WordPlaces::At x = rg.first; x != rg.second; ++x) {
+            const uint64_t v = *x;
             const uint32_t rec = static_cast<uint32_t>(v >> 33);
             const int up = static_cast<int>((v >> 1) & 0xFFFFFFFFULL);
             const int orient = (fwdCanon ? 0 : 1) ^ static_cast<int>(v & 1);
@@ -585,7 +591,7 @@ std::vector<Placed> placeCandidates(const SequenceStore& reads, size_t r, const 
 
 // One placement per read. A read with tied placements goes where its mate makes a proper pair
 // (same record, opposite strands, within 5 kb) when it can, else to a fixed pseudo-random one.
-void placeAll(const SequenceStore& reads, const Index31& ix, int threads, std::vector<Placed>& placed,
+void placeAll(const SequenceStore& reads, const WordPlaces& ix, int threads, std::vector<Placed>& placed,
               size_t& nplacedOut) {
     const size_t n = reads.size();
     placed.assign(n, Placed());
@@ -634,7 +640,7 @@ void placeAll(const SequenceStore& reads, const Index31& ix, int threads, std::v
         }
         nplaced += local;
     };
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 0; t < std::max(1, threads); ++t) pool.emplace_back(worker);
     for (auto& t : pool) t.join();
     nplacedOut = nplaced.load();
@@ -677,7 +683,7 @@ constexpr int kStartSlack = 4;        // a read voted onto the far side of an in
 template <class F>
 void parallelFor(size_t n, int threads, F fn) {
     std::atomic<size_t> next{0};
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 0; t < std::max(1, threads); ++t)
         pool.emplace_back([&]() { for (size_t i = next++; i < n; i = next++) fn(i); });
     for (auto& t : pool) t.join();
@@ -695,7 +701,7 @@ std::vector<uint8_t> orientedRead(const SequenceStore& reads, size_t r, uint8_t 
 struct Pileup {
     std::vector<size_t> order, begin;
     const std::vector<Placed>* placed = nullptr;
-    void build(const std::vector<Placed>& p, size_t records) {
+    void build(const std::vector<Placed>& p, size_t records, int threads) {
         placed = &p;
         begin.assign(records + 1, 0);
         for (const Placed& x : p) if (x.ok()) ++begin[x.rec + 1];
@@ -703,9 +709,10 @@ struct Pileup {
         order.resize(begin[records]);
         std::vector<size_t> at(begin.begin(), begin.end() - 1);
         for (size_t r = 0; r < p.size(); ++r) if (p[r].ok()) order[at[p[r].rec]++] = r;
-        for (size_t i = 0; i < records; ++i)
+        secondlayer::parallel(records, threads, [&](size_t i) {
             ::steady::sort(order.begin() + static_cast<long>(begin[i]), order.begin() + static_cast<long>(begin[i + 1]),
                       [&](size_t a, size_t b) { return p[a].pos != p[b].pos ? p[a].pos < p[b].pos : a < b; });
+        });
     }
     // fn(read) for the reads of `rec` that start in [lo, hi)
     template <class F>
@@ -899,7 +906,7 @@ circlelr::SlipCounts countSlips(const Library& lib, const std::vector<const std:
 void circleLrTest(CircleLrRun& run, const VerifyBatch& batch, const std::vector<const std::string*>& recs,
                   const SequenceStore& reads, const std::vector<Placed>& placed, int k1, int lo, int med, int hi, int threads) {
     Pileup pile;
-    pile.build(placed, recs.size());
+    pile.build(placed, recs.size(), threads);
     const long maxRead = static_cast<long>(reads.maxReadLength());
     Library lib{&reads, &placed, &pile, lo, med, hi, 2 * maxRead + k1 + 64};
     std::vector<char> use(recs.size(), 1);
@@ -942,15 +949,20 @@ void circleLrTest(CircleLrRun& run, const VerifyBatch& batch, const std::vector<
     parallelFor(sites.size(), threads, [&](size_t i) {
         ctrl[i] = siteEvidence(lib, sites[i].rec, *recs[sites[i].rec], sites[i].at, 0, k1, kStartSlack, run.model, 1);
     });
-    std::vector<std::vector<double>> readL, pairL, lostL;
+    std::vector<std::vector<double>> readL, pairL, lostL, likely[3];
+    for (auto& v : likely) v.resize(ctrl.size());
+    parallelFor(ctrl.size(), threads, [&](size_t i) {
+        const SiteEvidence& e = ctrl[i];
+        if (!e.lr.empty()) likely[0][i] = circlelr::exitLikelihood(e.lr);
+        if (e.pairsThrough + e.pairsOut > 0) likely[1][i] = circlelr::exitLikelihood(e.pairsThrough, e.pairsOut);
+        if (e.pairsThrough + e.pairsOut + e.pairsLost > 0) likely[2][i] = circlelr::exitLikelihood(e.pairsThrough, e.pairsOut + e.pairsLost);
+    });
     std::vector<double> depth;
     double num = 0, den = 0;
     for (size_t i = 0; i < ctrl.size(); ++i) {
-        if (!ctrl[i].lr.empty()) readL.push_back(circlelr::exitLikelihood(ctrl[i].lr));
-        if (ctrl[i].pairsThrough + ctrl[i].pairsOut > 0)
-            pairL.push_back(circlelr::exitLikelihood(ctrl[i].pairsThrough, ctrl[i].pairsOut));
-        if (ctrl[i].pairsThrough + ctrl[i].pairsOut + ctrl[i].pairsLost > 0)
-            lostL.push_back(circlelr::exitLikelihood(ctrl[i].pairsThrough, ctrl[i].pairsOut + ctrl[i].pairsLost));
+        if (!likely[0][i].empty()) readL.push_back(std::move(likely[0][i]));
+        if (!likely[1][i].empty()) pairL.push_back(std::move(likely[1][i]));
+        if (!likely[2][i].empty()) lostL.push_back(std::move(likely[2][i]));
         depth.push_back(ctrl[i].through);
         if (i && sites[i].rec == sites[i - 1].rec) {
             const double a = ctrl[i - 1].through, b = ctrl[i].through, m = 0.5 * (a + b);
@@ -958,9 +970,9 @@ void circleLrTest(CircleLrRun& run, const VerifyBatch& batch, const std::vector<
             den += m * m;
         }
     }
-    run.reads = circlelr::fitBackground(readL);
-    run.pairs = circlelr::fitBackground(pairL);
-    run.pairsLost = circlelr::fitBackground(lostL);
+    run.reads = circlelr::fitBackground(readL, threads);
+    run.pairs = circlelr::fitBackground(pairL, threads);
+    run.pairsLost = circlelr::fitBackground(lostL, threads);
     run.cv2 = den > 0 ? std::max(0.0, num / den) : 0;
     ::steady::sort(depth.begin(), depth.end());
     run.shallow = depth.empty() ? 0 : std::max(1.0, depth[depth.size() / 20]);
@@ -1081,8 +1093,8 @@ std::vector<JunctionStats> verifyJunctions(const VerifyBatch& batch, const Seque
         recs[batch.candRecord[c]] = &batch.candCircle[c];
         candOf[batch.candRecord[c]] = static_cast<int>(c);
     }
-    const Index31 ix = buildIndex(recs);
-    run.indexKmers = ix.keys.size();
+    const WordPlaces ix(recs, kAnchorK, threads);
+    run.indexKmers = ix.size();
 
     // ---- place every read --------------------------------------------------------------------
     const size_t n = reads.size();
@@ -1128,7 +1140,7 @@ std::vector<JunctionStats> verifyJunctions(const VerifyBatch& batch, const Seque
     for (size_t r = 0; r < n; ++r)
         if (placed[r].ok() && candOf[placed[r].rec] >= 0) readsOf[static_cast<size_t>(candOf[placed[r].rec])].push_back(r);
 
-    for (size_t c = 0; c < batch.candRecord.size(); ++c) {
+    secondlayer::parallel(batch.candRecord.size(), threads, [&](size_t c) {
         JunctionStats& js = out[c];
         const std::string& R = batch.candCircle[c];
         const long T = static_cast<long>(R.size());
@@ -1172,7 +1184,7 @@ std::vector<JunctionStats> verifyJunctions(const VerifyBatch& batch, const Seque
                           ? static_cast<double>(js.clipReads) / static_cast<double>(js.spanReads + js.clipReads)
                           : 0.0;
         js.exitRatio = js.nearJoin ? static_cast<double>(js.exitsNearJoin) / static_cast<double>(js.nearJoin) : 0.0;
-    }
+    });
     return out;
 }
 
@@ -1222,8 +1234,8 @@ void applySeqEdit(RecordStageIn& in, RecordStageResult& res, RecordRow& row, siz
         recordEdit(res, i, "R3", "trim_end:" + why, next.size(), prev.size(), cut);
         row.trimBp += cut;
         // The removed bases are a duplicate of the record's own start. Where the piece is not a
-        // whole untrimmed scaffold the scaffold keeps them and the AGP tiles them from the record
-        // that holds them (writeAgpV2), like the bases the terminal trim removes.
+        // whole untrimmed scaffold the scaffold keeps them until it gives them up with the bases
+        // the terminal trim removed (giveUpHeldTwice).
         p.cutBackSeq = prev.substr(next.size()) + p.cutBackSeq;
     } else if (next.size() > prev.size() && next.compare(0, prev.size(), prev) == 0) {
         const size_t add = next.size() - prev.size();
@@ -1290,9 +1302,9 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
 
     // ---- F5: phiX174 spike-in screen ---------------------------------------------------------
     if (in.cfg.spikein) {
+        parallelFor(res.rows.size(), in.threads, [&](size_t i) { res.rows[i].phixFrac = phixKmerFraction(P[res.rows[i].piece].seq); });
         for (RecordRow& row : res.rows) {
             EmitPiece& p = P[row.piece];
-            row.phixFrac = phixKmerFraction(p.seq);
             ++res.st.screened;
             if (p.seq.size() < static_cast<size_t>(kAnchorK) || row.phixFrac < kSpikeinMinFrac) continue;
             row.spikein = true;
@@ -1317,6 +1329,7 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
         const bool useLr = in.cfg.circleLr != 0 && in.cfg.circ == CircMode::Verify;
         CircleLrRun lr;
         std::vector<ClosureRoutes> routes;
+        std::vector<std::vector<uint64_t>> walks;      // of every candidate; empty for a piece of a scaffold with gaps
         VerifyBatch lrBatch;
         lrBatch.k1 = std::max(1, g.k() - 1);
         for (size_t j = 0; j < res.rows.size(); ++j) {
@@ -1324,6 +1337,7 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
             const EmitPiece& p = P[row.piece];
             if (row.spikein || !hasCircular(p.tag)) continue;
             ClosureRoutes rt;
+            walks.emplace_back();
             row.candidate = true;
             ++res.st.candidates;
             if (row.phixFrac < 0) row.phixFrac = phixKmerFraction(p.seq);
@@ -1334,6 +1348,7 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
                 row.closure = closeWalk(p.seq, walk, g);
                 if (in.cfg.ringProof) lookForTurns(row.closure, walk, g);
                 if (useLr) rt = closureRoutes(p.seq, walk, g);
+                walks.back() = walk;
             }
             // A closure the release already calls isolated stays a candidate route when the region has none.
             if (useLr && !rt.closed && row.closure.closed && row.closure.isolated == 1) {
@@ -1424,7 +1439,8 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
                 if (cd.circular()) {
                     const ClosureRoutes::Route& rt = routes[c].routes[cd.allele.best];
                     row.passG = row.passI = true;
-                    if (rt.circle != row.closure.seq || !row.closure.closed) {
+                    const bool another = rt.circle != row.closure.seq || !row.closure.closed;
+                    if (another) {
                         row.closure.mode = rt.segments ? Closure::Via : Closure::Self;
                         row.closure.seq = rt.circle;
                         row.closure.viaSeg = rt.segments ? rt.name : "";
@@ -1435,6 +1451,16 @@ RecordStageResult applyRecordStage(RecordStageIn& in) {
                     }
                     row.closure.closed = true;
                     row.closure.isolated = 1;
+                    // The turns were looked for in the circle that the graph closed, if it closed one: they are asked of the circle the reads chose.
+                    if (another && in.cfg.ringProof && in.cfg.ringRoutes) {
+                        const long before = row.closure.turn;
+                        row.closure.turn = -1;
+                        row.closure.turnAt.clear();
+                        row.closure.neighbours.clear();
+                        lookForTurns(row.closure, walks[c], g);
+                        if (row.closure.turn != before)
+                            fired::add(fired::RingProofRoutes, 1, "piece=" + std::to_string(row.piece) + " length=" + std::to_string(p.seq.size()) + " turn_before=" + std::to_string(before) + " turn=" + std::to_string(row.closure.turn));
+                    }
                 }
             }
             if (row.passJ) ++res.st.passJ;
@@ -1599,7 +1625,7 @@ bool writeRepliconsTsv(const std::string& path, const RecordStageResult& r,
         auto num = [&](bool show, size_t v) { return show ? std::to_string(v) : std::string("-"); };
         std::fprintf(f, "%s\t%zu\t%s\t%s\t%d\t%s\t%s\t%zu\t%zu\t%zu\t%zu\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t"
                         "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
-                     p.name.c_str(), p.seq.size(), row.spikein ? "spikein" : classOf(p.tag).c_str(),
+                     p.name.c_str(), p.length(), row.spikein ? "spikein" : classOf(p.tag).c_str(),
                      row.topology.c_str(), cand ? 1 : 0, row.verdict.c_str(), row.edit.c_str(), row.lenBefore,
                      row.trimBp, row.insertBp, row.kMinusOneTrim,
                      cand ? closureName(c.mode) : "-",

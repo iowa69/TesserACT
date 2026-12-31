@@ -32,8 +32,26 @@ struct CorrectionStats {
 // less; a value above the read length masks nothing while still correcting. It is a
 // parameter because masking and the abundance cutoff remove the SAME low-coverage
 // bases, so separating them is the only way to measure either.
+// TESSERACT_JUDGED_MASK: a stretch without trusted words is masked for what stands beside it, not for its length. Where the
+// depth falls from n reads to less than the floor from one word to the next, either all the other reads end at this very word,
+// or the base was read wrongly. A read ends at a given word once in its words, so a sudden fall from many reads is an error at
+// any depth, a fall from two is the thin end of a genome, and one sample may hold both.
+struct HiddenStretch;                 // last_witness.h
+struct JudgedMask {
+    bool on = false;
+    double wrongBase = 0;     // rate at which this library's bases are wrong
+    uint32_t floor = 2;       // fewest reads of a trusted word
+    double lossRatio = 100;   // a true letter masked in a read that bridges two trusted stretches costs a join
+    const struct LetterRates* letters = nullptr;   // letter_rates.h; learned here when not given
+    std::vector<HiddenStretch>* hidden = nullptr;    // filled with the letters that were visible before (TESSERACT_LAST_WITNESS)
+    double tailRatio = 3;     // in one that ends beyond the last trusted word, a few letters; a wrong tail kept hides a true overlap
+    // a true base lost weighs as much as so many false ones kept: the graph clears a false end, nothing brings a lost base back
+};
 CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k, int threads,
                              uint32_t minMaskRun = 8,
-                             std::vector<uint32_t>* maskedReadIds = nullptr);
+                             std::vector<uint32_t>* maskedReadIds = nullptr, const JudgedMask& judged = JudgedMask());
+
+// Chance that so many of the n - 1 other reads over a word end within the next `reach` words that fewer than `floor` go on.
+double coverageFalls(uint32_t n, uint32_t floor, double reach, double wordsPerRead);
 
 }  // namespace ts

@@ -3,6 +3,10 @@
 // Pure part: Poisson limit against its definition; the likelihood ratio against an independent evaluation
 // (closed-form thinning integral, explicit double loop); refusals; a simulated library at 0.3x to 100x.
 // Resolver part: one and two crossing pairs join with the flag, not without; audit and 0 change nothing;
+// TESSERACT_SCAFFOLD_CLASSES: rates of false links and fits of the reads by depth, against made-up classes; a pair whose
+// reads fit as badly as those of false pairs is refused, the same pair with clean reads joins; 0 changes nothing.
+// TESSERACT_SCAFFOLD_PRICE: the bar.
+// TESSERACT_ODDS_RIVAL_SUM: a join by 60 links is refused when 40 lead to a rival at either end;
 // MUST REFUSE a rival end, a rival inside a chain, a graph continuation, a ring, both sides of a short chain.
 #include <algorithm>
 #include <cmath>
@@ -10,6 +14,7 @@
 #include <map>
 #include <random>
 
+#include "rule_count.h"
 #include "steady_draws.h"
 #include "join_odds.h"
 #include "test_env.h"
@@ -229,6 +234,153 @@ void levelTests() {
     }
 }
 
+// ---- by class ----
+
+void classTests() {
+    bool rises = true;
+    for (double x = 0.01; x < 1e6; x *= 1.07) rises &= jo::depthClass(x) <= jo::depthClass(x * 1.07) && jo::depthClass(x) >= 0 && jo::depthClass(x) < jo::kDepthClasses;
+    for (int q = 1; q < jo::kDepthClasses; ++q) rises &= jo::depthClass(jo::depthOfClass(q) * 1.001) == q && jo::depthClass(jo::depthOfClass(q) * 0.999) == q - 1;
+    expect(rises && jo::depthClass(0) == 0 && jo::depthClass(-1) == 0, "classes of depth: in order, none missing, each begins where it says");
+    expect(jo::fitClass(0) == 0 && jo::fitClass(3) == 3 && jo::fitClass(5) == 4 && jo::fitClass(6) == 5 && jo::fitClass(19) == 6 && jo::fitClass(300) == jo::kFits - 1, "classes of fit");
+
+    std::mt19937_64 rng(3);
+    draws::uniform_real_distribution<double> U(0, 1);
+    {   // the chances at the ends against every pair written out
+        std::vector<std::vector<int>> reads(3);
+        std::vector<std::vector<double>> at(jo::kDepthClasses, std::vector<double>(101, 0.0));
+        const int cls[3] = {4, 9, 30};
+        for (int c = 0; c < 3; ++c) for (int i = 0; i < 40; ++i) { reads[static_cast<size_t>(c)].push_back(1 + static_cast<int>(U(rng) * 100)); ++at[static_cast<size_t>(cls[c])][static_cast<size_t>(reads[static_cast<size_t>(c)].back())]; }
+        jo::ClassPairs got;
+        jo::addEndPairs(got, at, 120);
+        bool same = true;
+        for (size_t a = 0; a < 3; ++a)
+            for (size_t b = a; b < 3; ++b) {
+                double n = 0;
+                for (const int x : reads[a]) for (const int y : reads[b]) n += x + y >= 120;
+                same &= std::fabs(got(cls[a], cls[b]) - 0.5 * n) < 1e-6 && got(cls[a], cls[b]) == got(cls[b], cls[a]);   // unlike classes: half here, half there; of one class n names each pair twice
+            }
+        expect(same, "pairs of reads that are too long for their ends: as many as counted one by one");
+    }
+
+    const int W = 640, thin = jo::depthClass(1.0), deep = jo::depthClass(16.0);
+    const auto h = bell(320, 80, 700);
+    {   // nothing impossible seen: the one rate of the sample, and the fit says nothing
+        jo::ClassCounts n;
+        n.deepPairs.add(deep, deep, 1e9);
+        n.home[static_cast<size_t>(deep)] = {4000, 2000, 1000, 300, 100, 10, 1, 1};
+        const jo::Calibration c = jo::calibrate(h, 10, W, 0, 0, 0, 1e9);
+        const jo::ClassOdds k(n, c);
+        bool one = k.rate(thin, thin) == c.falseRate && k.rate(deep, deep) == c.falseRate;
+        for (int d = 0; d < jo::kFits; ++d) one &= k.fit(deep, deep, d) < 1.05 && k.fit(deep, deep, d) > (d < 5 ? 0.95 : 0.4);   // three fits hold twelve pairs of 7,412
+        n.endPairs.add(thin, thin, 1e4);
+        n.endPlaces.add(thin, thin, 6);
+        expect(one && jo::ClassOdds(n, c).rate(thin, thin) == c.falseRate, "without impossible links, or with a handful, the odds are those of one rate");
+    }
+    // A mixture: chains at 1x draw 20 times as many false pairs as those at 16x, and the reads of false pairs fit badly.
+    const double rate[2][2] = {{2e-5, 5e-6}, {5e-6, 1e-6}}, chances[2][2] = {{1e7, 5e8}, {0, 1e10}};
+    const double homeFit[8] = {0.60, 0.25, 0.10, 0.04, 0.01, 0, 0, 0}, falseFit[8] = {0.10, 0.15, 0.15, 0.15, 0.15, 0.15, 0.10, 0.05};
+    const auto fitOf = [&](const double* share) { double u = U(rng); int d = 0; while (d < 7 && u >= share[d]) u -= share[d++]; return d; };
+    const int cls[2] = {thin, deep};
+    jo::ClassCounts n;
+    double all = 0, could = 0;
+    for (int a = 0; a < 2; ++a)
+        for (int b = a; b < 2; ++b)
+            for (const bool atEnds : {false, true}) {
+                const double x = chances[a][b] * (atEnds ? 0.2 : 1);
+                const auto seen = draws::poisson_distribution<long long>(rate[a][b] * x)(rng);
+                (atEnds ? n.endPairs : n.deepPairs).add(cls[a], cls[b], x);
+                (atEnds ? n.endPlaces : n.deepPlaces).add(cls[a], cls[b], static_cast<double>(seen));
+                for (long long i = 0; i < seen; ++i) ++n.strange[static_cast<size_t>(cls[std::min(a, b)])][static_cast<size_t>(fitOf(falseFit))];
+                if (!atEnds) { all += static_cast<double>(seen); could += x; }
+            }
+    for (int i = 0; i < 20000; ++i) ++n.home[static_cast<size_t>(cls[i % 2])][static_cast<size_t>(fitOf(homeFit))];
+    const jo::Calibration c = jo::calibrate(h, 10, W, static_cast<long long>(all), static_cast<long long>(all), static_cast<long long>(all / 5), could);
+    const jo::ClassOdds k(n, c);
+    for (int a = 0; a < 2; ++a)
+        for (int b = a; b < 2; ++b) {
+            const double got = k.rate(cls[a], cls[b]) / std::max(rate[a][b], c.falseRate);
+            expect(got > 0.8 && got < 1.6 && k.rate(cls[a], cls[b]) == k.rate(cls[b], cls[a]), "the rate of a class is found again: " + std::to_string(got));
+        }
+    bool falls = true, found = true;
+    for (int q = 0; q < jo::kDepthClasses; ++q) for (int d = 1; d < jo::kFits; ++d) falls &= k.fit(q, q, d) <= k.fit(q, q, d - 1);
+    for (int d = 0; d < 4; ++d) found &= std::fabs(k.fit(thin, deep, d) / (homeFit[d] / falseFit[d]) - 1) < 0.35;
+    expect(falls && found && k.fit(thin, thin, 7) < 0.1, "the fit factors are found again and never rise with the letters that differ");
+
+    // 200 ends of each kind, half of them with a neighbour across a dropout.
+    draws::normal_distribution<double> length(320, 80);
+    struct Tally { long right = 0, wrong = 0; double promised = 0; } one[2], by[2], low[2];      // low: by class, at 10 to 1
+    for (int rep = 0; rep < 60; ++rep) {
+        const int P = 400;
+        const auto kind = [&](int p) { return p / 2 % 2; };
+        std::vector<std::vector<int>> reach(P);
+        for (int p = 0; p < P; ++p) {
+            const int m = draws::poisson_distribution<int>((kind(p) ? 16.0 : 1.0) * W / 300.0)(rng);
+            for (int i = 0; i < m; ++i) reach[static_cast<size_t>(p)].push_back(1 + static_cast<int>(U(rng) * W));
+        }
+        std::map<std::pair<int, int>, std::vector<std::pair<int, int>>> links;       // span, fit
+        for (int i = 0; i < P / 2; i += 2) {
+            const double t = U(rng), gap = -20 + 200 * U(rng);
+            for (const int x : reach[static_cast<size_t>(i)]) {
+                const double y = length(rng) - x - gap;
+                if (y >= 25 && U(rng) < t) links[{i, i + 1}].push_back({x + static_cast<int>(y), fitOf(homeFit)});
+            }
+        }
+        for (int i = 0; i < P; ++i)
+            for (int j = i + 1; j < P; ++j) {
+                const double mu = rate[std::min(kind(i), kind(j))][std::max(kind(i), kind(j))] * static_cast<double>(reach[static_cast<size_t>(i)].size() * reach[static_cast<size_t>(j)].size());
+                const int m = mu > 0 ? draws::poisson_distribution<int>(mu)(rng) : 0;
+                for (int q = 0; q < m; ++q) links[{i, j}].push_back({2 + static_cast<int>(U(rng) * W), fitOf(falseFit)});
+            }
+        std::vector<double> sumOne(P, 0.0), sumBy(P, 0.0), first, second;
+        for (const auto& kv : links) {
+            jo::Evidence e;
+            std::vector<int> fits;
+            for (const auto& l : kv.second) { e.spans.push_back(l.first); fits.push_back(l.second); }
+            std::sort(fits.begin(), fits.end());
+            const auto i = static_cast<size_t>(kv.first.first), j = static_cast<size_t>(kv.first.second);
+            e.reachI = reach[i];
+            e.reachJ = reach[j];
+            e.minGap = -126;
+            e.minAnchor = 25;
+            const int a = cls[kind(kv.first.first)], b = cls[kind(kv.first.second)];
+            double r1 = 0;
+            const double r2 = jo::likelihoodRatio(e, c, k.rate(a, b), &r1) * k.fit(a, b, fits[fits.size() / 2]);
+            if (rep == 0 && first.size() < 50) expect(r1 == jo::likelihoodRatio(e, c), "the ratio at one rate is that of the release");
+            first.push_back(r1);
+            second.push_back(r2);
+            for (const size_t p : {i, j}) { sumOne[p] += r1; sumBy[p] += r2; }
+        }
+        size_t at = 0;
+        for (const auto& kv : links) {
+            const auto i = static_cast<size_t>(kv.first.first), j = static_cast<size_t>(kv.first.second);
+            const bool ok = i % 2 == 0 && j == i + 1 && i < P / 2;
+            const int q = std::min(kind(kv.first.first), kind(kv.first.second));
+            const auto judge = [&](Tally& t, double r, const std::vector<double>& sum, double price) {
+                const double odds = jo::posteriorOdds(r, std::max(0.0, sum[i] - r), std::max(0.0, sum[j] - r), P);
+                if (!jo::accept(odds, price)) return;
+                ++(ok ? t.right : t.wrong);
+                t.promised += 1 / (1 + odds);
+            };
+            judge(one[q], first[at], sumOne, 100);
+            judge(by[q], second[at], sumBy, 100);
+            judge(low[q], second[at], sumBy, 10);
+            ++at;
+        }
+    }
+    std::printf("class      one rate: right wrong promised   by class: right wrong promised   at 10 to 1: right wrong promised\n");
+    for (int q = 0; q < 2; ++q) std::printf("%-10s %15ld %5ld %8.1f %17ld %5ld %8.1f %19ld %5ld %8.1f\n", q ? "16x" : "1x", one[q].right, one[q].wrong, one[q].promised, by[q].right, by[q].wrong, by[q].promised, low[q].right, low[q].wrong, low[q].promised);
+    expect(one[0].wrong > 5 * one[0].promised && one[0].wrong * 20 > one[0].right, "one rate for the sample: many more wrong links between thin chains than promised");
+    for (int q = 0; q < 2; ++q) {
+        expect(by[q].wrong <= 2 * by[q].promised + 3 && by[q].wrong * 50 <= by[q].right, "by class: no more wrong links than promised");
+        expect(low[q].wrong <= 2 * low[q].promised + 3, "by class: nor at a bar of 10 to 1");
+    }
+    expect(by[1].right > one[1].right, "deep chains: the fit of the reads brings right links that one rate leaves open");
+    {   // thin chains pay for the bar with right links; at the lower one more of them are made than at one rate, for every wrong one
+        expect(low[0].right > 3 * by[0].right && low[0].right * one[0].wrong > one[0].right * low[0].wrong, "thin chains: more right links for each wrong one than at one rate");
+    }
+    expect(jo::accept(60, 50) && !jo::accept(60) && !jo::accept(60, 200), "the bar is 100 unless another is asked for");
+}
+
 // ---- the resolver -----------------------------------------------------------------------------------
 
 struct Fixture {
@@ -376,6 +528,91 @@ void resolverTests() {
     }
 }
 
+// Four chains, each with a short unitig at either end, so that the release's count of links to a unitig sees nothing and the odds decide.
+// 60 links A-J, 40 A-K and L-J: the rivals are many times the number of ends, and the join is still 1e16 times likelier than they are.
+void rivalsAreAddedUp() {
+    Fixture fx({100, 19860, 100, 100, 19860, 100, 100, 19860, 100, 100, 19860, 100});
+    fx.pairs.clear();
+    std::mt19937 rng(7);
+    draws::normal_distribution<double> length{400, 50};
+    const auto frag = [&] { return static_cast<size_t>(std::clamp(length(rng), 210.0, 590.0)); };
+    std::vector<std::string> chain;
+    for (unsigned i = 0; i < 4; ++i) {
+        chain.push_back(dna(20000, 800 + i));
+        const std::string& x = chain.back();
+        fx.graph.nodes[3 * i].seq = x.substr(0, 100);
+        fx.graph.nodes[3 * i + 1].seq = x.substr(70, x.size() - 140);
+        fx.graph.nodes[3 * i + 2].seq = x.substr(x.size() - 100);
+        wpr::edge(fx.graph, 3 * i, 3 * i + 1);
+        wpr::edge(fx.graph, 3 * i + 1, 3 * i + 2);
+        for (size_t n = 0; n < x.size() / 10; ++n) { const size_t f = frag(); wpr::fragment(fx.pairs, x, rng() % (x.size() - f), f); }
+    }
+    for (int i = 0; i < 12; ++i) {        // false pairs, which the odds are calibrated on
+        const std::string a = chain[rng() % 4].substr(1200 + rng() % 17600, 100), b = chain[rng() % 4].substr(1200 + rng() % 17600, 100);
+        fx.pairs.push_back({rng() % 2 ? a : rc(a), rng() % 2 ? b : rc(b)});
+    }
+    const auto link = [&](const std::string& left, const std::string& right, int n) {   // no read lies on the short unitigs
+        const std::string hap = left + dna(20, 99) + right;
+        while (n > 0) {
+            const size_t f = frag(), x = 175 + rng() % 200;
+            if (f < x + 20 + 175) continue;
+            wpr::fragment(fx.pairs, hap, left.size() - x, f);
+            --n;
+        }
+    };
+    link(chain[0], chain[1], 60);
+    link(chain[0], chain[2], 40);
+    link(rc(chain[3]), chain[1], 40);
+    expect(verdict(fx.run("1"), "join"), "all places less the own one: the rivals of the join are lost, and it is made");
+    setFlag("TESSERACT_ODDS_RIVAL_SUM", "1");
+    const wpr::Run on = fx.run("1");
+    expect(on.stats.scaffoldJoins == 0 && !verdict(on, "join"), "MUST REFUSE: 60 links against 40 to a rival at either end, with the rivals added up");
+    const size_t told = ts::fired::count(ts::fired::OddsRivalSum);
+    expect(told > 0, "the log names the joins that the switch refuses");
+    Fixture two({6000, 6000, 6000, 6000});
+    two.link(0, 1, 2);
+    expect(two.run("1").stats.scaffoldJoins == 1 && ts::fired::count(ts::fired::OddsRivalSum) == told, "a join without a rival is made as before");
+    setFlag("TESSERACT_ODDS_RIVAL_SUM", nullptr);
+}
+
+// 90 false pairs between insides of the chains, whose reads differ from the text in eight letters; then one pair across a gap.
+void badlyFittingReads() {
+    const auto spoil = [](std::string read, unsigned seed) {      // the last 45 letters: the words before them still find the place
+        for (size_t i = 0; i < 4; ++i) { char& c = read[read.size() - 2 - 11 * i]; c = "ACGT"[(std::string("ACGT").find(c) + 1 + (seed + i) % 3) % 4]; }
+        return read;
+    };
+    const auto made = [&](bool clean) {
+        Fixture fx(std::vector<size_t>(6, 20000));
+        std::mt19937 rng(21);
+        for (unsigned i = 0; i < 90; ++i) {
+            const size_t a = rng() % 6, b = (a + 1 + rng() % 5) % 6;
+            const std::string x = fx.s[a].substr(1200 + rng() % 17600, 100), y = fx.s[b].substr(1200 + rng() % 17600, 100);
+            fx.pairs.push_back({spoil(rng() % 2 ? x : rc(x), i), spoil(rng() % 2 ? y : rc(y), i + 1)});
+        }
+        fx.link(0, 1, 1);
+        if (!clean) { fx.pairs.back().first = spoil(fx.pairs.back().first, 5); fx.pairs.back().second = spoil(fx.pairs.back().second, 6); }
+        return fx;
+    };
+    const Fixture clean = made(true), spoiled = made(false);
+    const wpr::Run release = spoiled.run("1");
+    setFlag("TESSERACT_SCAFFOLD_CLASSES", "0");
+    const wpr::Run zero = spoiled.run("1");
+    expect(release.stats.scaffoldJoins == 1 && zero.contigs == release.contigs && zero.log == release.log, "without the switch a badly fitting pair joins, and 0 is the same to the letter");
+    setFlag("TESSERACT_SCAFFOLD_CLASSES", "1");
+    const size_t told = ts::fired::count(ts::fired::ScaffoldClasses);
+    const wpr::Run good = clean.run("1"), bad = spoiled.run("1");
+    const auto row = [](const wpr::Run& r) { const auto all = lines(r.log, "[scaf-odds-pair]"); return all.size() == 1 ? all[0] : std::string(); };
+    std::printf("%s\n%s\n", row(good).c_str(), row(bad).c_str());
+    expect(good.stats.scaffoldJoins == 1 && field(row(good), "fit") == 0, "one pair whose reads fit joins");
+    expect(bad.stats.scaffoldJoins == 0 && verdict(bad, "odds") && field(row(bad), "fit") == 5, "MUST REFUSE: one pair whose reads fit like those of false pairs");
+    expect(ts::fired::count(ts::fired::ScaffoldClasses) == told + 1, "the log counts the link that the switch refuses");
+    expect(lines(bad.log, "[scaf-odds-class]").size() == 1 && lines(bad.log, "[scaf-odds-classes]").size() == 1, "chains of one depth are one class in the log");
+    setFlag("TESSERACT_SCAFFOLD_PRICE", "1");
+    expect(field(lines(spoiled.run("1").log, "[scaf-odds-classes]")[0], "price") == 1, "the bar can be set");
+    setFlag("TESSERACT_SCAFFOLD_PRICE", nullptr);
+    setFlag("TESSERACT_SCAFFOLD_CLASSES", nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -383,6 +620,14 @@ int main() {
     wpr::resolverBaseline();
     pureTests();
     levelTests();
+    classTests();
     resolverTests();
+    rivalsAreAddedUp();
+    badlyFittingReads();
+    // everything the resolver must refuse or join with one rate, it refuses or joins by class too
+    setFlag("TESSERACT_SCAFFOLD_CLASSES", "1");
+    resolverTests();
+    rivalsAreAddedUp();
+    setFlag("TESSERACT_SCAFFOLD_CLASSES", nullptr);
     return finish("test_join_odds");
 }

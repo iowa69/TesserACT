@@ -95,12 +95,17 @@ struct Done {
     std::vector<size_t> origin;
     std::vector<Cut> cuts;
     std::vector<Rewrite> rewrites;
+    std::vector<Place> untied;                             // not opened: no molecule ties the two sides, others leave and come, and the odds are for two texts, but not 100 to 1
     int reach = 0;                                         // length of a molecule
     std::string idle;                                      // why nothing was asked
 };
 
+// Letters [from, to) of a contig that another step has proven to be one molecule, and how sure it is (depth_floor.h). A place inside is a mosaic only
+// when the molecules say so against that, too: its odds have to be higher by so many bits.
+struct Held { int contig = 0, from = 0, to = 0; double bits = 0; };
+
 // The whole step on contigs. In modes 1 and 3 new contigs are added behind the old ones; origin: for every contig, the one it was part of.
-Done run(std::vector<std::string>& contigs, size_t least, const std::vector<certainty::Library>& libraries, int threads, int mode);
+Done run(std::vector<std::string>& contigs, size_t least, const std::vector<certainty::Library>& libraries, int threads, int mode, const std::vector<Held>& held = {});
 
 }  // namespace mosaic
 }  // namespace ts

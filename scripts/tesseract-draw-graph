@@ -32,14 +32,18 @@ find_plastr() {
     return 1
 }
 PLASTR="$(find_plastr)" || { echo "plastr was not found (install it, or set PLASTR_BIN)" >&2; exit 127; }
+# The folder the graph really lies in, following symlinks without readlink -f (macOS has it since version 12.3 only).
+gfa="$1"
+while [ -h "$gfa" ] && [ -e "$gfa" ]; do to="$(readlink "$gfa")"; case "$to" in /*) gfa="$to" ;; *) gfa="$(dirname "$gfa")/$to" ;; esac; done
+folder="$(CDPATH= cd "$(dirname "$gfa")" && pwd -P)"
 # Node may live beside plastr (a conda environment) without being on the PATH.
 PATH="$(dirname "$PLASTR"):$PATH"
 
 args=(draw "$1" -o "$2"
   "--min-length=${DRAW_MIN_LENGTH:-1000}" "--max-nodes=${DRAW_MAX_NODES:-5000}"
   "--colour=${DRAW_COLOUR:-depth}" "--seed=${DRAW_SEED:-1}"
-  "--title=${DRAW_TITLE:-Assembly graph ($(basename "$(dirname "$(readlink -f "$1")")"))}")
-contigs="$(dirname "$(readlink -f "$1")")/contigs.fasta"   # names the plasmids, for a plastr that marks them
+  "--title=${DRAW_TITLE:-Assembly graph ($(basename "$folder"))}")
+contigs="$folder/contigs.fasta"   # names the plasmids, for a plastr that marks them
 if [ -s "$contigs" ] && "$PLASTR" draw --help 2>/dev/null | grep -q -- --contigs; then args+=("--contigs=$contigs"); fi
 if [ $# -eq 3 ] && [ -s "$3" ]; then args+=("--highlight=$3"); fi
 exec "$PLASTR" "${args[@]}"

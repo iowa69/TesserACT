@@ -67,6 +67,7 @@ int main() {
     const pid_t child = fork();
     if (child == 0) {
         setpgid(0, 0);
+        std::signal(SIGINT, SIG_DFL);   // a test started in the background by a script inherits "ignored", and the engine keeps to that
         report_graph::render(gfa.string(), root.string());
         _exit(0);
     }

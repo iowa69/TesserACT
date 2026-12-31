@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
 #include <unistd.h>
 #include "test_env.h"   // 1.4-dev: fix 40, clear the ambient TESSERACT_* first
 
@@ -180,7 +181,7 @@ auto slashName(int mate) {
 
 int main() {
     testenv::clearTesseractEnv();
-    char tmpl[] = "/tmp/tesseract_v3_io_XXXXXX";
+    testenv::Scratch tmpl("tesseract_v3_io");
     const char* tmpdir = std::getenv("TMPDIR");
     std::string pattern = std::string(tmpdir && *tmpdir ? tmpdir : "/tmp") + "/tesseract_v3_io_XXXXXX";
     std::vector<char> buf(pattern.begin(), pattern.end());
@@ -294,6 +295,46 @@ int main() {
         const Result r = load({single(at("pad.fq.gz"))});
         expectOk("fix 18 control: gzip followed by 512 NUL bytes", r, kReads);
         check(r.digest == ref.digest, "fix 18 control: padded gzip == plain reads");
+    }
+    {
+        // What stands behind a complete member is another member, or zero bytes. gzread() took
+        // anything else for padding too, and the rest of the reads was gone without a word.
+        const std::string first = fastq(0, 800, plainName), rest = fastq(800, kReads, plainName);
+        writeGz(at("h1.gz"), first);
+        writeGz(at("h2.gz"), rest);
+        std::string a, b;
+        for (std::string* s : {&a, &b}) {
+            std::ifstream f(s == &a ? at("h1.gz") : at("h2.gz"), std::ios::binary);
+            s->assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        std::string damaged = b;
+        damaged[0] = damaged[1] = 0;
+        writeText(at("header0.fq.gz"), a + damaged);
+        expectFail("a second member whose first bytes are zero", load({single(at("header0.fq.gz"))}), "damaged gzip data");
+        damaged = b;
+        damaged[1] = 'x';
+        writeText(at("header.fq.gz"), a + damaged);
+        expectFail("a second member with a damaged header", load({single(at("header.fq.gz"))}), "incorrect header check");
+        writeText(at("joined.fq.gz"), a + rest);
+        expectFail("plain text joined to a gzip file", load({single(at("joined.fq.gz"))}), "incorrect header check");
+        writeText(at("header_cut.fq.gz"), a + b.substr(0, 5));
+        expectFail("a second member cut inside its header", load({single(at("header_cut.fq.gz"))}), "unexpected end of file");
+        damaged = a + b;
+        damaged[a.size() - 6] = static_cast<char>(damaged[a.size() - 6] ^ 1);
+        writeText(at("crc.fq.gz"), damaged);
+        expectFail("a first member with a wrong checksum", load({single(at("crc.fq.gz"))}), "incorrect data check");
+        writeGz(at("nothing.gz"), "");
+        std::ifstream f(at("nothing.gz"), std::ios::binary);
+        const std::string none((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        writeText(at("three.fq.gz"), none + a + none + b + none);
+        const Result r = load({single(at("three.fq.gz"))});
+        expectOk("members without text between the others", r, kReads);
+        check(r.digest == ref.digest, "members without text: same reads as plain");
+        // Zero bytes only: padding for gzip -t, so the reads before them are used and a warning is given.
+        writeText(at("zeros.fq.gz"), a + std::string(3u << 20, '\0'));
+        expectOk("3 MiB of zero bytes behind a member", load({single(at("zeros.fq.gz"))}), 800);
+        writeText(at("zeros_more.fq.gz"), a + std::string(3u << 20, '\0') + b);
+        expectFail("a member behind zero bytes", load({single(at("zeros_more.fq.gz"))}), "damaged gzip data");
     }
     {
         writeGz(at("empty.fq.gz"), "");
@@ -453,6 +494,57 @@ int main() {
         const Result r = load({pair(at("p_1.fq"), at("p_2.fq")), single(at("se.fq"))});
         expectOk("fix 32 control: distinct files in a pair and a single-end library", r, 3 * kReads);
         counterCheck(r.stats.files == 3 && r.stats.records == 3 * kReads, "fix 32 control: counters files=3 records=6000");
+    }
+
+    // ---------------------------------------------------------------- Phred+64 qualities are said, and read as before
+    {
+        auto warned = [&](const std::string& low, const std::string& high) {
+            std::string text;
+            for (size_t i = 0; i < 50; ++i) text += "@q" + std::to_string(i) + "\n" + seqs[i] + "\n+\n" + std::string(kLen / 2, high[0]) + std::string(kLen / 2, low[0]) + "\n";
+            writeText(at("qual.fq"), text);
+            std::fflush(stderr);
+            const int kept = dup(2), file = open(at("said.txt").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            dup2(file, 2);
+            const Result r = load({single(at("qual.fq"))});
+            std::fflush(stderr);
+            dup2(kept, 2);
+            close(kept);
+            close(file);
+            check(r.ok && r.reads == 50, "qualities " + low + high + ": loads");
+            std::ifstream f(at("said.txt"));
+            return has(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()), "look like Phred+64");
+        };
+        check(warned("F", "f") && warned("@", "h"), "Phred+64 qualities: a warning");
+        check(!warned("#", "J") && !warned("F", "F") && !warned("I", "J") && !warned("?", "h"), "Phred+33 qualities: no warning");
+    }
+
+    // ---------------------------------------------------------------- paired files without a read beside single reads
+    {
+        // As a merger leaves them that merged every pair. No read may count as paired then.
+        writeText(at("none_1.fq"), "");
+        writeText(at("none_2.fq"), "");
+        writeText(at("odd.fq"), fastq(0, 3, plainName));
+        writeText(at("even.fq"), fastq(3, 7, plainName));
+        auto paired = [&](const std::vector<ts::Library>& libs) {
+            ts::SequenceStore st;
+            std::string error;
+            if (!st.load(libs, 2, error)) return std::string("refused: ") + error;
+            bool mates = false;
+            for (size_t i = 0; i < st.size(); ++i) mates = mates || st.hasMate(i);
+            return std::to_string(st.size()) + " reads, paired " + std::to_string(st.pairedReads()) + (mates || st.paired() ? ", mates" : "");
+        };
+        const ts::Library none = pair(at("none_1.fq"), at("none_2.fq")), odd = single(at("odd.fq")), even = single(at("even.fq"));
+        const auto is = [&](const std::string& what, const std::vector<ts::Library>& libs, const char* wanted) {
+            const std::string got = paired(libs);
+            check(got == wanted, what + ": " + got);
+        };
+        is("empty pair, odd singles", {none, odd}, "3 reads, paired 0");
+        is("empty pair, two single files", {none, odd, even}, "7 reads, paired 0");
+        is("single files before the empty pair", {odd, even, none}, "7 reads, paired 0");
+        is("empty interleaved file, odd singles", {inter(at("none_1.fq")), odd}, "3 reads, paired 0");
+        is("singles alone", {odd, even}, "7 reads, paired 0");
+        is("an empty pair, a pair and singles", {none, pair(at("p_1.fq"), at("p_2.fq")), odd}, "4003 reads, paired 4000, mates");
+        is("a pair alone", {pair(at("p_1.fq"), at("p_2.fq"))}, "4000 reads, paired 4000, mates");
     }
 
     std::filesystem::remove_all(dir);

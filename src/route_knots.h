@@ -24,7 +24,7 @@
 // steps (counter addTrusted). That keeps a road, it takes none away; the choice is still made in the final graph.
 // Why that step: of 20 length differences in ten libraries whose right road is not in the final graph (k = 99 or 127), 9
 // have every word of 77 bases in two reads or more; at 87 two of them are left. The other 11 lack words of 77 as well.
-// Not proven on real data: in the two libraries assembled with it (fix 6, fix 4) the 26 and 52 roads added no word. Likely
+// Not proven on real data: in the two libraries assembled with it the 26 and 52 roads added no word. Likely
 // the knots that need it have more than kMaxPieces pieces at k = 77. It repairs a synthetic tandem.
 //
 // TESSERACT_THIN_CORES=1 cuts finished contigs and does not know these walks: it must be told before both are used.
@@ -49,7 +49,9 @@ constexpr size_t kEndLength = 1000;         // an end is at least this long ...
 constexpr double kEndDepth = 1.6;           // ... and at most this many times as deep as the genome
 constexpr size_t kBaseLength = 5000;        // the genome's depth is read from unitigs at least this long
 constexpr double kSingleDepth = 0.6;        // the library is learned on ends at least this deep: no thin plasmids
-constexpr int kMaxPieces = 20;              // larger knots are left to the resolver
+constexpr int kMaxPieces = 20;              // larger knots are left to the resolver. This bounds the roads, not the work: that grows
+                                            // with the cube of the bases inside, and a long unitig deeper than kEndDepth is inside.
+                                            // The work is bounded by the solver (makeRouteSolver, kKnotLimit); see [route-solver-work]
 constexpr size_t kMaxPairs = 120000;        // a knot with more pairs (a very deep plasmid) too
 constexpr size_t kReach = 2100;             // no pair reaches further into an end
 constexpr double kSample = 800000;          // pairs to learn from

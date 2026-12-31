@@ -435,7 +435,7 @@ void simulatedRepeatTest() {
                             while (x == o) x = "ACGT"[rng() & 3];
                         }
                     std::vector<std::string> locus;
-                    for (int c = 0; c < copies; ++c) locus.push_back(rnd(1500) + cp[static_cast<size_t>(c)] + rnd(1500));
+                    for (int c = 0; c < copies; ++c) { const std::string behind = rnd(1500); locus.push_back(rnd(1500) + cp[static_cast<size_t>(c)] + behind); }
                     const std::string uniq = rnd(80 * 900);
                     std::vector<Pair> pr;
                     auto sim = [&](const std::string& s, double d, size_t dipLo, size_t dipHi, double keep) {

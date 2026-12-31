@@ -119,7 +119,8 @@ struct Sam {
     std::string seqOf(const Read& r) const {
         size_t l, m, rr;
         split(r.cigar, l, m, rr);
-        std::string s = randomSeq(l) + contig.substr(r.pos, m) + randomSeq(rr);
+        const std::string behind = randomSeq(rr);
+        std::string s = randomSeq(l) + contig.substr(r.pos, m) + behind;
         for (size_t f : r.flips)
             if (f >= r.pos && f < r.pos + m) s[l + (f - r.pos)] = otherBase(s[l + (f - r.pos)]);
         return s;

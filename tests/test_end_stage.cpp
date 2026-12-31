@@ -6,8 +6,10 @@
 //      what is joined must stand in the genome, and no base may be lost.
 #include "end_samples.h"
 #include "end_stage.h"
+#include "reads_place.h"
 #include "record_book.h"
 #include "test_env.h"
+#include "util.h"
 
 #include <filesystem>
 #include <fstream>
@@ -53,6 +55,28 @@ void asJoins() {
     auto either = [](const string& x, const string& y) { return x == y || x == rc(y); };
     // ends: 2 * contig is the left one, + 1 the right one
     const string both = a + o + b;
+    {   // a letter of the text that nobody knows: an A holds its place in the record, and no file ever shows that one, however small letters are written
+        for (const bool asked : {false, true}) for (const certainty::Action look : {certainty::Action::Unseen, certainty::Action::Doubt, certainty::Action::Mask, certainty::Action::Mixed}) {
+            Book k(contigs);
+            const oneplace::Applied w = oneplace::apply(endstage::asJoins(answer({join(1, 2, 7, 45, "GNT")}), contigs, contigs), k.rec);
+            const string right = a + o.substr(0, 33) + "GAT" + b.substr(5);
+            const bool turned = k.pieces[0].seq != right;
+            expect(w.joins == 1 && either(k.pieces[0].seq, right) && k.uncertain.size() == 1 && k.uncertain[0].placeholder && k.uncertain[0].position == (turned ? right.size() - 535 : 534), "the record holds a letter there, and its site says that it is none");
+            certainty::Site y = k.uncertain[0];
+            y.placeholder = false; y.action = look; y.best = 'N'; y.wrong = 0;      // the judge once more, without a read that calls a letter
+            if (look != certainty::Action::Unseen) { y.best = y.written; y.wrong = 0.02; y.fragments = 2; y.chance = {{0.4f, 0.2f, 0.2f, 0.2f}}; }      // reads that call others, or none well
+            oneplace::Review v;
+            oneplace::renew({{0, {{0, right.size()}}}}, {y}, k.uncertain, v, asked);
+            string want = right;
+            want[534] = 'N';
+            for (const int small : {0, 1, 2}) {
+                string t = k.pieces[0].seq;
+                vector<string> rows;
+                certainty::applyMask(t, "c", k.judged, k.uncertain, 0, 0, &rows, small);
+                expect(either(t, want) && rows.size() == 1 && rows[0].find("\tmasked\tN\t") != string::npos, "no read shows it: N, and its row says N" + (rows.empty() ? string() : ": " + rows[0]));
+            }
+        }
+    }
     expect(either(written({join(1, 2, 0, 40)}, contigs, contigs), both) && either(written({join(1, 2, 40, 0)}, contigs, contigs), both), "an overlap is written once, from either side");
     expect(either(written({join(2, 1, 0, 40)}, contigs, contigs), both), "seen from the other contig");
     expect(either(written({join(1, 2, 0, 40), join(3, 5, 0, 0, "ACGTT")}, contigs, contigs), both + "ACGTT" + c), "a text between two contigs, the second one turned");
@@ -136,6 +160,13 @@ void settle() {
         const auto q = plan({BC}, {claim(b, c ^ 1, 3, "ACG")});
         expect(q.first.against > 0 && q.second.pieces.size() == 5, "the other end of the same contig");
     }
+    {   // TESSERACT_BARE_OVERLAP_OPEN: shared letters alone claim nothing against the solver, whatever their odds
+        auto bare = [&](int x, int y, int gap) { Join j = only(x, y, gap, false); j.open = "a bare overlap"; j.bare = true; return j; };
+        const auto v = plan({BC}, {bare(b, s, -20)}, &left);
+        expect(v.first.against == 0 && !left[0].made() && !left[0].link && v.second.pieces.size() == 4 && longest(v.second) == 3960, "a bare overlap with another neighbour: the join of the solver is written");
+        const auto w = plan({link(b + 1, c, -20, 30)}, {bare(b, c, -O)}, &left);
+        expect(w.first.against == 0 && !left[0].made() && w.second.pieces.size() == 5 && w.second.scaffolds.size() == 4, "the same two ends: the link of the solver stays a link");
+    }
     {
         const auto v = plan({AR}, {claim(a, b, 120, g.substr(3000, 120))}, &left);
         expect(v.first.beyond == 1 && v.first.against == 0 && longest(v.second) == 5120 && v.second.pieces.size() == 3, "a claim past the end of the chain goes on from there");
@@ -144,6 +175,29 @@ void settle() {
         expect(w.first.beyond == 1 && longest(w.second) == 5120 && w.second.pieces.size() == 3, "the same from the other side");
         const auto x = plan({AR, BC}, {claim(a, c, 2080, g.substr(3000, 2080))});
         expect(x.first.beyond == 1 && longest(x.second) == 7080 && x.second.pieces.size() == 2, "chains on both sides, B and R inside the text");
+        {   // letters that its text leaves open: between two contigs they stay open, where the contigs overlap those have them
+            Join j = claim(a, c, 2080, g.substr(3000, 2080));
+            for (const size_t i : {130u, 135u, 1990u, 2000u}) j.junction[i] = 'N';
+            for (const size_t i : {130u, 1990u}) { j.plain[i] = 'A'; j.unknown.push_back(i); }
+            expect(longest(plan({AR, BC}, {j}).second) == 7080, "where R and B overlap, their letters");
+            const string shorter = B.substr(0, 1900);
+            Join l = claim(a, c, 2080, j.plain);
+            l.junction = j.junction;
+            l.unknown = j.unknown;
+            vector<Join> ends = endstage::asJoins(answer({AR, RB}), {A, R, shorter, C, S}, {A, R, shorter, C, S}), place{l};
+            endstage::settle(ends, place, {A, R, shorter, C, S}, O, 500);
+            expect(place[0].made() && place[0].x == b && place[0].y == c && place[0].gap == 60 && place[0].unknown.empty() && place[0].junction == g.substr(5020, 60), "behind the last open letter nothing is open");
+            l.junction[2050] = l.junction[2060] = 'N';
+            l.plain[2050] = 'A';
+            l.unknown.push_back(2050);
+            place = {l};
+            ends = endstage::asJoins(answer({AR, RB}), {A, R, shorter, C, S}, {A, R, shorter, C, S});
+            endstage::settle(ends, place, {A, R, shorter, C, S}, O, 500);
+            string shown = g.substr(5020, 60), held = shown;
+            shown[30] = shown[40] = 'N';
+            held[30] = 'A';
+            expect(place[0].made() && place[0].x == b && place[0].junction == shown && place[0].plain == held && place[0].unknown == vector<size_t>{30}, "behind the end of the chain: what was open stays open, and what nobody knew is known by nobody");
+        }
         const auto y = plan({AR}, {claim(a, b, 120, dna(120, 10))}, &left);
         expect(y.first.against > 0 && !left[0].made() && y.second.pieces.size() == 5, "its text does not show R: a contradiction");
         const auto z = plan({AR}, {only(a, b, 150, true)}, &left);
@@ -285,6 +339,27 @@ void stage() {
     const Book t = Kit(d, "thin").run(3, 1, 0);
     expect(longest(t) == 5000 + 4000 - kOverlap && Kit(d, "thin").inside(t.texts()[0].size() == 60000 ? t.texts()[1] : t.texts()[0]), "dead ends that molecules tie are joined from the reads");
 
+    // --meta: the same answer; and where the memory has no room for the bridges and the evidence they are left out, and the run goes on without them
+    {
+        ::setenv("TESSERACT_EVIDENCE", "1", 1);
+        const Book as = Kit(d, "plain").run(3, 1, 0);
+        ::setenv("TESSERACT_LEAN", "1", 1);
+        const Book lean = Kit(d, "lean").run(3, 1, 0);
+        expect(lean.scaffolds == as.scaffolds && lean.uncertain.size() == as.uncertain.size() && longest(lean) == 5000 + 4000 - kOverlap, "--meta writes the same");
+        ts::util::allowMemory(1);
+        expect(Kit(d, "limit").run(3, 1, 0).scaffolds == lean.scaffolds, "--max-memory changes no letter");
+        ts::readsplace::atMost(1);
+        const Book full = Kit(d, "full").run(3, 1, 0);
+        ts::util::allowMemory(0);
+        ts::readsplace::atMost(0);
+        ::unsetenv("TESSERACT_LEAN");
+        ::unsetenv("TESSERACT_EVIDENCE");
+        expect(longest(full) == 5000, "no memory: the dead ends stay apart");
+        size_t said = 0;
+        for (const auto& s : ts::util::stepsLeftOut()) said += s.first == "bridges between contig ends" || s.first == "evidence at the open contig ends";
+        expect(said == 2, "and the log names both");
+    }
+
     // The two copies of R differ in one letter, and the contig R shows that of one of them. Wherever it is joined, the letter of that place
     // must be written.
     for (const bool shown : {true, false}) {
@@ -304,12 +379,85 @@ void stage() {
     std::filesystem::remove_all(std::filesystem::path(file("x")).parent_path());
 }
 
+// TESSERACT_ENDS_LETTERS: which letters the solver of ends reads. Where letters are not made small, none of a single read, whatever is set.
+void letters() {
+    Book k({string(300, 'C')});
+    const auto site = [&](size_t at, double wrong, uint32_t reads, char best) {
+        certainty::Site y;
+        y.position = at; y.action = certainty::Action::Mask; y.written = 'C'; y.best = best; y.wrong = wrong;
+        y.fragments = reads; y.forWritten = 1; y.forBest = reads; y.single = wrong <= 0.01;
+        return y;
+    };
+    k.uncertain = {site(50, 0.001, 1, 'C'), site(60, 0.05, 1, 'C'), site(70, 0.6, 3, 'A')};
+    const auto read = [&](const char* small, const char* ends) {
+        ::setenv("TESSERACT_SMALL_LETTERS", small, 1);
+        ::setenv("TESSERACT_ENDS_LETTERS", ends, 1);
+        const string t = endstage::ask(k.rec, {}, 1).contigs.texts.at(0);
+        ::unsetenv("TESSERACT_SMALL_LETTERS");
+        ::unsetenv("TESSERACT_ENDS_LETTERS");
+        string open;
+        for (size_t i = 0; i < t.size(); ++i) if (t[i] == 'N') open += std::to_string(i) + " ";
+        return open;
+    };
+    expect(read("2", "0") == "60 70 " && read("2", "2") == "60 70 ", "the solver reads a letter of one molecule where it is wrong once in 100 at most");
+    expect(read("2", "1") == "70 ", "1: every one that no read contradicts");
+    for (certainty::Site& y : k.uncertain) y.single = false;
+    expect(read("0", "0") == "50 60 70 " && read("0", "1") == "50 60 70 " && read("0", "2") == "50 60 70 ", "without small letters no switch changes what it reads");
+}
+
+// TESSERACT_WHOLE_WAY: a join over a piece of two strains whose way is not claimed (here at a price that nothing reaches) is written and opened again behind the piece. Two contigs each, with all their letters.
+void opened() {
+    Sample k;
+    for (const string i : {"0", "1", "2", "3"}) {
+        for (const string p : {"A", "B", "C", "D"}) k.length[p + i] = 2500;
+        k.length["P" + i] = 300;
+        for (const string p : {"l", "r", "m", "s"}) { k.length[p + i] = 400; k.hidden.insert(p + i); }
+        k.molecules.push_back({{"l" + i, "A" + i, "P" + i, "B" + i, "r" + i}, 24});
+        k.molecules.push_back({{"m" + i, "C" + i, "P" + i, "D" + i, "s" + i}, 12});
+        for (const string p : {"A", "B", "C", "D"}) k.contigs.push_back({p + i});
+    }
+    ::setenv("TESSERACT_LEAN", "1", 1);
+    Raw r = raw(k, 22);
+    Kit kit(r, "opened");
+    oneplace::Applied claimed, parted;
+    ::setenv("TESSERACT_WHOLE_WAY", "2", 1);
+    const Book joined = kit.run(2, 1, 0, &claimed);
+    ::setenv("TESSERACT_WHOLE_WAY_ODDS", "2000000000", 1);
+    const Book cut = kit.run(2, 1, 0, &parted);
+    ::unsetenv("TESSERACT_WHOLE_WAY_ODDS");
+    ::unsetenv("TESSERACT_WHOLE_WAY");
+    ::unsetenv("TESSERACT_LEAN");
+    kit.judge(joined, "claimed");
+    kit.judge(cut, "opened again");
+    size_t with = 0, rows = 0, ways = 0;
+    for (const string& e : claimed.editRows) ways += e.find("OP\tjoin:ends:") == 0 && e.find(":way=") != string::npos;
+    size_t begins = 0, ends = 0;                              // the row stands at the end of the one part and at the begin of the other
+    for (size_t i = 0; i < parted.editRows.size(); ++i) {
+        const string& e = parted.editRows[i];
+        if (e.find("OP\topen:ends:way=") != 0) continue;
+        const size_t at = std::stoul(e.substr(e.find('\t', 3) + 1));
+        ++rows;
+        begins += at == 0;
+        ends += at == cut.pieces[parted.editPieces[i]].seq.size();
+    }
+    for (size_t i = 0; i < 16; ++i) {                         // the piece stands behind one arm of every pair
+        const string all = r.graph.seq[static_cast<size_t>(r.segment.at("P" + std::to_string(i / 4)))], piece = all.substr(static_cast<size_t>(kOverlap), all.size() - 2 * static_cast<size_t>(kOverlap));
+        for (const string& t : cut.texts()) with += (t.find(piece) != string::npos || t.find(rc(piece)) != string::npos) && (t.find(r.contigs[i].substr(0, 2000)) != string::npos || rc(t).find(r.contigs[i].substr(0, 2000)) != string::npos);
+    }
+    std::printf("whole way: %zu contigs joined, %zu opened again, %zu arms with the piece, %zu rows\n", joined.texts().size(), cut.texts().size(), with, rows);
+    const size_t joins = r.contigs.size() - joined.texts().size();
+    expect(joins >= 3 && ways == joins && cut.texts().size() == r.contigs.size(), "the joins are claimed with their chance, or opened again");
+    expect(with >= joins && rows == 2 * joins && begins == joins && ends == joins, "the piece stays with an arm of every join, and the table says where the contig was opened");
+}
+
 }  // namespace
 
 int main() {
     testenv::clearTesseractEnv();
+    letters();
     asJoins();
     settle();
     stage();
+    opened();
     return v3r::finish("test_end_stage");
 }

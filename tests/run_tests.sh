@@ -21,6 +21,11 @@ while IFS= read -r v; do unset "$v"; done < <(compgen -e | grep '^TESSERACT_' ||
 # a curated artifact and --organism selects a bundled one for everybody else.
 export TESSERACT_MODEL_AUTHOR=1
 
+# The same files with other thread numbers: asked once, before a release (ALL_THREADS=1 make test).
+# Every other run of this suite takes 4 threads and leaves the comparison out.
+ALL_THREADS=${ALL_THREADS:-0}
+if [ "$ALL_THREADS" = 1 ]; then THREAD_RUNS="1 4 6"; else THREAD_RUNS="4"; fi
+
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 TESSERACT=$ROOT/tesseract-asm
 
@@ -93,6 +98,8 @@ check() {
 
 TIMEOUT=""
 if command -v timeout >/dev/null 2>&1; then TIMEOUT="timeout 180"; fi
+command -v md5sum >/dev/null 2>&1 || md5sum() { md5 -q; }                      # macOS before 15
+command -v sha256sum >/dev/null 2>&1 || sha256sum() { shasum -a 256; }
 
 # asm OUTDIR [TesserACT args...] -- always quiet, stdout+stderr captured in $LOG
 asm() {
@@ -460,8 +467,15 @@ def contigstats_verdict(out, report_path=None):
     agp = os.path.join(out, "scaffolds.agp")
     agp_n = 0
     if os.path.exists(agp):
+        last = None                  # rows of one gap follow each other: U, and N for the letters beside it
         with open(agp) as fh:
-            agp_n = sum(1 for l in fh if not l.startswith("#") and l.split("\t")[4:5] == ["N"])
+            for l in fh:
+                f = l.split("\t")
+                if l.startswith("#") or len(f) < 5:
+                    continue
+                isgap = f[4] in ("N", "U")
+                agp_n += isgap and last != (f[0], True)
+                last = (f[0], isgap)
     n50 = n50_of(lens)
     want = {"scaffold_gaps": len(runs), "contig_count": len(lens),
             "contig_total_length": sum(lens), "contig_n50": n50,
@@ -473,7 +487,7 @@ def contigstats_verdict(out, report_path=None):
         notes.append("  contigs.fasta carries %d N bases" % n_in_contigs)
     if agp_n != len(runs):
         bad.append("agp_N_rows")
-        notes.append("  scaffolds.agp has %d N rows for %d N runs" % (agp_n, len(runs)))
+        notes.append("  scaffolds.agp has %d gaps for %d N runs" % (agp_n, len(runs)))
     detail = ("gaps=%d short_gaps=%d contigs=%d contig_n50=%d scaffold_n50=%d mismatched=%s"
               % (len(runs), sum(1 for r in runs if r < 10), len(lens), n50, rep.get("n50", 0),
                  ",".join(bad) if bad else "none"))
@@ -493,7 +507,7 @@ def cmd_contigstats(a):
         at runs of 10+ N, found none, and so compared nothing (and failed every correct
         report of a gapped assembly, which is why no fixture had a gap).
       scaffold_gaps == the number of N runs of any length in scaffolds.fasta (0 without it);
-      contigs.fasta carries no N, and scaffolds.agp has one N row per N run.
+      contigs.fasta carries no N, and scaffolds.agp has one gap (N or U rows) per N run.
     The detail line prints gaps=, so a run that produced no gap is visible as gaps=0.
     """
     detail, bad, notes = contigstats_verdict(a[0], a[1] if len(a) > 1 else None)
@@ -861,9 +875,12 @@ D=$TMP/t5
 eval "$(gen stats "$D/out/contigs.fasta")"
 base_n=$n; base_total=$total; base_n50=$n50; base_largest=$largest
 
-# 12. --min-contig
+# 12. --min-contig, without the joins of the last steps: here every contig is one that the graph wrote
 rc=0
-if asm "$D/min_hi" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 4 --min-contig "$base_largest"; then
+(export TESSERACT_EVIDENCE=0; asm "$D/min_no" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 4) || rc=1
+eval "$(gen stats "$D/min_no/contigs.fasta")"
+base_n=$n; plain_largest=$largest
+if (export TESSERACT_EVIDENCE=0; asm "$D/min_hi" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 4 --min-contig "$plain_largest"); then
     eval "$(gen stats "$D/min_hi/contigs.fasta")"
     hi_n=$n
     # Only contigs at least as long as the longest one survive.
@@ -880,7 +897,16 @@ else
     rc=1; huge_n="?"
 fi
 check "--min-contig filters output" $rc \
-      "unfiltered=$base_n min=$base_largest -> $hi_n, min=1000000 -> $huge_n"
+      "unfiltered=$base_n min=$plain_largest -> $hi_n, min=1000000 -> $huge_n"
+# With them the longest contig is a join of two. Its pieces are measured before they are joined, so it is lost: the option should measure what is written.
+rc=0; hi_n="?"
+if asm "$D/min_joined" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 4 --min-contig "$base_largest"; then
+    eval "$(gen stats "$D/min_joined/contigs.fasta")"; hi_n=$n
+    [ "$hi_n" -ge 1 ] || rc=1
+else
+    rc=1
+fi
+known "--min-contig measures the joined contig" "min-contig before joins" $rc "longest=$base_largest, with --min-contig $base_largest: $hi_n contigs"
 
 # 13. Determinism
 rc=0
@@ -893,7 +919,8 @@ else
          "run failed or outputs differ:$(same_outputs "$D/det1" "$D/det2")"
 fi
 
-# 14. Thread invariance
+# 14. Thread invariance (before a release only, see ALL_THREADS)
+if [ "$ALL_THREADS" = 1 ]; then
 rc=0
 asm "$D/th1" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 1 || rc=1
 asm "$D/th8" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 8 || rc=1
@@ -921,6 +948,7 @@ if [ $rc -eq 0 ]; then
     fi
 else
     fail "thread invariance (-t 1 vs -t 4 vs -t 8)" "a run exited non-zero"
+fi
 fi
 
 # 15. Output format
@@ -1030,7 +1058,8 @@ if asm "$D/out" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 4; then
     case "$detail" in gaps=0\ *) rc=1; detail="$detail (fixture produced no gap)";; esac
     sub=$(gen substr "$D/out/contigs.fasta" "$D/g.fa") || rc=1
     check "gapped scaffold: stats, AGP and pieces" $rc "$detail $sub"
-    if asm "$D/th1" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 1; then
+    if [ "$ALL_THREADS" != 1 ]; then :
+    elif asm "$D/th1" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 1; then
         diffs=$(same_outputs "$D/out" "$D/th1")
         if [ -z "$diffs" ]; then
             pass "gapped scaffold thread invariance (-t 1/-t 4)" \
@@ -1041,8 +1070,32 @@ if asm "$D/out" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 4; then
     else
         fail "gapped scaffold thread invariance (-t 1/-t 4)" "TesserACT exited non-zero ($(tail -1 "$LOG"))"
     fi
+    # The last joining steps know the neighbour too, but with --no-scaffold nobody ties contigs with N.
+    if asm "$D/plain" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 4 --no-scaffold; then
+        detail=$(gen contigstats "$D/plain"); rc=$?
+        case "$detail" in gaps=0\ *) ;; *) rc=1;; esac
+        for f in scaffolds.fasta scaffolds.agp; do [ -e "$D/plain/$f" ] && { rc=1; detail="$detail $f written"; }; done
+        [ "$(grep -v '>' "$D/plain/contigs.fasta" | tr -d '\n' | wc -c)" = "$(grep -v '>' "$D/out/contigs.fasta" | tr -d '\n' | wc -c)" ] || { rc=1; detail="$detail other contigs"; }
+        check "--no-scaffold writes no scaffold, the same contigs" $rc "$detail"
+    else
+        fail "--no-scaffold writes no scaffold, the same contigs" "TesserACT exited non-zero ($(tail -1 "$LOG"))"
+    fi
 else
     fail "gapped scaffold: stats, AGP and pieces" "TesserACT exited non-zero ($(tail -1 "$LOG"))"
+fi
+
+# A scaffold whose first contig is the shorter one: contigs.fasta stands longest first all the same, and every table names the same contigs.
+gen holereads "$D/g.fa" "$D/s" 60 150 600 40 1008 9000 9200 >/dev/null
+if asm "$D/short" -1 "$D/s_1.fq.gz" -2 "$D/s_2.fq.gz" -t 4; then
+    detail=$(gen format "$D/short/contigs.fasta"); rc=$?
+    [ "$(grep -c '>' "$D/short/scaffolds.fasta" 2>/dev/null)" = 1 ] || { rc=1; detail="$detail (fixture produced no gap)"; }
+    more=$(python3 "$ROOT/tests/check_outputs.py" "$D/short") || rc=1
+    check "a scaffold that begins with its short contig" $rc "$detail; $(echo "$more" | tail -1 | sed 's/.*: //')"
+    grep -o '">NODE_[^<]*</td>' "$D/short/report.html" | sed 's/^">//; s/<.*//' > "$D/shown"
+    if [ -s "$D/shown" ] && [ "$(cat "$D/shown")" = "$(sed -n 's/^>//p' "$D/short/contigs.fasta")" ]; then pass "report.html lists the contigs under their names" "$(wc -l < "$D/shown") rows"
+    else fail "report.html lists the contigs under their names" "its table names other records than contigs.fasta"; fi
+else
+    fail "a scaffold that begins with its short contig" "TesserACT exited non-zero ($(tail -1 "$LOG"))"
 fi
 
 # 15e. The contigstats check itself: hand-written output directories covering what reads
@@ -1163,7 +1216,7 @@ known "'.1'/'.2' mate suffixes accepted" fix33 $rc "exit=$st $(tail -1 "$LOG" | 
 rm -rf "$D/o5"; mkdir -p "$D/o5"
 for f in scaffolds.fasta scaffolds.agp unitigs.fasta; do printf '>stale\nACGT\n' > "$D/o5/$f"; done
 fixed -1 "$S6/r_1.fq.gz" -2 "$S6/r_2.fq.gz" -o "$D/o5" -t 4; st=$?
-stale=$(grep -l '^>stale' "$D/o5/scaffolds.fasta" "$D/o5/scaffolds.agp" "$D/o5/unitigs.fasta" 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')
+stale=$(grep -l '^>stale' "$D/o5/scaffolds.fasta" "$D/o5/scaffolds.agp" "$D/o5/unitigs.fasta" 2>/dev/null | sed 's|.*/||' | tr '\n' ' ')
 known "reused -o leaves no stale outputs" fix34 $([ $st -eq 0 ] && [ -z "$stale" ] && echo 0 || echo 1) \
       "exit=$st stale=[${stale% }]"
 
@@ -1474,7 +1527,7 @@ KPFIX=$TMP/t19/models/kpneumoniae.tsm
 if [ -s "$KPFIX" ]; then
     mkdir -p "$D/kit/scripts" "$D/serve_kp"
     cp "$ROOT/tesseract" "$D/kit/"
-    cp "$ROOT/scripts/tesseract-get-models" "$D/kit/scripts/"
+    cp "$ROOT/scripts/tesseract-get-models" "$ROOT/scripts/tesseract-run" "$D/kit/scripts/"
     ln -s "$TESSERACT" "$D/kit/tesseract-asm"
     cp "$KPFIX" "$D/serve_kp/kpneumoniae.tsm"
     echo "$(sha256sum < "$KPFIX" | cut -c1-64)  kpneumoniae.tsm" > "$D/kit/scripts/models.sha256"
@@ -1494,18 +1547,18 @@ else
     fail "tesseract models download fetches it" "no fixture model from section 19"
 fi
 
-# (d) the non-interactive install: only `tesseract` on the PATH, its helpers in libexec, downloads no
+# (d) the non-interactive install: only `tesseract` and `metatesseract` on the PATH, its helpers in libexec, downloads no
 # model, and says the models are optional. `make` is a stand-in, so nothing is rebuilt here.
 rm -f "$D/urls_d"; rm -rf "$D/inst"
 env -u TESSERACT_MODEL_DIR HOME="$D/home" PATH="$D/mk:$D/shim:$PATH" CURL_LOG="$D/urls_d" \
     bash "$ROOT/install.sh" --prefix "$D/inst" </dev/null >"$D/install.out" 2>&1; st=$?
 rc=0; miss=""
 [ "$st" -eq 0 ] || rc=1
-for f in bin/tesseract libexec/tesseract/tesseract-asm libexec/tesseract/tesseract-get-models libexec/tesseract/tesseract-draw-graph \
+for f in bin/tesseract bin/metatesseract libexec/tesseract/tesseract-run libexec/tesseract/tesseract-asm libexec/tesseract/metatesseract-asm libexec/tesseract/tesseract-get-models libexec/tesseract/tesseract-draw-graph \
          libexec/tesseract/models.sha256 share/tesseract/om2detect.sketch; do
     [ -e "$D/inst/$f" ] || miss="$miss $f"
 done
-for f in tesseract-asm tesseract-eskape tesseract-klebsiella tesseract-get-models; do
+for f in tesseract-asm metatesseract-asm tesseract-run tesseract-eskape tesseract-klebsiella tesseract-get-models; do
     [ -e "$D/inst/bin/$f" ] && miss="$miss unexpected:bin/$f"
 done
 [ -z "$miss" ] || rc=1
@@ -1517,7 +1570,7 @@ check "install.sh --prefix: no model, says optional" $rc "exit=$st${miss:+ missi
 # (d2) a packager's flat layout (every file in one bin/, as bioconda's 1.6.1 recipe did): the
 # command still finds its engine, the model fetcher and the detection sketch.
 rm -rf "$D/flat"; mkdir -p "$D/flat/bin"
-cp "$ROOT/tesseract" "$TESSERACT" "$ROOT/scripts/tesseract-get-models" "$ROOT/scripts/models.sha256" \
+cp "$ROOT/tesseract" "$TESSERACT" "$ROOT/scripts/tesseract-run" "$ROOT/scripts/tesseract-get-models" "$ROOT/scripts/models.sha256" \
    "$ROOT/models/om2detect.sketch" "$D/flat/bin/"
 [ "$(basename "$TESSERACT")" = tesseract-asm ] || mv "$D/flat/bin/$(basename "$TESSERACT")" "$D/flat/bin/tesseract-asm"
 rc=0
@@ -1564,8 +1617,13 @@ def zero(o):
 # the one integrated block: emit-B's counters plus emit-A's r2/r3/f5 members, all zero when off
 if p is None or p.get('enabled') != 0 or set(p) != {'enabled', 'counters', 'r2', 'r3', 'f5'} or not zero(p):
     bad.append('flags-off p2 block not enabled=0 + zero counters: %r' % (p,))
-for f in ('ends.tsv', 'p2_edits.tsv', 'p2_self_qa.tsv'):
+for f in ('ends.tsv', 'p2_self_qa.tsv'):
     if os.path.exists(off + '/' + f): bad.append('flags off wrote ' + f)
+# the joins of the last steps (OP, SL) are listed in the same table, whatever these flags say
+def edits(d):
+    p = d + '/p2_edits.tsv'
+    return [l for l in open(p).read().split('\n')[1:] if l and l.split('\t')[1] not in ('OP', 'SL')] if os.path.exists(p) else []
+if edits(off): bad.append('flags off wrote edits of its own into p2_edits.tsv')
 for f in ('scaffolds.fasta', 'scaffolds.agp', 'assembly_graph.gfa'):
     if rd(off + '/' + f) != rd(on + '/' + f): bad.append(f + ' differs')
 co, cn = rd(off + '/contigs.fasta'), rd(on + '/contigs.fasta')
@@ -1594,8 +1652,7 @@ for name, sq in recs.items():
     l, r = tip.get((name, 'L'), 0), tip.get((name, 'R'), 0)
     exp = ([(0, l)] if l else []) + ([(len(sq) - r, len(sq))] if r else [])
     if runs != exp: bad.append('lower-case runs of %s %r != tips %r' % (name, runs, exp)); break
-edits = [l for l in open(on + '/p2_edits.tsv')][1:]
-if len(edits) != sum(1 for v in tip.values() if v): bad.append('p2_edits.tsv rows != tipped ends')
+if len(edits(on)) != sum(1 for v in tip.values() if v): bad.append('p2_edits.tsv rows != tipped ends')
 if q.get('counters', {}).get('lowercased_bases') != low: bad.append('lowercased_bases counter != lower-case bases')
 print('; '.join(bad) if bad else 'ends=%d tips=%d lowercase_bp=%d sqa_peak=%s' % (len(rows), sum(1 for v in tip.values() if v), low, q.get('self_qa', {}).get('peak')))
 sys.exit(1 if bad else 0)
@@ -1624,13 +1681,14 @@ for fx in t5 t15d; do
     grep -q '^\[p2-ends\] enabled=0 lowercase=0 records=0 ends=0' "$LOG" && grep -q '^\[p2-sqa\] enabled=0 ran=0' "$LOG" \
         && grep -q '^\[p2-prov\] enabled=0 files=0 bytes=0' "$LOG" && grep -q '^\[p2-detect\] enabled=0 ran=0' "$LOG" \
         && grep -q '^\[p2-readpass\] enabled=0 files=0 reads=0 bases=0' "$LOG" || { rc=1; detail="counter lines missing"; }
-    for t in 1 4 6; do
+    for t in $THREAD_RUNS; do
         (export $P2ENV; asm "$D/p2on_t$t" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t $t) || rc=1
     done
     if [ $rc -eq 0 ]; then
         detail=$(p2check "$D/p2off" "$D/p2on_t4") || rc=1
     fi
     check "p2 emit-B footprint and flags-off block ($fx)" $rc "$detail"
+    [ "$ALL_THREADS" = 1 ] || continue
     rc=0
     asm "$D/p2off_t1" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 1 || rc=1
     asm "$D/p2off_t6" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 6 || rc=1
@@ -1661,7 +1719,7 @@ gen reads "$D/g.fa" "$D/r" 50 150 400 40 0.002 1011 paired fastq gz >/dev/null
 rc=0; detail=""
 asm "$D/w1off" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t 4 || rc=1
 cp "$LOG" "$D/w1off.log"
-for t in 1 4 6; do
+for t in $THREAD_RUNS; do
     (export $W1ENV; asm "$D/w1on_t$t" -1 "$D/r_1.fq.gz" -2 "$D/r_2.fq.gz" -t $t) || rc=1
 done
 if [ $rc -eq 0 ]; then
@@ -1721,6 +1779,17 @@ P2PY
 ) || rc=1
 fi
 check "p2 W1 integration: flags-off block and 8 counter lines, R3 + F5 + emit-B on" $rc "$detail"
+# The files of the run with the phiX record tell the same story, and a class that is not the one in its name is seen.
+rc=1; detail="no run"
+if [ -s "$D/w1on_t4/replicons.tsv" ]; then
+    detail=$(python3 "$ROOT/tests/check_outputs.py" "$D/w1on_t4") && rc=0
+    cp -r "$D/w1on_t4" "$D/w1class"
+    awk 'BEGIN { FS = OFS = "\t" } $1 ~ /_spikein$/ { $3 = "unk" } { print }' "$D/w1on_t4/replicons.tsv" > "$D/w1class/replicons.tsv"
+    python3 "$ROOT/tests/check_outputs.py" "$D/w1class" | grep -q "^  replicons.class_in_name: 1 " || { rc=1; detail="$detail; a wrong class of the phiX record is not seen"; }
+    rm -rf "$D/w1class"
+fi
+check "p2 W1 integration: check_outputs.py on the run with a phiX record" $rc "$detail"
+if [ "$ALL_THREADS" = 1 ]; then
 rc2=0; diffs=""
 for t in 1 4 6; do [ -s "$D/w1on_t$t/contigs.fasta" ] || { rc2=1; diffs="$diffs run_t$t"; }; done
 if [ $rc2 -eq 0 ]; then
@@ -1729,6 +1798,41 @@ fi
 [ -z "$diffs" ] || rc2=1
 check "thread identity -t 1/4/6, every W1 flag on (L-F10c)" $rc2 \
       "${diffs:-byte-identical $(present_outputs "$D/w1on_t1"),replicons.tsv,ends.tsv,p2_edits.tsv,p2_self_qa.*,report.json p2}"
+fi
+
+# ---------------------------------------------------------------------------
+# 23. A file beside contigs.fasta that cannot be written: the run goes on, names it and ends with status 1.
+# A folder with something in it stands in its place, so it can be neither removed nor opened.
+python3 "$GEN" genome "$TMP/w.fa" 5 40000 >/dev/null
+python3 "$GEN" reads "$TMP/w.fa" "$TMP/w" 8 150 400 40 0.01 3 paired fastq plain >/dev/null     # thin: base_certainty.tsv is only written where letters are in doubt
+TESSERACT_P2_ENDS=1 TESSERACT_P2_SELF_QA=1 asm "$TMP/w_all" -1 "$TMP/w_1.fq" -2 "$TMP/w_2.fq"; rc=$?
+[ $rc -eq 0 ] && [ -s "$TMP/w_all/base_certainty.tsv" ] || fail "fixture of the files that cannot be written" "exit=$rc $(ls "$TMP/w_all" | tr '\n' ' ')"
+for f in base_certainty.tsv report.json report.html ends.tsv p2_self_qa.tsv decisions.summary.tsv; do
+    rm -rf "$TMP/w_one"; mkdir -p "$TMP/w_one/$f/x"
+    TESSERACT_P2_ENDS=1 TESSERACT_P2_SELF_QA=1 TESSERACT_LEDGER=1 $TIMEOUT "$TESSERACT" -1 "$TMP/w_1.fq" -2 "$TMP/w_2.fq" -o "$TMP/w_one" -q >"$LOG" 2>&1; rc=$?
+    [ $rc -eq 1 ] && grep -q "^error: .*$f.*contigs.fasta is complete" "$LOG" && cmp -s "$TMP/w_all/contigs.fasta" "$TMP/w_one/contigs.fasta"
+    check "$f cannot be written: status 1, contigs complete" $? "exit=$rc $(grep '^error' "$LOG" | sed 's/.*w_one.//' | head -1)"
+done
+# The same for a report that is cut in its last block, which only fclose() sees: a limit just under the size of report.html.
+kb=$(( ($(wc -c < "$TMP/w_all/report.html") - 200) / 1024 )); rm -rf "$TMP/w_one"
+( trap '' XFSZ; ulimit -f $kb; export TESSERACT_P2_ENDS=1 TESSERACT_P2_SELF_QA=1; $TIMEOUT "$TESSERACT" -1 "$TMP/w_1.fq" -2 "$TMP/w_2.fq" -o "$TMP/w_one" -q >"$LOG" 2>&1 ); rc=$?
+[ $rc -eq 1 ] && grep -q "^error: .*report.html.*contigs.fasta is complete" "$LOG" && ! tail -c 20 "$TMP/w_one/report.html" | grep -q '</html>'
+check "report.html cut in its last block: status 1" $? "exit=$rc limit=${kb}k"
+# A run that ends half way into a folder that holds an assembly (here: no file may grow beyond a few kB) leaves
+# neither the contigs and the report of the earlier run nor a cut contigs.fasta.
+rm -rf "$TMP/w_one"; cp -r "$TMP/w_all" "$TMP/w_one"
+( trap '' XFSZ; ulimit -f 12; $TIMEOUT "$TESSERACT" -1 "$TMP/w_1.fq" -2 "$TMP/w_2.fq" -o "$TMP/w_one" -q >"$LOG" 2>&1 ); rc=$?
+left=$(cd "$TMP/w_one" && ls | grep -xE 'contigs.fasta|contigs.fasta.tmp|report.json' | tr '\n' ' ')
+[ $rc -eq 1 ] && [ -z "$left" ]
+check "a run that ends half way leaves no older or cut assembly" $? "exit=$rc left: ${left:-none}"
+# The decision ledger of an earlier run does not stay beside the assembly of a run without one.
+rm -rf "$TMP/w_one"; mkdir -p "$TMP/w_one"
+TESSERACT_LEDGER=1 $TIMEOUT "$TESSERACT" -1 "$TMP/w_1.fq" -2 "$TMP/w_2.fq" -o "$TMP/w_one" -q >"$LOG" 2>&1; rc=$?
+first=$(cd "$TMP/w_one" && ls decisions* | tr '\n' ' ')
+$TIMEOUT "$TESSERACT" -1 "$TMP/w_1.fq" -2 "$TMP/w_2.fq" -o "$TMP/w_one" -q >"$LOG" 2>&1; rc2=$?
+left=$(cd "$TMP/w_one" && ls | grep decisions | tr '\n' ' ')
+[ $rc -eq 0 ] && [ $rc2 -eq 0 ] && [ "$first" = "decisions.summary.tsv decisions.tsv " ] && [ -z "$left" ]
+check "no decision ledger of an earlier run stays" $? "exit=$rc,$rc2 first run: ${first}left: ${left:-none}"
 
 echo
 echo "-----------------------------------------------------------------------"

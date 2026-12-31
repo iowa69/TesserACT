@@ -94,7 +94,7 @@ void exactMath() {
     for (double shape : {4.0, 12.0}) {
         draws::gamma_distribution<double> depth(shape, 1 / shape);
         std::vector<std::pair<double, double>> pairs;
-        for (int i = 0; i < 4000; ++i) { const double level = 1 + i % 50; pairs.emplace_back(level * depth(rng), level * depth(rng)); }
+        for (int i = 0; i < 4000; ++i) { const double level = 1 + i % 50, second = level * depth(rng); pairs.emplace_back(level * depth(rng), second); }
         const double got = depthShape(pairs);
         expect(got > 0.85 * shape && got < 1.05 * shape, "depth spread: shape " + std::to_string(shape) + " comes back as " + std::to_string(got));
         pairs.resize(40);
@@ -244,7 +244,8 @@ Outcome dropouts(double drop, double ratio, double level, bool armDepth, int dra
             const double e = 20 * (0.3 + 2.7 * u(rng)), n = events(e, !blind);
             if (n < 2) continue;
             controls.push_back({n, e});
-            pairs.emplace_back(spread(rng), spread(rng));
+            const double second = spread(rng);
+            pairs.emplace_back(spread(rng), second);
         }
         Calibration c = calibrate(controls);
         c.depthShape = depthShape(pairs);

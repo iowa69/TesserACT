@@ -49,4 +49,9 @@ for f in --organism --is-panel --map-polish; do
 done
 echo "help lists every expected flag"
 
+# The second program of the package has an engine of its own.
+metatesseract -1 r1.fq -2 r2.fq -o metaasm -t 2 --graph-figure off --evaluate off
+[ "$(grep -c '^>' metaasm/contigs.fasta)" -eq 1 ] || { echo "metatesseract: expected a single contig" >&2; exit 1; }
+grep -q '"program": "metatesseract"' metaasm/report.json || { echo "metatesseract: another engine answered" >&2; exit 1; }
+
 echo "package test passed"

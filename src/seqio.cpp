@@ -1,4 +1,6 @@
 #include "seqio.h"
+#include "worker_pool.h"
+#include "util.h"
 #include "polish_quality.h"
 #include "defaults.h"
 #include "steady_sort.h"
@@ -6,6 +8,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -81,6 +84,10 @@ std::string trimName(const std::string& s) {
     return e == std::string::npos ? s : s.substr(0, e);
 }
 
+// The members of a gzip file are walked here and not by gzread(): that takes everything
+// behind a member that does not start like another one for padding and reports a clean
+// end. A damaged header of a later member, or plain text joined to a gzip file, then
+// cost the rest of the reads without a word. Only zero bytes are padding, as for gzip -t.
 class GzReader {
 public:
     GzReader() = default;
@@ -89,32 +96,44 @@ public:
     GzReader& operator=(const GzReader&) = delete;
 
     bool open(const std::string& path, std::string& error) {
-        gz_ = gzopen(path.c_str(), "rb");
-        if (!gz_) {
+        close();
+        file_ = std::fopen(path.c_str(), "rb");
+        if (!file_) {
             error = "cannot open '" + path + "': " + std::strerror(errno);
             return false;
         }
-        gzbuffer(gz_, static_cast<unsigned>(kZlibBuffer));
+        in_.resize(kZlibBuffer);
         buf_.resize(kIoBuffer);
         pos_ = end_ = 0;
-        eof_ = failed_ = truncated_ = false;
+        padding_ = 0;
+        eof_ = failed_ = truncated_ = inMember_ = packed_ = false;
+        message_.clear();
+        z_ = z_stream();
+        refill();
+        if (z_.avail_in >= 2 && in_[0] == 0x1f && in_[1] == 0x8b) {
+            if (inflateInit2(&z_, 15 + 16) != Z_OK) {
+                error = "cannot read '" + path + "': not enough memory";
+                return false;
+            }
+            packed_ = inMember_ = true;
+        }
         return true;
     }
 
     void close() {
-        if (gz_) {
-            gzclose(gz_);
-            gz_ = nullptr;
-        }
+        if (packed_) inflateEnd(&z_);
+        packed_ = false;
+        if (file_) std::fclose(file_);
+        file_ = nullptr;
     }
 
     bool failed() const { return failed_; }
 
+    // Zero bytes behind the last member, once the end is reached.
+    uint64_t padding() const { return padding_; }
+
     std::string ioMessage() const {
-        if (!gz_) return "read error";
-        int code = 0;
-        const char* m = gzerror(gz_, &code);
-        std::string msg = (m && *m) ? std::string(m) : std::string("read error");
+        std::string msg = message_.empty() ? std::string("read error") : message_;
         if (truncated_) {
             msg += " (the gzip stream stops before its end-of-member trailer: the file is "
                    "truncated or incomplete; 'gzip -t' confirms it)";
@@ -153,31 +172,74 @@ public:
                 pos_ = 0;
             }
             if (end_ == buf_.size()) buf_.resize(buf_.size() * 2);  // single very long FASTA line
-            int got = gzread(gz_, buf_.data() + end_, static_cast<unsigned>(buf_.size() - end_));
-            if (got < 0) {
-                failed_ = true;
-                eof_ = true;
-            } else if (got == 0) {
-                // gzread() returns 0 at the end of the input even when the input ended
-                // inside a gzip member, with no final block or CRC/ISIZE trailer. zlib
-                // then leaves Z_BUF_ERROR ("unexpected end of file") in gzerror(), and
-                // Z_OK after a clean end. Taking every 0 as a clean end assembled a
-                // partial download from the records it happened to hold, with exit 0.
-                int code = Z_OK;
-                gzerror(gz_, &code);
-                if (code != Z_OK) {
-                    failed_ = true;
-                    truncated_ = (code == Z_BUF_ERROR);
-                }
-                eof_ = true;
-            } else {
-                end_ += static_cast<size_t>(got);
-            }
+            const size_t got = readText(buf_.data() + end_, buf_.size() - end_);
+            if (got == 0) eof_ = true;   // the end, or an error (failed_)
+            end_ += got;
         }
     }
 
 private:
-    gzFile gz_ = nullptr;
+    bool refill() {
+        const size_t got = std::fread(in_.data(), 1, in_.size(), file_);
+        z_.next_in = in_.data();
+        z_.avail_in = static_cast<uInt>(got);
+        if (got == 0 && std::ferror(file_)) fail(std::strerror(errno));
+        return got > 0;
+    }
+
+    size_t fail(const char* why) {
+        if (!failed_) message_ = why;
+        failed_ = true;
+        return 0;
+    }
+
+    // Up to n bytes of text; 0 at its end and after an error.
+    size_t readText(char* out, size_t n) {
+        n = std::min(n, size_t{1} << 30);
+        for (;;) {
+            if (z_.avail_in == 0 && !refill()) {
+                // The input ended inside a member, with no final block or CRC/ISIZE
+                // trailer. Taken as a clean end, a partial download was assembled from
+                // the records it happened to hold, with exit 0.
+                if (inMember_ && !failed_) {
+                    truncated_ = true;
+                    fail("unexpected end of file");
+                }
+                return 0;
+            }
+            if (!packed_) {
+                const size_t k = std::min<size_t>(n, z_.avail_in);
+                std::memcpy(out, z_.next_in, k);
+                z_.next_in += k;
+                z_.avail_in -= static_cast<uInt>(k);
+                return k;
+            }
+            if (!inMember_) {
+                if (padding_ > 0 || *z_.next_in == 0) {
+                    for (; z_.avail_in > 0; --z_.avail_in, ++padding_) {
+                        if (*z_.next_in++ != 0) return fail("damaged gzip data behind a complete member");
+                    }
+                    continue;
+                }
+                inflateReset(&z_);
+                inMember_ = true;
+            }
+            z_.next_out = reinterpret_cast<Bytef*>(out);
+            z_.avail_out = static_cast<uInt>(n);
+            const int rc = inflate(&z_, Z_NO_FLUSH);
+            if (rc == Z_STREAM_END) inMember_ = false;
+            else if (rc != Z_OK && rc != Z_BUF_ERROR) return fail(z_.msg ? z_.msg : "damaged gzip data");
+            if (const size_t made = n - z_.avail_out) return made;
+        }
+    }
+
+    std::FILE* file_ = nullptr;
+    z_stream z_ = z_stream();
+    std::vector<unsigned char> in_;
+    bool packed_ = false;     // gzip, by its first two bytes
+    bool inMember_ = false;   // inside a gzip member
+    uint64_t padding_ = 0;
+    std::string message_;
     std::vector<char> buf_;
     size_t pos_ = 0;
     size_t end_ = 0;
@@ -375,7 +437,7 @@ void runParallel(size_t nTasks, int threads, Fn&& fn) {
         return;
     }
     std::atomic<size_t> next{0};
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     pool.reserve(nt);
     for (size_t t = 0; t < nt; ++t) {
         pool.emplace_back([&] {
@@ -402,8 +464,12 @@ struct FileSlot {
     uint64_t trimmedBases = 0;
     uint32_t maxLen = 0;
     size_t blankLines = 0;
+    uint64_t padding = 0;
+    unsigned char lowQual = 255, highQual = 0;   // quality characters as written
     std::vector<uint32_t> lengths;
     std::vector<uint64_t> nameKeys;
+    std::array<uint8_t, 256> quality{};     // 1: this letter stands for a quality somewhere (asked for the originals only)
+    bool without = false;                   // a base without a quality
 };
 
 enum LibMode { kSingle, kPaired, kInterleaved };
@@ -426,10 +492,10 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
     paired_ = false;
     pairedReads_ = 0;
     trimmedBases_ = 0;
+    laid_.reset();
     std::vector<uint64_t>().swap(originalData_);
     std::vector<uint64_t>().swap(originalAmbiguous_);
-    std::vector<uint8_t>().swap(originalQualities_);
-    std::vector<uint64_t>().swap(packedQualities_);
+    std::vector<uint64_t>().swap(originalQualities_);
     originalQualitiesRetained_ = false;
     originalsHidden_ = false;
     std::vector<uint64_t>().swap(confident_);
@@ -440,7 +506,9 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
     // Retaining them does not change polishing, which uses them only under its own flag.
     const bool sharedOriginals = quality_consensus::enabled() || defaults::gapfillOriginal();
     const bool retainOriginalQuality = sharedOriginals || env::integer("TESSERACT_TIPS", 0) != 0 ||
-                                       env::integer("TESSERACT_LADDER_LEARN", 0) != 0;   // these two alone: kept for them only
+                                       env::integer("TESSERACT_LADDER_LEARN", 0) != 0 || env::integer("TESSERACT_MATE_JOIN", 0) != 0;   // these alone: kept for them only
+
+    const bool keepsQuality = originalsOnly_ || retainOriginalQuality;
 
     std::vector<FileSlot> slots;
     std::vector<LibPlan> plans;
@@ -520,14 +588,24 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
                           }
                           // Must match pass 2 exactly or the buffers mis-size.
                           const uint32_t len = qualityTrimmedLength(qual, rawLen, qtrim_);
+                          if (qual) {
+                              for (size_t i = 0; i < rawLen; ++i) {
+                                  const unsigned char q = static_cast<unsigned char>(qual[i]);
+                                  slot.lowQual = std::min(slot.lowQual, q);
+                                  slot.highQual = std::max(slot.highQual, q);
+                              }
+                          }
                           slot.trimmedBases += rawLen - len;
                           slot.lengths.push_back(len);
                           slot.bases += len;
                           if (len > slot.maxLen) slot.maxLen = len;
+                          if (keepsQuality && qual) for (uint32_t p = 0; p < len; ++p) slot.quality[static_cast<unsigned char>(qual[p])] = 1;
+                          else if (len > 0) slot.without = true;
                           if (slot.needNames) slot.nameKeys.push_back(nameKeyOf(name.data(), name.size()));
                           return true;
                       },
                       &slot.blankLines);
+        slot.padding = r.padding();
     });
     for (const std::string& e : slotErr) {
         if (!e.empty()) {
@@ -542,6 +620,19 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
         slot.count = slot.lengths.size();
         trimmedBases_ += slot.trimmedBases;
         blankLines += slot.blankLines;
+        // The rule of the runner's read check. A warning only: a Phred+33 file without a
+        // base below Q31 and with one above Q41 looks the same.
+        if (slot.lowQual >= 64 && slot.highQual > 74) {
+            std::fprintf(stderr, "      warning: '%s': the qualities look like Phred+64 (codes %d-%d) and are read as Phred+33: "
+                                 "each counts as 31 better than it is, so bad ends are not trimmed and read errors count as "
+                                 "good bases. Convert the file first (e.g. seqtk seq -VQ64)\n",
+                         slot.path.c_str(), slot.lowQual, slot.highQual);
+        }
+        if (slot.padding > 0) {
+            util::sayAndKeep("      warning: '%s' goes on with %llu zero bytes behind its last gzip member: padding, or the "
+                                 "end of a file that was never written. The %zu reads before them are used\n",
+                         slot.path.c_str(), static_cast<unsigned long long>(slot.padding), slot.count);
+        }
     }
 
     // Pairing sanity checks, then the global read index layout.
@@ -551,20 +642,11 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
     // mix the two -- which is exactly what merging overlapping mates produces:
     // a pile of single-end fragments plus the pairs that did not merge.
     size_t nextRead = 0;
-    bool anyPaired = false;
-    for (const LibPlan& plan : plans) {
-        if (plan.mode == kPaired || plan.mode == kInterleaved) { anyPaired = true; break; }
-    }
     for (int phase = 0; phase < 2; ++phase) {
     for (size_t li = 0; li < plans.size(); ++li) {
         LibPlan& plan = plans[li];
         const bool isSingle = plan.mode == kSingle;
         if ((phase == 0) == isSingle) continue;
-        // The boundary between paired and single reads, set once as the first
-        // single-end library starts. The anyPaired guard keeps a second -s
-        // library from tripping it: with no paired library at all there is no
-        // boundary, and reads with no mate must not be counted as spanning.
-        if (phase == 1 && anyPaired && nextRead > 0 && pairedReads_ == 0) pairedReads_ = nextRead;
         FileSlot& a = slots[plan.slotA];
         if (plan.mode == kPaired) {
             FileSlot& b = slots[plan.slotB];
@@ -617,13 +699,13 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
         }
     }
 
+    // The boundary between paired and single reads: every paired library is laid
+    // out, also when it holds no read. Without a paired library, or with empty
+    // ones only, it is 0: set later, single reads would count as paired and read i
+    // would be the mate of read i^1 -- two unrelated reads, taken as spanning
+    // evidence, or a read past the end of the arrays.
+    if (phase == 0) pairedReads_ = nextRead;
     }
-    // Every read loaded belongs to a paired library, so phase 1 never ran and
-    // never set the boundary. Guard on there actually being a paired library:
-    // without it, a run of purely single-end reads was marked wholly paired,
-    // and read i was treated as the mate of read i^1 -- two unrelated reads.
-    // The resolver then counted those as spanning evidence.
-    if (anyPaired && pairedReads_ == 0) pairedReads_ = nextRead;
     const size_t nReads = nextRead;
     uint64_t total = 0;
     for (const FileSlot& slot : slots) {
@@ -650,8 +732,28 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
 
     data_.assign(static_cast<size_t>((totalBases_ + 31) / 32), 0);
     ambiguous_.assign(static_cast<size_t>((totalBases_ + 63) / 64), 0);
-    if (originalsOnly_) packedQualities_.assign(static_cast<size_t>(totalBases_ / kPerWord + 1), 0);
-    else if (retainOriginalQuality) originalQualities_.assign(static_cast<size_t>(totalBases_), 255);
+    std::array<uint8_t, 256> packedAs{};             // by the letter in the file: which of qualityValues_
+    uint8_t packedNone = 0;                          // that of a base without a quality
+    if (keepsQuality) {
+        const auto valueOf = [&](size_t letter) {
+            const int q = static_cast<int>(letter) - qtrim_.phredOffset;
+            return static_cast<int8_t>(q < 0 || q > 93 ? -1 : originalsOnly_ ? std::min(q, 62) : q);
+        };
+        qualityValues_.clear();
+        for (const FileSlot& slot : slots) {
+            if (slot.without) qualityValues_.push_back(-1);
+            for (size_t c = 0; c < slot.quality.size(); ++c) if (slot.quality[c]) qualityValues_.push_back(valueOf(c));
+        }
+        ::steady::sort(qualityValues_.begin(), qualityValues_.end());
+        qualityValues_.erase(std::unique(qualityValues_.begin(), qualityValues_.end()), qualityValues_.end());
+        if (qualityValues_.empty()) qualityValues_.push_back(-1);
+        const auto indexOf = [&](int8_t v) { return static_cast<uint8_t>(std::min<std::ptrdiff_t>(std::lower_bound(qualityValues_.begin(), qualityValues_.end(), v) - qualityValues_.begin(), static_cast<std::ptrdiff_t>(qualityValues_.size()) - 1)); };
+        for (size_t c = 0; c < packedAs.size(); ++c) packedAs[c] = indexOf(valueOf(c));
+        packedNone = indexOf(-1);
+        for (qualityBits_ = 1; (size_t{1} << qualityBits_) < qualityValues_.size();) ++qualityBits_;
+        qualityValues_.resize(size_t{1} << qualityBits_, -1);
+        originalQualities_.assign(static_cast<size_t>((totalBases_ * qualityBits_ + 63) / 64), 0);
+    }
 
     // Files share boundary words of the bitmap, so its bits are set atomically.
     std::vector<std::atomic<uint64_t>> confident(wantConfidence ? static_cast<size_t>((totalBases_ + 63) / 64) : 0);
@@ -680,18 +782,17 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
                               return false;
                           }
                           packSequence(data, amb, start, seq, static_cast<uint32_t>(len));
-                          if (originalsOnly_ && qual) {
-                              for (size_t p = 0; p < len; ++p) {      // files share the words at their boundaries
-                                  const int q = static_cast<unsigned char>(qual[p]) - qtrim_.phredOffset;
-                                  const uint64_t at = start + p;
-                                  if (q >= 0 && q <= 93) __atomic_fetch_or(&packedQualities_[at / kPerWord], static_cast<uint64_t>(std::min(q, 62) + 1) << (6 * (at % kPerWord)), __ATOMIC_RELAXED);
+                          if (keepsQuality) {
+                              uint64_t bit = start * qualityBits_, word = 0;      // files share the words at their boundaries
+                              const auto write = [&](uint64_t at) { if (word) __atomic_fetch_or(&originalQualities_[at], word, __ATOMIC_RELAXED); };
+                              for (size_t p = 0; p < len; ++p, bit += qualityBits_) {
+                                  const uint64_t v = qual ? packedAs[static_cast<unsigned char>(qual[p])] : packedNone;
+                                  word |= v << (bit & 63);
+                                  if ((bit & 63) + qualityBits_ < 64) continue;
+                                  write(bit >> 6);
+                                  word = (bit & 63) + qualityBits_ > 64 ? v >> (64 - (bit & 63)) : 0;
                               }
-                          } else if (retainOriginalQuality && qual) {
-                              // Files own disjoint complete bytes here.
-                              for (size_t p = 0; p < len; ++p) {
-                                  const int q = static_cast<unsigned char>(qual[p]) - qtrim_.phredOffset;
-                                  if (q >= 0 && q <= 93) originalQualities_[start + p] = static_cast<uint8_t>(q);
-                              }
+                              write(bit >> 6);
                           }
                           if (wantConfidence && qual) {
                               qualitiesSeen.store(true, std::memory_order_relaxed);
@@ -724,7 +825,7 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
             maxLen_ = 0;
             paired_ = false;
             pairedReads_ = 0;
-            std::vector<uint8_t>().swap(originalQualities_);
+            std::vector<uint64_t>().swap(originalQualities_);
             return false;
         }
     }
@@ -759,6 +860,31 @@ bool SequenceStore::load(const std::vector<Library>& libs, int threads, std::str
     return true;
 }
 
+void SequenceStore::makeRoom(const std::vector<uint32_t>& lengths) {
+    offsets_.assign(lengths.size() + 1, 0);
+    maxLen_ = 0;
+    for (size_t i = 0; i < lengths.size(); ++i) {
+        offsets_[i + 1] = offsets_[i] + lengths[i];
+        maxLen_ = std::max(maxLen_, lengths[i]);
+    }
+    totalBases_ = offsets_.back();
+    data_.assign(static_cast<size_t>((totalBases_ + 31) / 32), 0);
+    ambiguous_.clear();
+    paired_ = false;
+    pairedReads_ = 0;
+}
+
+void SequenceStore::put(size_t read, const std::vector<int8_t>& text) {
+    uint64_t at = offsets_[read], word = 0;
+    for (size_t p = 0; p < text.size(); ++p, ++at) {
+        word |= static_cast<uint64_t>(text[p] & 3) << ((at & 31) * 2);
+        if ((at & 31) == 31 || p + 1 == text.size()) {      // neighbours share the word at their border
+            __atomic_fetch_or(&data_[at >> 5], word, __ATOMIC_RELAXED);
+            word = 0;
+        }
+    }
+}
+
 void SequenceStore::decode(size_t read, std::string& out) const {
     const uint32_t len = length(read);
     out.resize(len);
@@ -774,11 +900,29 @@ void SequenceStore::decode(size_t read, std::string& out) const {
     }
 }
 
+bool SequenceStore::layOriginals(const std::string& folder) {
+    if (laid_) return true;
+    if (!originalsHidden_) return false;
+    laid_ = LaidWords::lay({&originalData_, &originalAmbiguous_, &originalQualities_}, folder);
+    if (!laid_) return false;
+    for (std::vector<uint64_t>* v : {&originalData_, &originalAmbiguous_, &originalQualities_}) std::vector<uint64_t>().swap(*v);
+    return true;
+}
+
+void SequenceStore::originalsBack() {
+    if (!laid_) return;
+    std::vector<uint64_t> letters = laid_->all(kLetters), ambiguous = laid_->all(kAmbiguous), qualities = laid_->all(kQualities);
+    originalData_.swap(letters);
+    originalAmbiguous_.swap(ambiguous);
+    originalQualities_.swap(qualities);
+    laid_.reset();
+}
+
 void SequenceStore::dropOriginals() {
+    laid_.reset();
     std::vector<uint64_t>().swap(originalData_);
     std::vector<uint64_t>().swap(originalAmbiguous_);
-    std::vector<uint8_t>().swap(originalQualities_);
-    std::vector<uint64_t>().swap(packedQualities_);
+    std::vector<uint64_t>().swap(originalQualities_);
     originalQualitiesRetained_ = false;
     originalsHidden_ = false;
 }
@@ -796,7 +940,9 @@ bool SequenceStore::reloadOriginals(const std::vector<Library>& libs, int thread
     }
     originalData_ = std::move(again.originalData_);
     originalAmbiguous_ = std::move(again.originalAmbiguous_);
-    packedQualities_ = std::move(again.packedQualities_);
+    originalQualities_ = std::move(again.originalQualities_);
+    qualityValues_ = std::move(again.qualityValues_);
+    qualityBits_ = again.qualityBits_;
     originalQualitiesRetained_ = true;
     hideOriginals();
     std::fprintf(stderr, "[originals] reloaded reads=%zu bases=%zu bytes=%zu\n", size(), totalBases(), originalQualityBytes());

@@ -1,0 +1,10 @@
+# name	from	to	switches	answer	what it is about
+thin_tandem	79800	80110	-	whole	a tRNA gene three times with two thin spacers (A R B1 R B2 R E): A to B2
+thin_tandem	79800	80110	TESSERACT_OWN_LOOP=1	whole	one stray read from B1 to its own next copy is no veto
+thin_tandem	79800	80400	-	open	the same place to E; whole in the full sample, where the one-place step learns its rates from more
+drawn_thin_tandem	79800	80210	-	whole	its drawn twin, A to B2
+drawn_thin_tandem	79800	80210	TESSERACT_OWN_LOOP=1	whole	a stray molecule from B1 to B1 is no veto
+drawn_true_loop	79800	80520	TESSERACT_OWN_LOOP=1	open	a true loop, A R B R B R E: never written with one B; both are not yet
+drawn_two_genomes	-	-	--meta TESSERACT_STRAIN_PHASE=1	files	two genomes of which it is open which one has a letter: contigs, scaffolds and table show the same
+drawn_second_strain	1	160000	-	once	an isolate with a thin second strain: what the two share stands in the contigs once
+drawn_second_strain	-	-	--meta	files	the same reads as a metagenome: there each of the two genomes has all of its text

@@ -1,4 +1,5 @@
 #include "gapfill.h"
+#include "worker_pool.h"
 #include "envflags.h"
 #include "defaults.h"
 
@@ -7,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,6 +25,8 @@
 #include "gapfill_thread.h"
 #include "kmer.h"
 #include "ledger.h"
+#include "perhaps.h"
+#include "second_layer_parallel.h"
 #include "util.h"
 #include "v18_flags.h"
 #include "weak_kmer.h"
@@ -262,7 +266,7 @@ std::vector<uint8_t> readsWithInputAmbiguity(const SequenceStore& reads, int thr
             }
         }
     };
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     pool.reserve(static_cast<size_t>(threads));
     for (int t = 0; t < threads; ++t) pool.emplace_back(worker, t);
     for (auto& th : pool) th.join();
@@ -487,8 +491,16 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
     // ---- 2. index the flanks --------------------------------------------
     // A k-mer shared by two gaps identifies neither, so it is dropped rather
     // than dragging one gap's reads into the other's reassembly.
-    std::unordered_map<Kmer, uint32_t, KmerHasher> flankIndex;
-    flankIndex.reserve(gaps.size() * static_cast<size_t>(flank) * 4);
+    struct Shelf { std::mutex guard; std::unordered_map<Kmer, uint32_t, KmerHasher> gapOf; };
+    std::vector<Shelf> flankIndex(1024);           // by the hash of the k-mer; what it says of a k-mer does not depend on the order of the gaps
+    Perhaps nearGap(2 * static_cast<size_t>(flank) * gaps.size());      // the hashes of its k-mers
+    auto shelfOf = [&](const Kmer& canon) -> Shelf& { return flankIndex[kmerHash(canon) >> 54]; };
+    // The gap of a flank k-mer: kAmbiguousGap when it has several; nullptr when it is none.
+    auto flankGap = [&](const Kmer& canon) -> const uint32_t* {
+        const auto& gapOf = shelfOf(canon).gapOf;
+        const auto it = gapOf.find(canon);
+        return it == gapOf.end() ? nullptr : &it->second;
+    };
     auto indexRange = [&](const std::string& s, size_t from, size_t to, uint32_t gid) {
         if (to <= from || to - from < static_cast<size_t>(k)) return;
         Kmer fwd = 0, rc = 0;
@@ -500,19 +512,22 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             rc = pushFrontRc(rc, b, k);
             if (++valid < k) continue;
             const Kmer canon = fwd < rc ? fwd : rc;
-            auto it = flankIndex.find(canon);
-            if (it == flankIndex.end()) flankIndex.emplace(canon, gid);
-            else if (it->second != gid) it->second = kAmbiguousGap;
+            nearGap.add(kmerHash(canon));
+            Shelf& shelf = shelfOf(canon);
+            const std::lock_guard<std::mutex> l(shelf.guard);
+            const auto in = shelf.gapOf.emplace(canon, gid);
+            if (!in.second && in.first->second != gid) in.first->second = kAmbiguousGap;
         }
     };
-    for (uint32_t g = 0; g < gaps.size(); ++g) {
+    secondlayer::parallel(gaps.size(), threads, [&](size_t i) {
+        const uint32_t g = static_cast<uint32_t>(i);
         const std::string& s = contigs[gaps[g].contig];
         const size_t ls = gaps[g].start > static_cast<uint32_t>(flank)
                               ? gaps[g].start - static_cast<uint32_t>(flank) : 0;
         indexRange(s, ls, gaps[g].start, g);
         const size_t re = std::min(s.size(), static_cast<size_t>(gaps[g].start + gaps[g].len + flank));
         indexRange(s, gaps[g].start + gaps[g].len, re, g);
-    }
+    });
 
     // ---- 3. recruit reads ------------------------------------------------
     // A read is recruited by its own k-mers or by its mate's: the reads that
@@ -525,19 +540,23 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         const bool paired = reads.paired();
         auto worker = [&](int tid) {
             auto& mine = local[static_cast<size_t>(tid)];
+            std::vector<Kmer> words;
             for (size_t r = static_cast<size_t>(tid); r < reads.size();
                  r += static_cast<size_t>(threads)) {
                 uint32_t hit = kAmbiguousGap;
                 bool conflict = false;
-                auto probe = [&](const Kmer& km, uint32_t) {
-                    if (conflict) return;
-                    auto it = flankIndex.find(km);
-                    if (it == flankIndex.end() || it->second == kAmbiguousGap) return;
-                    if (hit == kAmbiguousGap) hit = it->second;
-                    else if (hit != it->second) conflict = true;
-                };
-                if (hadInputN(r)) forEachKmer(reads, r, k, probe);
-                else forEachKmerRaw(reads, r, k, probe);
+                words.clear();
+                auto take = [&](const Kmer& km, uint32_t) { words.push_back(km); nearGap.ahead(kmerHash(km)); };
+                if (hadInputN(r)) forEachKmer(reads, r, k, take);
+                else forEachKmerRaw(reads, r, k, take);
+                for (const Kmer& km : words) {
+                    if (conflict) break;
+                    if (!nearGap.has(kmerHash(km))) continue;
+                    const uint32_t* gap = flankGap(km);
+                    if (!gap || *gap == kAmbiguousGap) continue;
+                    if (hit == kAmbiguousGap) hit = *gap;
+                    else if (hit != *gap) conflict = true;
+                }
                 if (conflict || hit == kAmbiguousGap) continue;
                 mine[hit].push_back(static_cast<uint32_t>(r));
                 if (paired && reads.hasMate(r)) {
@@ -545,12 +564,12 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                 }
             }
         };
-        std::vector<std::thread> pool;
+        WorkerPool pool;
         pool.reserve(static_cast<size_t>(threads));
         for (int t = 0; t < threads; ++t) pool.emplace_back(worker, t);
         for (auto& th : pool) th.join();
 
-        for (uint32_t g = 0; g < gaps.size(); ++g) {
+        secondlayer::parallel(gaps.size(), threads, [&](size_t g) {
             size_t total = 0;
             for (int t = 0; t < threads; ++t) total += local[static_cast<size_t>(t)][g].size();
             bucket[g].reserve(total);
@@ -561,6 +580,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
             }
             ::steady::sort(bucket[g].begin(), bucket[g].end());
             bucket[g].erase(std::unique(bucket[g].begin(), bucket[g].end()), bucket[g].end());
+        });
+        for (size_t g = 0; g < gaps.size(); ++g) {
             stats.readsRecruited += bucket[g].size();
             if (useInputN) {
                 for (uint32_t r : bucket[g]) stats.recruitedInputN += (*inputAmbiguousReads)[r] ? 1 : 0;
@@ -1394,7 +1415,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         }
     };
     {
-        std::vector<std::thread> pool;
+        WorkerPool pool;
         pool.reserve(static_cast<size_t>(threads));
         for (int t = 0; t < threads; ++t) pool.emplace_back(solve, t);
         for (auto& th : pool) th.join();
@@ -1461,11 +1482,11 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
         // left flank a thread path must spell (its last W bases), over that part of the right
         // flank (its first W + k bases), and over both whole flanks. Another copy that shares
         // only the bases next to the gap raises the first two, one that shares the flanks raises
-        // the third. Only k-mers that recruit are read (a k-mer `index` marks as shared between
+        // the third. Only k-mers that recruit are read (a k-mer that `gapOf` says is shared between
         // gaps or controls recruits nothing, and its count is not a depth); 0 when fewer than
         // half of the k-mers of any of the three can be read. The controls are measured the same way.
         auto flankDepthOf = [&](const Local& loc, const std::string& L, const std::string& R, int W,
-                                const std::unordered_map<Kmer, uint32_t, KmerHasher>& index) -> double {
+                                const auto& gapOf) -> double {       // gapOf(k-mer) as flankGap()
             auto median = [&](const std::vector<std::pair<const std::string*, std::pair<size_t, size_t>>>& parts) -> double {
                 std::vector<uint16_t> seen;
                 size_t total = 0;
@@ -1480,8 +1501,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                         rc = pushFrontRc(rc, b, k);
                         if (++valid < k) continue;
                         ++total;
-                        const auto it = index.find(fwd < rc ? fwd : rc);
-                        if (it != index.end() && it->second == kAmbiguousGap) continue;
+                        const uint32_t* gap = gapOf(fwd < rc ? fwd : rc);
+                        if (gap && *gap == kAmbiguousGap) continue;
                         seen.push_back(loc.at(fwd, k));
                     }
                 }
@@ -1569,7 +1590,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                             if (paired && reads.hasMate(r)) mine[hit].push_back(static_cast<uint32_t>(reads.mateOf(r)));
                         }
                     };
-                    std::vector<std::thread> pool;
+                    WorkerPool pool;
                     pool.reserve(static_cast<size_t>(threads));
                     for (int t = 0; t < threads; ++t) pool.emplace_back(worker, t);
                     for (auto& th : pool) th.join();
@@ -1604,7 +1625,8 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                         c.usable = true;
                         c.gapLen = static_cast<int>(G);
                         countPool(pool, k, loc.counts);
-                        c.flankDepth = flankDepthOf(loc, L, R, threadW, cIndex);
+                        c.flankDepth = flankDepthOf(loc, L, R, threadW, [&](const Kmer& km) -> const uint32_t* {
+                            const auto it = cIndex.find(km); return it == cIndex.end() ? nullptr : &it->second; });
                         if (threadW > 0) countWords(pool, threadW, words);
                         // The true path: every k-mer that touches the virtual gap or a junction.
                         {
@@ -1635,7 +1657,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                         }
                     }
                 };
-                std::vector<std::thread> pool;
+                WorkerPool pool;
                 pool.reserve(static_cast<size_t>(threads));
                 for (int t = 0; t < threads; ++t) pool.emplace_back(calWorker, t);
                 for (auto& th : pool) th.join();
@@ -1682,7 +1704,7 @@ GapFillStats closeGaps(std::vector<std::string>& contigs, const SequenceStore& r
                                                                       floorOne, 1, kMaxExpansions, kMaxSolutions);
                 row.v = gapthread::decide(atFloor, atOne);
                 // The second stage: are the flanks this locus's alone, and could the true path be hidden?
-                row.flankDepth = flankDepthOf(loc, left, right, threadW, flankIndex);
+                row.flankDepth = flankDepthOf(loc, left, right, threadW, flankGap);
                 gapthread::certify(row.v, threadCal, row.flankDepth);
                 row.expansions = atFloor.expansions;
                 row.expansionsAtOne = atOne.expansions;

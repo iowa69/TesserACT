@@ -49,8 +49,10 @@ void sameStats(const ts::CorrectionStats& a,const ts::CorrectionStats& b) {
 }
 int main() {
     testenv::clearTesseractEnv();  // first: flags are cached in statics on first use
-    directory=std::filesystem::path("/tmp")/("test-ec-unique-"+std::to_string(getpid()));
-    std::filesystem::create_directory(directory);
+    testenv::Scratch own("test-ec-unique");
+    const char* made=mkdtemp(own);
+    if(!made){std::perror("mkdtemp");return 2;}
+    directory=made;
     for(int k:{21,33})for(int position:{25,90})for(bool unequal:{false,true}) {
         std::string raw=randomSeq(150);raw[position]='C';
         std::string g=raw,t=raw;g[position]='G';t[position]='T';

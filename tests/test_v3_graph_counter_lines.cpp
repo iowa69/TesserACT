@@ -10,6 +10,7 @@
 // "gap close:" line must appear on every rung too: release 1.3.0 printed it only when a
 // rung had voted or closed something, so an idle rung looked like an absent feature.
 // Uses only release APIs, so the same source fails on release 1.3.0.
+#include "test_env.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -158,7 +159,7 @@ void perRung(const Run& r, const std::string& tag, const std::string& needle, si
 
 int main() {
     clearTesseractEnv();
-    char tmpl[] = "/tmp/tess_v3_lines.XXXXXX";
+    testenv::Scratch tmpl("tess_v3_lines");
     const char* d = mkdtemp(tmpl);
     if (!d) return 2;
     tmpDir = d;

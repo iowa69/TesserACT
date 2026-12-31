@@ -1,4 +1,5 @@
 #include "ladder_learn.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <cmath>
@@ -106,6 +107,17 @@ int errorKey(int quality, double around, int letter) {
     return (std::max(0, letter) * static_cast<int>(kSurroundings) + c) * static_cast<int>(kQualities) + q;
 }
 
+void errorKeys(const SequenceStore& reads, size_t read, std::vector<int>& keys) {
+    const uint32_t len = reads.length(read);
+    std::vector<int> q(len + 1, 0);
+    for (uint32_t p = 0; p < len; ++p) q[p + 1] = q[p] + std::max(0, reads.sequencedQualityAt(read, p));
+    keys.resize(len);
+    for (uint32_t p = 0; p < len; ++p) {
+        const uint32_t lo = p > static_cast<uint32_t>(kAround) ? p - kAround : 0, hi = std::min(len, p + kAround + 1);
+        keys[p] = errorKey(reads.sequencedQualityAt(read, p), static_cast<double>(q[hi] - q[lo]) / (hi - lo), reads.sequencedBaseAt(read, p));
+    }
+}
+
 ErrorModel::ErrorModel() {
     for (size_t i = 0; i < wrong.size(); ++i) wrong[i] = std::min(0.75, std::max(1e-4, std::pow(10.0, -static_cast<double>(i % kQualities) / 10.0)));
 }
@@ -205,7 +217,7 @@ std::vector<Evidence> collect(const SequenceStore& reads, const std::vector<Junc
         me.copies.resize(js.size());
         me.agree.resize(js.size());
         std::string base[2];
-        std::vector<int> qual[2], around;
+        std::vector<int> qual[2];
         std::vector<Aligned> hits[2];
         Bases left, right, all;
         std::vector<uint32_t> differs;
@@ -236,16 +248,7 @@ std::vector<Evidence> collect(const SequenceStore& reads, const std::vector<Junc
                     }
                 }
                 if (hits[m].empty()) continue;
-                qual[m].resize(len);
-                {
-                    std::vector<int>& q = around;
-                    q.assign(len + 1, 0);
-                    for (uint32_t p = 0; p < len; ++p) q[p + 1] = q[p] + std::max(0, reads.sequencedQualityAt(read, p));
-                    for (uint32_t p = 0; p < len; ++p) {
-                        const uint32_t lo = p > static_cast<uint32_t>(kAround) ? p - kAround : 0, hi = std::min(len, p + kAround + 1);
-                        qual[m][p] = errorKey(reads.sequencedQualityAt(read, p), static_cast<double>(q[hi] - q[lo]) / (hi - lo), code(base[m][p]));
-                    }
-                }
+                errorKeys(reads, read, qual[m]);
                 // One place per window: the diagonal with the most exact words. Two equally good ones: the read does not know.
                 ::steady::sort(hits[m].begin(), hits[m].end(), [](const Aligned& a, const Aligned& b) {
                     return a.window != b.window ? a.window < b.window : a.seeds != b.seeds ? a.seeds > b.seeds
@@ -375,10 +378,10 @@ std::vector<Evidence> collect(const SequenceStore& reads, const std::vector<Junc
             }
         }
     };
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (size_t t = 1; t < nt; ++t) pool.emplace_back(work, t);
     work(0);
-    for (std::thread& th : pool) th.join();
+    for (auto& th : pool) th.join();
     for (size_t w = 0; w < js.size(); ++w) {
         std::vector<std::array<int64_t, 4>> col(bases ? 0 : static_cast<size_t>(columnEnd(js[w]) - columnBegin(js[w])), {{0, 0, 0, 0}});
         std::vector<std::vector<uint32_t>> copies;

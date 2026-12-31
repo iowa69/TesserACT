@@ -45,6 +45,7 @@
 namespace ts {
 
 class KmerCounter;
+class MateWords;
 
 namespace weakk {
 
@@ -102,12 +103,19 @@ struct JoinEvidence {
     bool minorityRead = false;   // every witness, or every other holder of one of the ends (if any), leaves the majority
     double errorRate = 0;    // per base, over the uncovered bases (geometric mean of their survival)
     double flankRisk = 0;    // P(a flank base that only the witness's own fragment shows is wrong)
+    bool rivalSameLength = true;   // the runner-up differs in letters only, not in length
 };
 
 // Probability that at least one uncovered base is wrong.
 double wrongBaseProbability(const JoinEvidence& e);
 
-Verdict decide(const JoinEvidence& e, double falseShare);
+// `lettersApart` (TESSERACT_LOCAL_FLOOR): whether two places are neighbours and which letters stand between them are two
+// questions. Letters that the witnesses do not decide no longer refuse a join; the letter check of the finished records
+// writes N there (base_certainty.h). A length they do not agree on, or a letter that others outvote, still refuses it.
+Verdict decide(const JoinEvidence& e, double falseShare, bool lettersApart = false);
+
+// TESSERACT_LOCAL_FLOOR=1: the floor of two reads is asked at each place (weak_kmer.cpp, credibleEnd).
+bool localFloor();
 
 struct Stats {
     int k = 0;
@@ -122,14 +130,16 @@ struct Stats {
     double falseShare = 1;   // the larger of this pass's and the uncorrected reads'
     size_t ownFlank = 0;     // admitted joins with a flank base only the witness's fragment shows
     size_t kmersAdmitted = 0;
+    size_t chains = 0, chainsAdmitted = 0;   // TESSERACT_LOCAL_FLOOR: joins over lone words of several reads
+    size_t adrift = 0;                       // admitted joins dropped again: islands that hang on nothing but islands
 };
 
 struct Admitted { Kmer key; uint32_t count; };
 
 // Reads the counter's tables (after count(), before extractSolid()) and returns the k-mers to
-// admit, each with its measured count. mode 2 logs every join and the caller admits nothing.
+// admit, each with its measured count. `molecules`: two mates that overlap are a witness as one text, too. mode 2 logs every join and the caller admits nothing.
 std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceStore& reads, int k,
-                                    uint32_t cutoff, int threads, int mode, Stats& stats);
+                                    uint32_t cutoff, int threads, int mode, Stats& stats, const MateWords* molecules = nullptr);
 
 }  // namespace weakk
 }  // namespace ts

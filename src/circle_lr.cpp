@@ -1,5 +1,6 @@
 // Circle against linear end: see circle_lr.h.
 #include "circle_lr.h"
+#include "second_layer_parallel.h"
 
 #include <algorithm>
 #include <cmath>
@@ -274,44 +275,45 @@ std::vector<double> exitLikelihood(double through, double exits) {
     return v;
 }
 
-Background fitBackground(const std::vector<std::vector<double>>& sites) {
+Background fitBackground(const std::vector<std::vector<double>>& sites, int threads) {
     Background bg;
     bg.sites = sites.size();
     if (sites.empty()) return bg;
     struct Shape { double logPost; std::vector<double> mass; };
     std::vector<Shape> shapes;
+    std::vector<std::pair<double, double>> asked;      // mean and concentration of each
+    for (double mean = 1e-5; mean < 0.35; mean *= 1.8) for (double conc = 2; conc < 3000; conc *= 2.5) asked.push_back({mean, conc});
+    shapes.resize(asked.size());
     // exp of each site's likelihood relative to its maximum
     std::vector<std::vector<double>> rel(sites.size());
-    for (size_t s = 0; s < sites.size(); ++s) {
+    secondlayer::parallel(sites.size(), threads, [&](size_t s) {
         const double top = *std::max_element(sites[s].begin(), sites[s].end());
         rel[s].resize(kGrid);
         for (size_t g = 0; g < kGrid; ++g) rel[s][g] = std::exp(sites[s][g] - top);
-    }
-    double best = kNegInf;
-    for (double mean = 1e-5; mean < 0.35; mean *= 1.8) {
-        for (double conc = 2; conc < 3000; conc *= 2.5) {
-            const double a = mean * conc, b = (1 - mean) * conc;
-            Shape sh;
-            sh.mass.resize(kGrid);
-            double total = 0;
-            for (size_t g = 0; g < kGrid; ++g) {
-                // The first cell reaches 0, where the density may diverge: integrate q^(a-1) exactly there.
-                const double q = grid().q[g];
-                sh.mass[g] = g == 0 ? std::pow(grid().w[0], a) / a
-                                    : std::exp((a - 1) * std::log(q) + (b - 1) * std::log1p(-q)) * grid().w[g];
-                total += sh.mass[g];
-            }
-            for (double& x : sh.mass) x /= total;
-            sh.logPost = 0;
-            for (const auto& l : rel) {
-                double p = 0;
-                for (size_t g = 0; g < kGrid; ++g) p += l[g] * sh.mass[g];
-                sh.logPost += std::log(std::max(p, 1e-300));
-            }
-            best = std::max(best, sh.logPost);
-            shapes.push_back(std::move(sh));
+    });
+    secondlayer::parallel(shapes.size(), threads, [&](size_t i) {
+        const auto [mean, conc] = asked[i];
+        const double a = mean * conc, b = (1 - mean) * conc;
+        Shape& sh = shapes[i];
+        sh.mass.resize(kGrid);
+        double total = 0;
+        for (size_t g = 0; g < kGrid; ++g) {
+            // The first cell reaches 0, where the density may diverge: integrate q^(a-1) exactly there.
+            const double q = grid().q[g];
+            sh.mass[g] = g == 0 ? std::pow(grid().w[0], a) / a
+                                : std::exp((a - 1) * std::log(q) + (b - 1) * std::log1p(-q)) * grid().w[g];
+            total += sh.mass[g];
         }
-    }
+        for (double& x : sh.mass) x /= total;
+        sh.logPost = 0;
+        for (const auto& l : rel) {
+            double p = 0;
+            for (size_t g = 0; g < kGrid; ++g) p += l[g] * sh.mass[g];
+            sh.logPost += std::log(std::max(p, 1e-300));
+        }
+    });
+    double best = kNegInf;
+    for (const Shape& sh : shapes) best = std::max(best, sh.logPost);
     bg.density.assign(kGrid, 0.0);
     double z = 0;
     for (const Shape& sh : shapes) {

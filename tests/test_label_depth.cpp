@@ -32,14 +32,14 @@ std::string dna(size_t n) { std::string s(n, 'A'); for (char& c : s) c = "ACGT"[
 std::string changed(std::string s, size_t every) { for (size_t i = every / 2; i < s.size(); i += every) s[i] = s[i] == 'A' ? 'C' : 'A'; return s; }
 
 void leftOut() {
-    char templ[] = "/tmp/tesseract-label-depth-XXXXXX";
+    testenv::Scratch templ("tesseract-label-depth");
     const char* tmp = mkdtemp(templ);
     check(tmp != nullptr, "temporary directory");
     const std::string r1 = std::string(tmp) + "/r1.fa", r2 = std::string(tmp) + "/r2.fa";
     const int k = 21;
     const std::string circle = dna(1675), ring = circle + circle;
     // The chromosome holds two stretches that resemble the circle: one base in 40 differs, and one in 120.
-    const std::string far = changed(circle, 40), near = changed(circle, 120), chrom = dna(9000) + far + dna(6000) + near + dna(5000);
+    const std::string far = changed(circle, 40), near = changed(circle, 120), third = dna(5000), second = dna(6000), chrom = dna(9000) + far + second + near + third;
     std::ofstream a(r1), b(r2);
     size_t n = 0;
     auto pairs = [&](const std::string& from, size_t starts, double depth, size_t length) {

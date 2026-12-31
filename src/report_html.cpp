@@ -14,7 +14,11 @@
 #include <vector>
 
 #include "report.h"
+#include "version.h"
+#include "base_certainty.h"
+#include "gene_veto.h"
 #include "steady_sort.h"
+#include "util.h"
 
 namespace ts {
 namespace {
@@ -24,7 +28,7 @@ namespace {
 std::string htmlEscape(const std::string& in) {
     std::string out;
     out.reserve(in.size() + 8);
-    for (char c : in) {
+    for (char c : util::validUtf8(in)) {
         switch (c) {
             case '&':  out += "&amp;";  break;
             case '<':  out += "&lt;";   break;
@@ -1362,7 +1366,7 @@ std::string sectionQuality(const AssemblyReport& rep, const Verdict& v) {
         "score above rests on.");
 
     // Phase 2 emit-B: what the run measured about its own content (each block only with its flag).
-    if (rep.p2.selfQa || rep.p2.ends || rep.p2.detect || rep.p2.provenance || !rep.mosaicHtml.empty() || !rep.secondLayerHtml.empty()) {
+    if (rep.p2.selfQa || rep.p2.ends || rep.p2.detect || rep.p2.provenance || !rep.mosaicHtml.empty() || !rep.secondLayerHtml.empty() || !rep.secondCopyHtml.empty() || !rep.continuedHtml.empty()) {
         s += "<h4>Content and provenance checks</h4><ul class=\"note\">";
         if (rep.p2.selfQa) {
             s += std::string("<li><b>K-mer self-QA</b> ") + (rep.p2.alarm ? "<b>ALARM</b>: " : "") +
@@ -1379,8 +1383,10 @@ std::string sectionQuality(const AssemblyReport& rep, const Verdict& v) {
                  " terminal bases the reads do not support" +
                  (rep.p2.lowercasedBases ? std::string(", written in lower case in contigs.fasta") : std::string()) + ".</li>";
         }
+        if (!rep.continuedHtml.empty()) s += "<li><b>Not in one piece</b>: " + rep.continuedHtml + ".</li>";
         if (!rep.mosaicHtml.empty()) s += "<li><b>One place for every contig</b>: " + rep.mosaicHtml + "</li>";
         if (!rep.secondLayerHtml.empty()) s += "<li><b>Thin places</b>: " + rep.secondLayerHtml + "</li>";
+        if (!rep.secondCopyHtml.empty()) s += "<li><b>Written once</b>: " + rep.secondCopyHtml + "</li>";
         if (rep.p2.detect) {
             s += "<li><b>Organism detection</b> (report only, no model applied): best match " + htmlEscape(rep.p2.detectBest) +
                  " at " + fmtNum(rep.p2.detectBestScore, 3) + "; call " + htmlEscape(rep.p2.detectCall) + ".</li>";
@@ -1447,7 +1453,7 @@ std::string sectionRun(const AssemblyReport& rep) {
     s += "<div class=\"grid2\"><div>";
     s += "<h4>Execution</h4>";
     std::vector<std::pair<std::string, std::string>> exec;
-    exec.push_back({"Tool", "tesseract-asm " + htmlEscape(rep.version)});
+    exec.push_back({"Tool", engineFor(rep.metagenome) + (" " + htmlEscape(rep.version))});
     exec.push_back({"Mode", htmlEscape(rep.mode)});
     exec.push_back({"Started", rep.startedAt.empty() ? std::string("not recorded")
                                                      : htmlEscape(rep.startedAt)});
@@ -1925,7 +1931,7 @@ std::string sectionResolve(const AssemblyReport& rep) {
     s += card("Unitigs joined", fmtInt(static_cast<double>(r.unitigsJoined)), "merged into paths",
               "Unitigs absorbed into a longer path");
     s += card("Scaffold joins", fmtInt(static_cast<double>(r.scaffoldJoins)),
-              fmtInt(static_cast<double>(r.gapBases)) + " N bases",
+              fmtInt(static_cast<double>(rep.gapBases)) + " N bases in the scaffolds written",
               "Ends joined across a gap because paired support exists but no path through the "
               "graph does");
     s += "</div>";
@@ -2002,14 +2008,16 @@ std::string sectionResolve(const AssemblyReport& rep) {
     if (r.scaffoldJoins > 0) {
         s += "<p class=\"note\"><b>Scaffolding.</b> " +
              fmtInt(static_cast<double>(r.scaffoldJoins)) +
-             " joins were made across gaps totalling " + fmtInt(static_cast<double>(r.gapBases)) +
-             " N bases. These are ends with strong paired support but no path through the graph "
+             " joins were made across gaps of about " + fmtInt(static_cast<double>(r.gapBases)) +
+             " N bases in total; later steps close gaps or find new ones, and the scaffolds as written hold " +
+             fmtInt(static_cast<double>(rep.gapBases)) + " N. These are ends with strong paired support but no path through the graph "
              "connecting them &mdash; the sequence in between was never assembled, so a run of Ns "
              "sized from the fragment model stands in for it. The order and orientation are "
              "supported by the reads; the bases themselves are not.</p>";
-    } else if (rep.secondLayerLinks > 0) {
-        s += "<p class=\"note\">This stage made no scaffold joins. The N in scaffolds.fasta come from "
-             "a later look at the open contig ends (section Quality checks, thin places).</p>";
+    } else if (rep.gapBases > 0) {                           // the later steps place contigs beside each other, too
+        s += "<p class=\"note\">This stage made no scaffold joins. The N in scaffolds.fasta come from " +
+             std::string(rep.secondLayerLinks > 0 ? "a later look at the open contig ends (section Quality checks, thin places)" : "later steps") +
+             "; scaffolds.agp has a row for each such place.</p>";
     } else {
         s += "<p class=\"note\">No scaffold joins were made, so every contig is contiguous "
              "sequence with no N placeholders.</p>";
@@ -2209,7 +2217,7 @@ std::string sectionComposition(const AssemblyReport& rep) {
         for (size_t i = 0; i < cap; ++i) maxLen = std::max(maxLen, static_cast<double>(rep.contigs[i].length));
         for (size_t i = 0; i < cap; ++i) {
             const ContigRecord& c = rep.contigs[i];
-            const std::string name = "NODE_" + std::to_string(i + 1);
+            const std::string name = (rep.gapBases ? "scaffold NODE_" : "NODE_") + std::to_string(i + 1);
             const std::string tip = name + " \xE2\x80\x94 " + fmtInt(static_cast<double>(c.length)) +
                                     " bp, " + fmtNum(c.coverage, 1) + "x, GC " +
                                     fmtNum(c.gcPercent, 1) + "%" +
@@ -2266,36 +2274,35 @@ std::string sectionComposition(const AssemblyReport& rep) {
         }
     }
 
-    // --- top 50 table
-    {
-        const size_t n = std::min<size_t>(rep.contigs.size(), 50);
+    // --- top 50 table, of the contigs as written
+    if (!rep.longest.empty()) {
         // Cells carry their own <td> here because each needs a numeric sort key
         // in data-v that the shared table() helper has no way to attach.
         auto cell = [](double v, const std::string& text) {
             return "<td class=\"num\" data-v=\"" + n2(v) + "\">" + text + "</td>";
         };
         std::string t = "<div class=\"tablewrap\"><table class=\"sortable\"><thead><tr>";
-        const char* heads[] = {"Contig", "Length (bp)", "Coverage (x)", "GC (%)", "Gap bases",
+        const char* heads[] = {"Contig", "Length (bp)", "Coverage (x)", "GC (%)", "N",
                                "Cumulative (%)"};
         for (const char* h : heads) t += "<th>" + std::string(h) + "<span class=\"ar\"></span></th>";
         t += "</tr></thead><tbody>";
         double cum = 0;
-        for (size_t i = 0; i < n; ++i) {
-            const ContigRecord& c = rep.contigs[i];
+        const double all = static_cast<double>(rep.contigTotal);
+        for (size_t i = 0; i < rep.longest.size(); ++i) {
+            const ContigRecord& c = rep.longest[i].second;
             cum += static_cast<double>(c.length);
-            t += "<tr><td data-v=\"" + std::to_string(i + 1) + "\">NODE_" + std::to_string(i + 1) +
-                 "</td>";
+            t += "<tr><td data-v=\"" + std::to_string(i + 1) + "\">" + rep.longest[i].first + "</td>";
             t += cell(static_cast<double>(c.length), fmtInt(static_cast<double>(c.length)));
             t += cell(c.coverage, fmtNum(c.coverage, 2));
             t += cell(c.gcPercent, fmtNum(c.gcPercent, 2));
             t += cell(static_cast<double>(c.gapBases), fmtInt(static_cast<double>(c.gapBases)));
-            t += cell(100.0 * ratio(cum, total), fmtNum(100.0 * ratio(cum, total), 2));
+            t += cell(100.0 * ratio(cum, all), fmtNum(100.0 * ratio(cum, all), 2));
             t += "</tr>";
         }
         t += "</tbody></table></div>";
-        s += "<h4>Longest " + fmtInt(static_cast<double>(n)) + " contigs</h4>";
-        s += "<p class=\"note\">Click any column header to sort. Names match the FASTA headers, "
-             "which are <code>NODE_rank_length_L_cov_C</code>.</p>";
+        s += "<h4>Longest " + fmtInt(static_cast<double>(rep.longest.size())) + " contigs</h4>";
+        s += "<p class=\"note\">Click any column header to sort. The names are those of "
+             "<code>contigs.fasta</code>" + std::string(rep.gapBases ? "; <code>scaffolds.fasta</code> numbers its records on its own" : "") + ".</p>";
         s += t;
     }
     s += "</section>";
@@ -2306,15 +2313,57 @@ std::string sectionComposition(const AssemblyReport& rep) {
 
 std::string sectionOutputs(const AssemblyReport& rep) {
     std::string s = sectionOpen("outputs", "How to use the outputs",
-        "Four files land in the output directory. They describe the same assembly at different "
+        "The files in the output directory describe the same assembly at different "
         "levels of commitment: the FASTA is the answer, the GFA is the evidence behind it.");
 
-    s += "<h4>contigs.fasta</h4><p class=\"note\">The assembly, written longest first. Each header "
-         "is <code>NODE_rank_length_L_cov_C</code>, where <code>L</code> is the sequence length and "
+    s += "<h4>contigs.fasta</h4><p class=\"note\">The assembly. Contigs called plasmid stand before those "
+         "that were not called, behind the chromosome where a model names one; in each group the longest "
+         "comes first, unless a model laid the contigs out along a genome. Short pieces of the graph "
+         "(<code>_short</code>) stand at the end. Each header is <code>NODE_rank_length_L_cov_C</code>, where <code>L</code> is the sequence length and "
          "<code>C</code> the mean k-mer coverage &mdash; the same coverage plotted in the section Contigs, so "
-         "you can grep the headers to find candidate plasmids without leaving the shell. Runs of "
-         "<code>N</code> are scaffold gaps: order and orientation are supported by the read pairs, "
-         "the bases in between are not known.</p>";
+         "you can grep the headers to find candidate plasmids without leaving the shell. The "
+         "sequences are cut at every scaffold gap. ";
+    const std::string none = certainty::allN() ? "that the reads do not prove, as <code>--uncertain-letters N</code> asks for it: also in stretches that a single read holds and at weak contig ends"
+        : certainty::smallLetters() != 2 ? "that the reads do not support" : !genes::vetoes() ? "for which no read shows a letter"
+        : "of one of two kinds: no read shows a letter there, or the most probable letter is uncertain and would have broken a gene";
+    if (rep.cutAtN.on)
+        s += std::string("With <code>--cut-at-n</code> they are also cut at every ") + (certainty::allN() ? "base that the reads do not prove (<code>--uncertain-letters N</code>)" : certainty::smallLetters() == 2 ? "<code>N</code>" : "single base that the reads do not support") +
+             ", so this file holds no <code>N</code>: " +
+             std::to_string(rep.cutAtN.cut) + " contigs became " + std::to_string(rep.cutAtN.pieces) + " pieces (<code>_cut1</code>, <code>_cut2</code>), and " +
+             std::to_string(rep.cutAtN.tooShort) + " pieces below the minimum length (" + std::to_string(rep.cutAtN.tooShortLetters) +
+             " bases) were left out. <code>cut_at_n.tsv</code> lists the pieces, the bases that were taken out, and the letters of what was left out.";
+    else
+        s += "An <code>N</code> here is a single base " + none + "; <code>base_certainty.tsv</code> lists every one.";
+    if (certainty::allN())
+        s += " There are " + fmtInt(static_cast<double>(certainty::allNCounts().written)) + "; without this option " + fmtInt(static_cast<double>(certainty::allNCounts().hidden)) + " of these places would show the most probable letter in lower case. No letter of this run is in lower case.";
+    else if (certainty::smallLetters())
+        s += std::string(" A letter in lower case is not proven either: ") + (certainty::smallLetters() == 2 ? "it is the most probable one, and the table gives its reads and the chance that it is wrong."
+                                                                                                             : "a single read shows it. The table lists these too.");
+    if (rep.cutAtN.on && certainty::fileLetters() == 2)
+        s += " Nothing is cut at a letter in lower case; with <code>--uncertain-letters N</code> each of these places is an <code>N</code>, and so a cut.";
+    if (rep.lookedAgain && !certainty::allN())
+        s += " All reads were laid on the finished text once more, and asked about its " + fmtInt(static_cast<double>(rep.lookedAgain)) + " unproven places: " +
+             fmtInt(static_cast<double>(rep.lookChanged)) + " got a likelier letter, and " + fmtInt(static_cast<double>(rep.lookFilled)) +
+             " that were <code>N</code> a letter that a read shows (<code>second_look</code> in the table).";
+    if (rep.byGene)
+        s += " At " + std::to_string(rep.byGene) + " of these places one read shows one letter and one read another, and the genes of this sample decided between the two: "
+             "the other letter would end a gene in its middle (<code>gene_stop</code> in the table), or the codon with it is a rare one (<code>gene_codon</code>). "
+             "The table keeps the letter that the reads alone would have given.";
+    if (rep.brokenGenes)
+        s += " Of the second kind there are " + std::to_string(rep.brokenGenes) + ": the letter would end a gene in its middle, and by its reads and by what the genes of this sample look like "
+             "it is likelier wrong than right. The table keeps the letter that was taken back (<code>breaks_gene</code>).";
+    s += "</p>";
+
+    s += "<h4>scaffolds.fasta, scaffolds.agp</h4><p class=\"note\">";
+    s += rep.gapBases == 0 ? "Not written: this run left no gap between two contigs."
+         : "The contigs joined across gaps. A run of <code>N</code> between two contigs is such a gap: order and "
+           "orientation are supported by the read pairs, the bases in between are not known. The AGP file names "
+           "the contig behind every stretch, and says of a gap whose length is not known that it is unknown (type "
+           "<code>U</code>, always 100 <code>N</code>); <code>gaps.tsv</code> tells the length of every other gap with "
+           "its uncertainty, as far as they are known, and the repeat where one parts the two contigs. "
+           "The records are numbered on their own: <code>NODE_2</code> here "
+           "need not be <code>NODE_2</code> of <code>contigs.fasta</code>.";
+    s += "</p>";
 
     s += "<h4>assembly_graph.gfa</h4><p class=\"note\">The simplified unitig graph in GFA 1.0. "
          "<code>S</code> lines are unitigs (with <code>LN</code> length and <code>dp</code> depth "
@@ -2330,7 +2379,7 @@ std::string sectionOutputs(const AssemblyReport& rep) {
     } else {
         s += "<p class=\"note\">This run wrote " + fmtInt(static_cast<double>(rep.gfaSegments)) +
              " segments and " + fmtInt(static_cast<double>(rep.gfaLinks)) + " links for " +
-             fmtInt(static_cast<double>(rep.contigs.size())) + " contigs. There are more segments "
+             fmtInt(static_cast<double>(rep.contigPieces)) + " contigs. There are more segments "
              "than contigs because a contig is a walk over several unitigs, and because unitigs "
              "shorter than the minimum contig length stay in the graph without being emitted.</p>";
     }
@@ -2338,13 +2387,13 @@ std::string sectionOutputs(const AssemblyReport& rep) {
     s += "<h4>report.json</h4><p class=\"note\">Every number on this page, machine-readable, with "
          "the same structure: run metadata, one object per k iteration including its full count "
          "histogram and per-round simplification stats, the resolution and polishing blocks, and a "
-         "row per contig. Use it to compare runs or to plot the ladder yourself.</p>";
+         "row per scaffold (per contig when there is no gap). Use it to compare runs or to plot the ladder yourself.</p>";
 
     s += "<h4>report.html</h4><p class=\"note\">This page. It is entirely self-contained &mdash; "
          "no scripts, styles, fonts or images are loaded from anywhere &mdash; so it can be "
          "archived or emailed and will still render years from now.</p>";
 
-    s += "<p class=\"note\">A fifth file, <code>unitigs.fasta</code>, appears when the run was "
+    s += "<p class=\"note\">One more file, <code>unitigs.fasta</code>, appears when the run was "
          "given <code>--unitigs</code>: the graph nodes before repeat resolution, useful when you "
          "want the raw evidence rather than the resolved walks.</p>";
     s += "</section>";
@@ -2481,7 +2530,7 @@ std::string buildDocument(const AssemblyReport& rep) {
         if (x.made && !made) { made = true; s += "<h2 class=\"part\">How it was made</h2>"; }
         s += x.html;
     }
-    s += "<footer>Generated by tesseract-asm " + htmlEscape(rep.version) +
+    s += "<footer>Generated by " + std::string(engineFor(rep.metagenome)) + " " + htmlEscape(rep.version) +
          " &middot; Giovanni Lorenzin, IOWA-BioTech"
          " &middot; this page is self-contained and makes no network requests.</footer>";
     s += "</main><script>";
@@ -2497,8 +2546,8 @@ bool writeHtmlReport(const std::string& path, const AssemblyReport& rep, std::st
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) { error = "cannot write " + path; return false; }
     const bool ok = std::fwrite(doc.data(), 1, doc.size(), f) == doc.size();
-    std::fclose(f);
-    if (!ok) { error = "write failed on " + path; return false; }
+    const bool closed = std::fclose(f) == 0;   // the last block goes out here
+    if (!ok || !closed) { error = "write failed on " + path; return false; }
     return true;
 }
 

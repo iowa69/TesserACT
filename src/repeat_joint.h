@@ -72,6 +72,8 @@ std::vector<Site> findSites(const UnitigGraph& g, const std::vector<char>& ancho
 
 // Where a word of the graph lies: the resolver's index (words that occur twice are not found).
 using Lookup = std::function<bool(const Kmer& canonical, uint32_t& unitig, uint32_t& pos, int& strand)>;
+// Fetches from memory what the lookup of a word will need: stage 0 for all words of a read, then stage 1.
+using Ahead = std::function<void(const Kmer& canonical, int stage)>;
 
 struct Input {
     const UnitigGraph* graph = nullptr;
@@ -79,6 +81,7 @@ struct Input {
     int threads = 1;
     int word = 31;                             // word length of `lookup`
     Lookup lookup;
+    Ahead ahead;                               // may be empty
     std::vector<char> anchor;                  // per unitig: reads are placed on it, repeats end at it
     std::vector<char> seed;                    // per unitig: a chain of its own in the resolver
     std::vector<Port> fixed;                   // ports inside walks that are settled (route_knots.h): no join there is made, changed or cut

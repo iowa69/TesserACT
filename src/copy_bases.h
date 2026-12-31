@@ -204,6 +204,7 @@ struct Stats {
     std::string idle;                // why nothing was judged
 };
 int mode();                          // TESSERACT_COPY_BASES: 0 = off, 1 = act, 2 = audit
+void holdPlacements(size_t bytes);   // for tests: how many of them run() keeps at a time (0: as it sees fit); what it finds does not depend on it
 // Finds the letters of other copies in `records`. With `act` the letters of the own copy are written; lengths stay.
 Stats run(std::vector<std::string>& records, const std::vector<certainty::Library>& libraries, int threads, bool act,
           std::vector<Change>& changes);

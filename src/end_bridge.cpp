@@ -5,16 +5,20 @@
 // library's own law of lengths allows. Each end is asked with its own molecules, the two answers must agree, and the answer must not be
 // contradicted when only one half of the molecules is heard.
 #include "end_bridge.h"
+#include "envflags.h"
+#include "memory_plan.h"
+#include "rule_count.h"
+#include "shares.h"
 #include "steady_sort.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <list>
 #include <map>
 #include <set>
-#include <thread>
 #include <unordered_map>
 
 namespace ts {
@@ -138,6 +142,12 @@ struct View {  // everything one end knows
     double miss = 0;  // miss: share of molecules here that fit nowhere, drawn towards the library's
 };
 
+// What is kept of an end while all are looked at (measured below 2,400 bytes); the words of all contigs, eight bytes a letter, are looked up in so many turns
+// that they stay below half of it.
+constexpr double kOfAnEnd = 2500, kOfALetter = 8;
+double lettersOf(const State& s) { double n = 0; for (const auto& c : s.contigs) n += double(c.seq.size()); return n; }
+uint64_t turnsOf(const State& s) { return uint64_t(std::min(8.0, std::max(1.0, std::ceil(kOfALetter * lettersOf(s) / (kOfAnEnd / 2 * std::max(1, s.ends())))))); }
+
 struct Solver {
     int half = -1;
     uint64_t salt = 0;  // 0, 1: only this half of the molecules is heard; -1: all
@@ -145,57 +155,47 @@ struct Solver {
     const State& s;
     Law law;
     int threads;
+    const bool lean = memplan::lean();
     int F, L;  // flank and longest text
     vector<vector<int>> startsAt;  // by oriented segment: contig ends that one enters there
     vector<int> own;  // by end: bases inwards from the tip until the text stands nowhere else in the contigs
-    // words of 31 bases that stand once in all contigs
+    // words of 31 bases that stand once in all contigs. --meta: a part of the words at a time, eight bytes for each letter of all contigs otherwise
     void owned() {
         constexpr int W = 31;
+        const uint64_t turns = lean ? turnsOf(s) : 1;
         const uint64_t mask = (1ULL << 2 * W) - 1;
-        vector<uint64_t> tips, seen;
-        own.assign(size_t(s.ends()), 1 << 20);
         const int far = s.lib.reach + 400;
-        auto words = [&](const string& q, vector<uint64_t>& out) {
-            out.clear();
-            uint64_t f = 0, r = 0;
+        auto words = [&](const string& q, auto f) {  // f(number of the word, word), until it says true
+            uint64_t a = 0, b = 0;
             int good = 0;
-            for (size_t i = 0; i < q.size(); ++i) {
+            for (int i = 0; i < int(q.size()); ++i) {
                 const int c = code(q[i]);
-                if (c > 3) {
-                    good = 0;
-                    if (int(i) >= W - 1) out.push_back(0);
-                    f = r = 0;
-                    continue;
-                }
-                f = (f << 2 | uint64_t(c)) & mask;
-                r = r >> 2 | uint64_t(3 - c) << 2 * (W - 1);
-                ++good;
-                if (int(i) >= W - 1) out.push_back(good >= W ? mix(std::min(f, r)) | 1 : 0);
+                if (c > 3) { good = 0; continue; }
+                a = (a << 2 | uint64_t(c)) & mask;
+                b = b >> 2 | uint64_t(3 - c) << 2 * (W - 1);
+                if (++good >= W && f(i - W + 1, mix(std::min(a, b)) | 1)) return;
             }
         };
-        vector<uint64_t> w;
-        for (int e = 0; e < s.ends(); ++e) { words(s.enter(e, far), w); tips.insert(tips.end(), w.begin(), w.end()); }
-        ::steady::sort(tips.begin(), tips.end());
-        tips.erase(std::unique(tips.begin(), tips.end()), tips.end());
-        vector<uint8_t> n(tips.size(), 0);
-        for (auto& c : s.contigs) {
-            words(c.seq, w);
-            for (uint64_t x : w) {
-                if (x) {
-                    auto it = std::lower_bound(tips.begin(), tips.end(), x);
-                    if (it != tips.end() && *it == x) { auto& k = n[it - tips.begin()]; if (k < 9) ++k; }
-                }
-            }
+        vector<size_t> lengths;
+        for (auto& c : s.contigs) lengths.push_back(c.seq.size());
+        own.assign(size_t(s.ends()), 1 << 20);
+        for (uint64_t turn = 0; turn < turns; ++turn) {
+            const auto now = [&](uint64_t x) { return (x >> 56) % turns == turn; };
+            vector<uint64_t> all;
+            const vector<size_t> part = shares::inParts(lengths, threads, all, [&](size_t c, auto emit) {
+                words(s.contigs[c].seq, [&](int, uint64_t x) { if (now(x)) emit(x); return false; });
+            }, [](uint64_t x) { return x >> 56; }, std::less<>());
+            shares::parallel(own.size(), threads, [&](size_t e) {
+                words(s.enter(int(e), far), [&](int i, uint64_t x) {
+                    if (i + W - 1 >= own[e]) return true;  // another turn has found an earlier one
+                    if (!now(x)) return false;
+                    const uint64_t *w = all.data(), *end = w + part[(x >> 56) + 1], *at = std::lower_bound(w + part[x >> 56], end, x);
+                    if (at == end || *at != x || (at + 1 != end && at[1] == x)) return false;
+                    own[e] = i + W - 1;  // the last base of the first own word
+                    return true;
+                });
+            });
         }
-        for (int e = 0; e < s.ends(); ++e) {
-            words(s.enter(e, far), w);
-            for (size_t i = 0; i < w.size(); ++i) {
-                if (w[i] && n[std::lower_bound(tips.begin(), tips.end(), w[i]) - tips.begin()] == 1) {
-                    own[e] = int(i) + W - 1;
-                    break;
-                }
-            }
-        }  // the last base of the first own word
     }
     explicit Solver(const State& st, int th) : s(st), threads(th) {
         owned();
@@ -241,7 +241,10 @@ struct Solver {
     // from the library itself: reads with many errors, and molecules that do not lie where they must
     void learn() {
         double n0 = 0, k0 = 0;
-        vector<std::pair<int, int>> reads;  // length and other bases of reads that fit from end to end
+        struct Read { int length, other; double n; };  // of reads that fit from end to end; n: for how many it stands
+        vector<Read> reads;
+        // Every pair that errs is kept, of the plain ones only those near an end: without their number the share of poor reads comes out too high.
+        const bool allReads = env::on("TESSERACT_BRIDGE_ALL_READS", false);
         for (const Fragment& f : s.fragments) {
             if (f.copy) continue;
             for (int m = 0; m < 2; ++m) {
@@ -249,24 +252,26 @@ struct Solver {
                 const Hit& h = *s.hit(f, m);
                 const int len = s.reads.length(f.id, m);
                 if (len < 50 || h.from > 3 || h.to < len - 3 || s.length(2 * h.target) < 3 * s.lib.reach) continue;
-                if (reads.size() < 200000) reads.push_back({len, h.diffs});
+                if (reads.size() < 200000) reads.push_back({len, h.diffs, allReads ? s.lib.standsFor(f) : 1});
             }
         }
-        for (auto& x : reads) if (x.second * 100 <= x.first) { n0 += x.first; k0 += x.second; }
+        double total = 0;
+        for (auto& x : reads) { total += x.n; if (x.other * 100 <= x.length) { n0 += x.n * x.length; k0 += x.n * x.other; } }
+        fired::add(fired::BridgeAllReads, allReads && s.lib.plain > 0);
         double e0 = std::max(1e-4, (k0 + 1) / (n0 + 1000)), e1 = 0.03, w = 0.05;
         for (int turn = 0; turn < 30 && reads.size() > 100; ++turn) {
             double sw = 0, sn = 0, sk = 0, n = 0, k = 0;
             for (auto& x : reads) {
-                const double a = std::log(1 - w) + x.second * std::log(e0) + (x.first - x.second) * std::log(1 - e0),
-                    b = std::log(w) + x.second * std::log(e1) + (x.first - x.second) * std::log(1 - e1);
+                const double a = std::log(1 - w) + x.other * std::log(e0) + (x.length - x.other) * std::log(1 - e0),
+                    b = std::log(w) + x.other * std::log(e1) + (x.length - x.other) * std::log(1 - e1);
                 const double p = 1 / (1 + std::exp(std::min(700.0, a - b)));
-                sw += p;
-                sn += p * x.first;
-                sk += p * x.second;
-                n += (1 - p) * x.first;
-                k += (1 - p) * x.second;
+                sw += x.n * p;
+                sn += x.n * (p * x.length);
+                sk += x.n * (p * x.other);
+                n += x.n * ((1 - p) * x.length);
+                k += x.n * ((1 - p) * x.other);
             }
-            w = std::min(0.5, std::max(1e-3, sw / double(reads.size())));
+            w = std::min(0.5, std::max(1e-3, sw / total));
             e1 = std::min(0.15, std::max(0.01, sk / std::max(1.0, sn)));
             e0 = std::max(1e-4, k / std::max(1.0, n));
         }
@@ -285,10 +290,16 @@ struct Solver {
             }
         }
         double due = 3, gone = 3 * 0.02;
-        for (int e = 0; e < s.ends(); ++e) {
-            if (s.contigs[e >> 1].closed || s.length(e) < 3 * s.lib.reach) continue;
-            View v = start(e, 400);
-            for (size_t m = 0; m < v.mol.size(); ++m) if (v.mol[m].x < -far) { ++due; gone += !v.mol[m].inside; }
+        vector<std::pair<int, int>> count(size_t(s.ends()));
+        shares::parallel(count.size(), threads, [&](size_t i) {
+            const int e = int(i);
+            if (s.contigs[e >> 1].closed || s.length(e) < 3 * s.lib.reach) return;
+            const View v = start(e, 400);
+            for (const Mol& m : v.mol) if (m.x < -far) { ++count[i].first; count[i].second += !m.inside; }
+        });
+        for (const auto& x : count) {  // one by one, as they were counted
+            for (int i = 0; i < x.first; ++i) ++due;
+            for (int i = 0; i < x.second; ++i) ++gone;
         }
         law.misfit = std::min(0.2, std::max(0.002, gone / due));
         dueMisfit = due;
@@ -857,27 +868,27 @@ struct Solver {
     vector<View> views;
     void lookAll() {
         views.assign(size_t(s.ends()), View());
-        auto work = [&](int w) {
-            for (int e = w; e < s.ends(); e += threads) {
-                if (!s.contigs[e >> 1].closed) {
-                    views[e] = look(e);
-                    View& v = views[e];
-                    for (const Mol& m : v.mol) {
-                        if (!m.inside && !v.knot) { v.here[m.id] = m.x; if (!m.fits) v.odd.insert(m.id); }
-                    }
-                    v.mol.clear();
-                    v.mol.shrink_to_fit();
-                    v.way.clear();
-                    v.way.shrink_to_fit();
-                    v.seed.at.clear();
-                    v.base.clear();
-                }
+        shares::parallel(views.size(), threads, [&](size_t e) {
+            if (s.contigs[e >> 1].closed) return;
+            View& v = views[e];
+            v = look(int(e));
+            for (const Mol& m : v.mol) {
+                if (!m.inside && !v.knot) { v.here[m.id] = m.x; if (!m.fits) v.odd.insert(m.id); }
             }
-        };
-        vector<std::thread> pool;
-        for (int w = 1; w < threads; ++w) pool.emplace_back(work, w);
-        work(0);
-        for (auto& t : pool) t.join();
+            v.mol.clear();
+            v.mol.shrink_to_fit();
+            v.way.clear();
+            v.way.shrink_to_fit();
+            v.seed.at.clear();
+            v.base.clear();
+            if (lean) {  // what clear() empties keeps its room: the table of the words has some kilobytes an end, and there are a million ends
+                Seeds().at.swap(v.seed.at);
+                vector<double>().swap(v.base);
+                vector<double>().swap(v.best);
+                string().swap(v.flank);
+                v.claim.shrink_to_fit();
+            }
+        });
     }
     const Claim* back(const Claim& c) const {
         for (const Claim& d : views[c.b].claim) if (d.b == c.a && d.at == c.at) return &d;
@@ -1144,6 +1155,9 @@ struct Solver {
         vector<double> ll(len.size(), 0), odd(len.size(), 0);
         double top = -1e18;
         const int aEnd = A.first + int(A.col.size()), bEnd = B.first + int(B.col.size());
+        vector<double> ofA(A.col.size()), ofB(B.col.size());  // sum4 of every column
+        for (size_t i = 0; i < ofA.size(); ++i) if (A.n[i] > 0) ofA[i] = sum4(A.col[i]);
+        for (size_t i = 0; i < ofB.size(); ++i) if (B.n[i] > 0) ofB[i] = sum4(B.col[i]);
         for (int d = lo; d <= hi; ++d) {
             double o = 0;
             for (int x = std::max(A.first, B.first + d); x < std::min(aEnd, bEnd + d); ++x) {
@@ -1151,7 +1165,7 @@ struct Solver {
                     const Column &u = A.at(x), &v = B.at(x - d);
                     Column w;
                     for (size_t k = 0; k < 4; ++k) w[k] = u[k] + v[k];
-                    o += std::max(-6.0, sum4(w) - sum4(u) - sum4(v));
+                    o += std::max(-6.0, sum4(w) - ofA[x - A.first] - ofB[x - d - B.first]);
                 }
             }
             odd[d - lo] = o;
@@ -1549,8 +1563,9 @@ struct Solver {
         Answer r;
         vector<int> partner(size_t(s.ends()), -1);
         vector<const Joint*> by(size_t(s.ends()), nullptr);
-        vector<Joint> z;
-        for (int e = 0; e < s.ends(); ++e) {
+        vector<vector<Joint>> found(static_cast<size_t>(s.ends()));  // of every end by itself, and then in their order
+        shares::parallel(found.size(), threads, [&](size_t end) {
+            const int e = int(end);
             std::set<int> to;
             for (const Claim& c : views[e].claim) if (c.b != e) to.insert(c.b);
             for (int b : to) {
@@ -1595,9 +1610,12 @@ struct Solver {
                     j.main[1] = mixed(*d) < 0.01;
                     if (j.kind && !j.main[1]) j.shared[1] = 1;
                 }
-                z.push_back(j);
+                found[end].push_back(j);
             }
-        }
+        });
+        vector<Joint> z;
+        for (vector<Joint>& x : found) for (Joint& j : x) z.push_back(std::move(j));
+        vector<vector<Joint>>().swap(found);
         std::stable_sort(z.begin(), z.end(), [&](const Joint& x, const Joint& y) {
             if (x.loose != y.loose) return y.loose;
             if (x.kind != y.kind) return x.kind < y.kind;
@@ -1664,11 +1682,17 @@ struct Solver {
             if (x.n != y.n) return x.n > y.n;
             return named(x.a, x.b) < named(y.a, y.b);
         });
-        for (auto& x : two) {
+        // A bridge is a matter of its two ends alone: they are worked out together, but for the ends that have their partner already. An
+        // end has one such pair at most (rules.main), so hardly any is worked out in vain. The pairs are decided one after the other.
+        const auto taken = [&](const Two& t) { return partner[t.a] >= 0 || partner[t.b] >= 0 || circle(partner, t.a, t.b); };
+        vector<Bridge> bridges(two.size());
+        shares::parallel(two.size(), threads, [&](size_t i) { if (!taken(two[i])) bridges[i] = bridge(two[i].a, two[i].b); });
+        for (size_t i = 0; i < two.size(); ++i) {
+            const Two& x = two[i];
+            if (taken(x)) continue;
             const int a = x.a, b = x.b;
-            if (partner[a] >= 0 || partner[b] >= 0 || circle(partner, a, b)) continue;
             const bool way = known(a, b);
-            const Bridge y = bridge(a, b);
+            const Bridge& y = bridges[i];
             Joint j;
             j.a = a;
             j.b = b;
@@ -1726,6 +1750,14 @@ struct Solver {
 // of 2653 joins. No answer is surer than that.
 struct Rounds { int splits = 3; double unknown = 0.003; };
 }  // namespace
+
+std::pair<double, double> poorReads(const State& s) {
+    Solver S(s, 1);
+    S.learn();
+    return {S.law.poor, S.law.poorRate};
+}
+
+double needs(const State& s) { return 3e7 + std::max(kOfAnEnd * s.ends(), kOfALetter * lettersOf(s) / double(turnsOf(s))); }
 
 Answer solve(const State& s, int threads) {
     threads = std::max(1, std::min(threads, 256));

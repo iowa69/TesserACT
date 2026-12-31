@@ -81,6 +81,10 @@ double ownDepthProbability(const DepthPrior& prior, double share, uint32_t n);
 // The contig's window depths, one library-wide pseudo-window, and the weight of a depth of zero
 // that no observation excludes: 1 / (windows of the library + 1).
 DepthPrior makeDepthPrior(const std::vector<double>& contigWindows, const std::vector<double>& libraryWindows);
+// The same with the library's windows counted once for all contigs: twice the depth, rounded, and how many windows show it.
+struct WindowCounts { std::vector<std::pair<long, size_t>> count; size_t all = 0; };
+WindowCounts countWindows(const std::vector<double>& windows);
+DepthPrior makeDepthPrior(const std::vector<double>& contigWindows, const WindowCounts& library);
 
 // P(own copy shows n fragments), given the ones that cross where others leave. They are a count
 // themselves: none seen does not mean a depth of zero, nor, where few would be seen, a large one. An

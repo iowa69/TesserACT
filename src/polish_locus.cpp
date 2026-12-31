@@ -1,14 +1,19 @@
 #include "polish_locus.h"
+#include "worker_pool.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <thread>
 
+#include "counters.h"
 #include "envflags.h"
 #include "kmer.h"
 #include "steady_sort.h"
+#include "word_places.h"
 
 namespace ts {
 namespace locus {
@@ -70,15 +75,25 @@ double crossingDepthProbability(const DepthPrior& prior, double share, uint32_t 
 }
 
 DepthPrior makeDepthPrior(const std::vector<double>& contigWindows, const std::vector<double>& libraryWindows) {
+    return makeDepthPrior(contigWindows, countWindows(libraryWindows));
+}
+
+WindowCounts countWindows(const std::vector<double>& windows) {
+    std::map<long, size_t> merged;
+    for (double d : windows) ++merged[std::lround(d * 2)];
+    return {{merged.begin(), merged.end()}, windows.size()};
+}
+
+DepthPrior makeDepthPrior(const std::vector<double>& contigWindows, const WindowCounts& library) {
     DepthPrior out;
-    if (libraryWindows.empty()) return out;
+    if (library.all == 0) return out;
     // Equal depths are merged at half a fragment: a Poisson term does not resolve less.
     std::map<long, double> merged;
-    const double zero = 1.0 / (static_cast<double>(libraryWindows.size()) + 1.0);
+    const double zero = 1.0 / (static_cast<double>(library.all) + 1.0);
     const double each = (1.0 - zero) / (static_cast<double>(contigWindows.size()) + 1.0);
     for (double d : contigWindows) merged[std::lround(d * 2)] += each;
-    const double lib = each / static_cast<double>(libraryWindows.size());
-    for (double d : libraryWindows) merged[std::lround(d * 2)] += lib;
+    const double lib = each / static_cast<double>(library.all);
+    for (const auto& w : library.count) { double& sum = merged[w.first]; for (size_t i = 0; i < w.second; ++i) sum += lib; }   // window by window: a product rounds differently
     merged[0] += zero;
     for (const auto& m : merged) out.points.push_back({m.first / 2.0, m.second});
     return out;
@@ -216,9 +231,7 @@ constexpr int kProbes = 12;                    // ... its probes per read
 constexpr int kProbeVotes = 2;                 // ... the probes that must agree
 const size_t kTell = static_cast<size_t>(std::ceil(std::log(kWrongCost) / std::log(4.0)));   // unrelated bases that agree by chance less than once in kWrongCost
 constexpr double kStrandLevel = 0.01;          // a strand of a mixed column shares the base unless errors alone explain it at 1%
-constexpr uint64_t kSeedMask = (1ULL << (2 * kSeed)) - 1;
 
-struct Occurrence { uint64_t kmer, where; };   // where = contig << 33 | position << 1 | strand
 struct Placement {
     uint32_t contig = UINT32_MAX;
     int32_t start = 0;
@@ -228,34 +241,18 @@ struct Placement {
 
 template <typename Fn>
 void parallelPairs(size_t pairs, int threads, Fn fn) {
-    std::vector<std::thread> pool;
+    constexpr size_t kTogether = 2048;
+    std::atomic<size_t> next{0};
+    WorkerPool pool;
     for (int t = 0; t < threads; ++t)
-        pool.emplace_back([&, t] { for (size_t p = static_cast<size_t>(t); p < pairs; p += static_cast<size_t>(threads)) fn(p, t); });
+        pool.emplace_back([&, t] { for (size_t from; (from = next.fetch_add(kTogether)) < pairs;) for (size_t p = from; p < std::min(pairs, from + kTogether); ++p) fn(p, t); });
     for (auto& th : pool) th.join();
 }
 
 class Placer {
 public:
-    Placer(const std::vector<std::string>& contigs, const SequenceStore& reads) : contigs_(contigs), reads_(reads) {
-        size_t total = 0;
-        for (const auto& s : contigs) total += s.size();
-        index_.reserve(total);
-        for (uint32_t c = 0; c < contigs.size(); ++c) {
-            uint64_t fwd = 0, rc = 0;
-            int valid = 0;
-            for (uint32_t p = 0; p < contigs[c].size(); ++p) {
-                const int b = baseCode(contigs[c][p]);
-                if (b < 0) { valid = 0; continue; }
-                push(fwd, rc, b);
-                if (++valid < kSeed) continue;
-                const uint64_t canon = std::min(fwd, rc);
-                index_.push_back({canon, (static_cast<uint64_t>(c) << 33) |
-                                             (static_cast<uint64_t>(p + 1 - kSeed) << 1) | (fwd == canon ? 0u : 1u)});
-            }
-        }
-        ::steady::sort(index_.begin(), index_.end(), [](const Occurrence& a, const Occurrence& b) {
-            return a.kmer != b.kmer ? a.kmer < b.kmer : a.where < b.where; });
-    }
+    Placer(const std::vector<std::string>& contigs, const SequenceStore& reads, int threads)
+        : contigs_(contigs), reads_(reads), index_(contigs, kSeed, threads) {}
 
     // Without a mate: k-mers the contigs hold once. With one: any occurrence on the mate's contig
     // that faces it at a distance in [low, high]; two equally good ones place nothing.
@@ -273,20 +270,18 @@ public:
             bool ok = true;
             for (int j = 0; j < kSeed && ok; ++j) {
                 const int b = base(read, static_cast<uint32_t>(rp + j), set);
-                if (b < 0) ok = false; else push(fwd, rc, b);
+                if (b < 0) ok = false; else WordPlaces::push(fwd, rc, b, kSeed);
             }
             if (!ok) continue;
             const uint64_t canon = std::min(fwd, rc);
-            auto it = std::lower_bound(index_.begin(), index_.end(), canon,
-                                       [](const Occurrence& o, uint64_t k) { return o.kmer < k; });
-            auto end = it;
-            while (end != index_.end() && end->kmer == canon) ++end;
+            auto [it, end] = index_.find(canon);
             if (!mate && end - it != 1) continue;
             for (; it != end; ++it) {
                 Placement p;
-                p.contig = static_cast<uint32_t>(it->where >> 33);
-                const int32_t up = static_cast<int32_t>((it->where >> 1) & 0xFFFFFFFFULL);
-                p.reverse = static_cast<uint8_t>((fwd == canon ? 0u : 1u) ^ (it->where & 1u));
+                const uint64_t where = *it;
+                p.contig = static_cast<uint32_t>(where >> 33);
+                const int32_t up = static_cast<int32_t>((where >> 1) & 0xFFFFFFFFULL);
+                p.reverse = static_cast<uint8_t>((fwd == canon ? 0u : 1u) ^ (where & 1u));
                 p.start = p.reverse ? up - (len - rp - kSeed) : up - rp;
                 if (mate) {
                     if (p.contig != mate->contig || p.reverse == mate->reverse) continue;
@@ -316,10 +311,6 @@ public:
     }
 
 private:
-    static void push(uint64_t& fwd, uint64_t& rc, int b) {
-        fwd = ((fwd << 2) | static_cast<uint64_t>(b)) & kSeedMask;
-        rc = (rc >> 2) | (static_cast<uint64_t>(3 - b) << (2 * (kSeed - 1)));
-    }
     // A read masked from end to end was set aside by the thinning of deep reads. Its bases are kept
     // behind the mask, and it is as good a witness as the ones that stayed.
     bool setAside(size_t read) const {
@@ -344,7 +335,7 @@ private:
 
     const std::vector<std::string>& contigs_;
     const SequenceStore& reads_;
-    std::vector<Occurrence> index_;
+    const WordPlaces index_;
 };
 
 // A read as sequenced, along the contig's strand, with the part that does not belong there blanked.
@@ -374,7 +365,7 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
     for (size_t c = 0; c < contigs.size(); ++c) offset[c + 1] = offset[c] + contigs[c].size();
     if (pairs == 0 || offset.back() == 0) { st.idle = "no-pairs"; return st; }
 
-    const Placer placer(contigs, reads);
+    std::unique_ptr<const Placer> placer(new Placer(contigs, reads, threads));
     std::vector<Placement> at(2 * pairs);
     struct Exit { size_t column, pair; };   // the contig's first column the read does not reach
     std::vector<std::vector<Exit>> left(static_cast<size_t>(threads));
@@ -382,7 +373,7 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
         std::vector<int8_t> seq;
         for (size_t r = 2 * p; r < 2 * p + 2; ++r) {
             Placement off;
-            at[r] = placer.place(r, nullptr, 0, 0, &off);
+            at[r] = placer->place(r, nullptr, 0, 0, &off);
             if (!off.placed()) continue;
             const std::string& s = contigs[off.contig];
             const auto span = layRead(reads, r, off, s, seq);
@@ -415,13 +406,14 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
         const bool a = at[2 * p].placed(), b = at[2 * p + 1].placed();
         if (a == b) return;
         const size_t lost = a ? 2 * p + 1 : 2 * p;
-        at[lost] = placer.place(lost, &at[lost ^ 1], st.insertLow, st.insertHigh);
+        at[lost] = placer->place(lost, &at[lost ^ 1], st.insertLow, st.insertHigh);
         rescued[static_cast<size_t>(t)] += at[lost].placed();
     });
     for (size_t n : rescued) st.rescued += n;
+    placer.reset();
 
     // tally[8 * column + 4 * strand + base]: fragments, as sequenced.
-    std::vector<uint32_t> tally(offset.back() * 8, 0);
+    Counters tally(offset.back() * 8);
     std::vector<size_t> placed(static_cast<size_t>(threads), 0);
     std::vector<uint64_t> readBases(static_cast<size_t>(threads), 0);
     parallelPairs(pairs, threads, [&](size_t p, int t) {
@@ -444,8 +436,7 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
                 const long long o = col - other.start;
                 if (o >= 0 && o < static_cast<long long>(seq[1 - m].size()) && seq[1 - m][static_cast<size_t>(o)] >= 0 &&
                     (m == 1 || seq[1 - m][static_cast<size_t>(o)] != seq[m][i])) continue;
-                __atomic_fetch_add(&tally[(base + static_cast<size_t>(col)) * 8 + 4u * me.reverse +
-                                          static_cast<size_t>(seq[m][i])], 1u, __ATOMIC_RELAXED);
+                tally.add((base + static_cast<size_t>(col)) * 8 + 4u * me.reverse + static_cast<size_t>(seq[m][i]));
             }
         }
     });
@@ -466,14 +457,21 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
     };
     // Error rate: the second base over all fragments. A column counts as mixed when its second base
     // is more than errors give anywhere in an assembly of this size.
-    double errors = 0, votes = 0;
-    for (size_t col = 0; col < offset.back(); ++col) {
+    constexpr size_t kBlock = 1u << 16;            // columns that one thread takes at a time
+    const size_t blocks = (offset.back() + kBlock - 1) / kBlock;
+    struct Block { size_t columns = 0, votes = 0, errors = 0, strandEvents = 0; std::vector<size_t> mixed; };
+    std::vector<Block> part(blocks);
+    auto eachBlock = [&](const auto& fn) {
+        secondlayer::parallel(blocks, threads, [&](size_t i) { for (size_t col = i * kBlock; col < std::min(offset.back(), (i + 1) * kBlock); ++col) fn(part[i], col); }); };
+    eachBlock([&](Block& mine, size_t col) {
         uint32_t depth, second;
         order(col, depth, second);
-        if (depth) ++st.columns;
-        votes += depth;
-        errors += second;
-    }
+        if (depth) ++mine.columns;
+        mine.votes += depth;
+        mine.errors += second;
+    });
+    double errors = 0, votes = 0;
+    for (const Block& b : part) { st.columns += b.columns; votes += static_cast<double>(b.votes); errors += static_cast<double>(b.errors); }
     if (votes == 0) { st.idle = "no-votes"; return st; }
     st.errorRate = poissonUpper(errors) / votes;
     const double e = std::min(0.5, st.errorRate);
@@ -488,10 +486,10 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
         return tail * tests < 1.0;
     };
     std::vector<size_t> mixed;   // columns with a second copy's base; strand events are counted apart
-    for (size_t col = 0; col < offset.back(); ++col) {
+    eachBlock([&](Block& mine, size_t col) {
         uint32_t depth, second;
         order(col, depth, second);
-        if (!exceeds(depth, second, static_cast<double>(st.columns))) continue;
+        if (!exceeds(depth, second, static_cast<double>(st.columns))) return;
         int top = 0;
         for (int b = 1; b < 4; ++b) if (count(col, b) > count(col, top)) top = b;
         int next = top == 0 ? 1 : 0;
@@ -502,8 +500,9 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
             for (size_t b = 0; b < 4; ++b) n += tally[col * 8 + 4 * d + b];
             strands += exceeds(n, tally[col * 8 + 4 * d + static_cast<size_t>(next)], 1.0 / kStrandLevel);
         }
-        if (strands == 1) ++st.strandEvents; else mixed.push_back(col);
-    }
+        if (strands == 1) ++mine.strandEvents; else mine.mixed.push_back(col);
+    });
+    for (const Block& b : part) { st.strandEvents += b.strandEvents; mixed.insert(mixed.end(), b.mixed.begin(), b.mixed.end()); }
     st.mixed = mixed.size();
     st.foreignRate = std::min(0.5, poissonUpper(static_cast<double>(st.mixed)) / static_cast<double>(st.columns));
     st.systematicRate = std::min(0.5, poissonUpper(static_cast<double>(st.strandEvents)) / (2.0 * static_cast<double>(st.columns)));
@@ -513,7 +512,7 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
     std::vector<std::vector<double>> windows(contigs.size());
     std::vector<double> library;
     const size_t width = static_cast<size_t>(readLength);
-    for (size_t c = 0; c < contigs.size(); ++c) {
+    secondlayer::parallel(contigs.size(), threads, [&](size_t c) {
         const size_t len = contigs[c].size();
         for (size_t w = 0; w + width <= len; w += width) {
             const double share = coverShare(grid, readLength, w + width / 2, len - 1 - (w + width / 2));
@@ -523,8 +522,8 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
                 for (int b = 0; b < 4; ++b) sum += count(col, b);
             windows[c].push_back(sum / static_cast<double>(width) / share);
         }
-        library.insert(library.end(), windows[c].begin(), windows[c].end());
-    }
+    });
+    for (const auto& w : windows) library.insert(library.end(), w.begin(), w.end());
     if (library.empty()) { st.idle = "no-windows"; return st; }
 
     // Where reads leave a contig: places that two fragments or more agree on. A place too many costs
@@ -598,8 +597,12 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
     }
 
     const size_t reach = static_cast<size_t>(st.insertHigh);
-    for (size_t c = 0; c < contigs.size(); ++c) {
+    const WindowCounts counted = countWindows(library);
+    struct Judged { size_t examined = 0, changed = 0; std::vector<double> wrong; std::string log; };
+    std::vector<Judged> judged(contigs.size());
+    secondlayer::parallel(contigs.size(), threads, [&](size_t c) {
         std::string& s = contigs[c];
+        Judged& mine = judged[c];
         DepthPrior prior;
         const std::string before = s;
         for (size_t p = 0; p < s.size(); ++p) {
@@ -614,9 +617,9 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
                 else if (count(col, b) == count(col, alt)) tie = true;
             }
             if (tie || count(col, alt) <= count(col, cur)) continue;   // the written base is no worse
-            ++st.examined;
+            ++mine.examined;
             if (!prior.usable()) {
-                prior = makeDepthPrior(windows[c], library);
+                prior = makeDepthPrior(windows[c], counted);
                 prior.crossing = least[c].crossing;
                 prior.crossingShare = least[c].crossingShare;
             }
@@ -637,15 +640,23 @@ Stats run(std::vector<std::string>& contigs, const SequenceStore& reads, int thr
             r.wrong = 1.0 / static_cast<double>(offset.back() + 1);   // one wrong base in the assembly
             const double share = coverShare(grid, readLength, p, s.size() - 1 - p);
             const Decision d = decide(n, prior, share, r);
-            st.expectedWrong += d.change ? 1.0 - d.errorProbability : d.errorProbability;
-            if (d.change) { ++st.changed; if (mode == 1) s[p] = codeBase(alt); }
+            mine.wrong.push_back(d.change ? 1.0 - d.errorProbability : d.errorProbability);
+            if (d.change) { ++mine.changed; if (mode == 1) s[p] = codeBase(alt); }
             const size_t a = p > 31 ? p - 31 : 0;
-            std::fprintf(stderr, "[polish-locus] column contig=%zu length=%zu position=%zu from=%c to=%c current=%u+%u "
+            char line[512];
+            std::snprintf(line, sizeof(line), "[polish-locus] column contig=%zu length=%zu position=%zu from=%c to=%c current=%u+%u "
                          "alternate=%u+%u share=%.3f crossing=%.0f/%.2f near_mixed=%zu error_probability=%.6g verdict=%s flank=%s\n",
                          c, s.size(), p, before[p], codeBase(alt), n.cur[0], n.cur[1], n.alt[0], n.alt[1], share, prior.crossing, prior.crossingShare, near,
                          d.errorProbability, d.change ? (mode == 1 ? "changed" : "would-change") : "open",
                          before.substr(a, 63).c_str());
+            mine.log += line;
         }
+    });
+    for (const Judged& j : judged) {               // in the order of the contigs
+        st.examined += j.examined;
+        st.changed += j.changed;
+        for (const double w : j.wrong) st.expectedWrong += w;
+        std::fputs(j.log.c_str(), stderr);
     }
     return st;
 }

@@ -11,7 +11,7 @@
 #include <fstream>
 #include <sstream>
 
-#include "../src/second_layer_apply.h"
+#include "second_layer_apply.h"
 
 #define main tesseract_main
 #include "../src/main.cpp"

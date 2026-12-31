@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace ts {
@@ -33,6 +34,17 @@ Spread measure(const std::vector<std::vector<std::uint32_t>>& tracks);
 
 // True unless the counts exclude it at the price of a wrong join (100 : 1). `fragments` start on `bases`.
 bool mayBeSeveralCopies(double fragments, double bases, double neighbourFragments, double neighbourBases, const Spread& s);
+
+// mayBeSeveralCopies() for a search that asks it of many thousand stretches. The counting limit is a bisection over a beta
+// function and depends on the two counts alone: it is worked out once for every two counts that come up. For one thread at a time.
+class CopyLimits {
+public:
+    explicit CopyLimits(const Spread& s) : spread_(s) {}
+    bool mayBeSeveralCopies(double fragments, double bases, double neighbourFragments, double neighbourBases);
+private:
+    const Spread& spread_;
+    std::unordered_map<std::uint64_t, double> known_;
+};
 
 // True when the counts show it: deeper than the neighbour beyond doubt (100 : 1; a sequence
 // is compared at several lengths, so a weaker limit would raise many false alarms), and nearer to two copies than to one.

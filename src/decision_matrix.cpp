@@ -271,6 +271,7 @@ double clopperPearsonUpper(long long n, long long bad, double confidence) {
     double lo = 0.0, hi = 1.0;
     for (int i = 0; i < 200; ++i) {
         const double mid = 0.5 * (lo + hi);
+        if (mid == lo || mid == hi) break;   // no number lies between them: every further step gives the same two
         const double cdf = betai(static_cast<double>(n - bad), static_cast<double>(bad + 1), 1.0 - mid);
         if (cdf > target) lo = mid; else hi = mid;
     }

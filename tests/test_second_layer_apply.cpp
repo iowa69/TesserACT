@@ -82,12 +82,15 @@ void one() {
         Book k({turn & 1 ? rc(x) : x, turn & 2 ? rc(y) : y, g.substr(2100, 900)});
         std::string text = g.substr(990, 70), why;            // 10 letters of x and 20 of y are given up
         text[30] = 'N';
-        const Done d = apply(k, {join(a, b, 10, 20, text)});
+        Join made = join(a, b, 10, 20, text);
+        if (turn == 1) made.reason = "odds+local_outvoting_trial";
+        const Done d = apply(k, {made});
         const std::vector<std::string> t = shown(k);
         expect(t.size() == 2 && k.sound(&why) && d.books.joins == 1 && d.books.letters == 70 && d.books.open == 1, "one join, strands " + std::to_string(turn) + " " + why);
         expect(fits(t[0], g) && t[0].size() == 2040 && open(t[0]) == 1, "the joined contig is the genome, one letter open");
         expect(t[1] == g.substr(2100, 900), "the other contig is untouched");
-        expect(d.before.joins == 1 && d.before.editRows.size() == 1 && d.before.editRows[0].compare(0, 3, "SL\t") == 0, "the join has its row");
+        expect(d.before.joins == 1 && d.before.editRows.size() == 1 && d.before.editRows[0].compare(0, 3, "SL\t") == 0 && d.before.editRows[0].find(":price=") != std::string::npos, "the join has its row, with its price");
+        expect((d.before.editRows[0].find(":rule=outvoted\t") != std::string::npos) == (turn == 1), "and with the rule, if one alone makes it");
         Book m({turn & 1 ? rc(x) : x, turn & 2 ? rc(y) : y, g.substr(2100, 900)});
         apply(m, {secondlayer::turned(join(a, b, 10, 20, text))});
         expect(m.scaffolds == k.scaffolds && shown(m) == t, "said from the other side: the same");
@@ -120,9 +123,25 @@ void gaps() {
     Done o = apply(k, {}, {link(R(1), L(2), 100)});
     expect(k.scaffolds.size() == 2 && k.scaffolds[0] == a + N(100) + b + N(100) + c && k.sound(&why) && o.books.links == 1 && o.books.joins == 0, "a link beside a gap: both stand " + why);
     expect(shown(k) == std::vector<std::string>{a, b, c, d}, "a link does not touch contigs.fasta");
+    const auto known = [](const Book& x, size_t piece, GapNote::Length kind, int estimate, double spread, int repeat) {
+        const GapNotes& v = x.pieces[piece].gap;
+        return v.size() == 1 && v[0].kind == kind && v[0].estimate == estimate && v[0].spread == spread && v[0].repeat == repeat;
+    };
+    expect(known(k, 2, GapNote::Length::Estimated, 100, 20, -1), "the gap of a link is an estimate, with its deviation");
+    Book z = scaffold();
+    z.rec.links = false;                                      // --no-scaffold
+    o = apply(z, {join(R(1), L(2), 0, 0, g.substr(2100, 100))}, {link(R(2), L(3), 100)});
+    expect(z.scaffolds.size() == 2 && o.books.links == 0 && o.books.joins == 1 && o.books.entries[1].open == "links are not asked for" && z.sound(&why), "links are switched off: only the join " + why);
     Book r = scaffold();
     o = apply(r, {}, {link(R(0), L(1), 60)});
     expect(r.scaffolds[0] == a + N(60) + b && r.scaffolds.size() == 3 && r.sound() && o.books.gapsRenewed == 1, "the same two contigs: the new distance");
+    expect(known(r, 1, GapNote::Length::Estimated, 60, 20, -1), "and its note is that of the link");
+    Book u = scaffold();                                      // of the old gap it is known that a repeat stands in it, and not how long it is
+    GapNote old;
+    old.at = old.length = 100; old.kind = GapNote::Length::Unknown; old.measured = true; old.estimate = -30; old.repeat = 7; old.copies = 3;
+    u.pieces[1].gap = {old};
+    o = apply(u, {}, {link(R(0), L(1), 60)});
+    expect(known(u, 1, GapNote::Length::Estimated, 60, 20, 7) && u.sound(&why), "the repeat is still between them " + why);
     Book t = scaffold();
     o = apply(t, {}, {link(R(0), L(2), 50)});
     expect(t.scaffolds.size() == 3 && t.scaffolds[0] == a + N(50) + c && t.sound() && o.books.gapsGivenUp == 1, "another neighbour: the old gap goes, no contig is lost");
@@ -412,7 +431,8 @@ std::string file(const std::string& name) {
 }
 
 void stage() {
-    const std::string g = dna(12000, 40);
+    std::string g = dna(12000, 40);
+    g.replace(4000, 6, "GAATTC").replace(8000, 6, "GAATTC");  // reads the same from both sides
     std::mt19937 rng(41);
     {
         std::ofstream one(file("a_1.fq")), two(file("a_2.fq")), three(file("b_1.fq")), four(file("b_2.fq"));
@@ -468,11 +488,90 @@ void stage() {
     expect(shown(gap).size() == 1 && fits(shown(gap)[0], g) && unseen > 0 && open(shown(gap)[0]) == masked && shown(gap)[0].find('N') != std::string::npos, "letters that no read covers stay and are listed: " + std::to_string(unseen));
     const int before = asked;
     expect(with(none, 2, 1).scaffolds == contigs && asked == before, "no pairs: nobody is asked");
+    // TESSERACT_LAYER_AGREED: a letter that the solvers left open is written where two molecules on the joined text agree, like any other letter.
+    {
+        const std::vector<certainty::Library> thin{{file("b_1.fq"), file("b_2.fq"), false}};
+        text[20] = g[6020];
+        text[26] = 'N';                                       // nothing of the second library reads it
+        setenv("TESSERACT_LAYER_AGREED", "1", 1);
+        const Book all = with(lib, 1, 1), more = with(lib, 5, 1), some = with(thin, 2, 1);
+        unsetenv("TESSERACT_LAYER_AGREED");
+        expect(shown(all) == std::vector<std::string>{fits(shown(all)[0], g) ? g.substr(0, 12000) : rc(g.substr(0, 12000))} && all.scaffolds == more.scaffolds, "both open letters are written, with 1 and 5 threads");
+        bool row = false;
+        for (const certainty::Site& u : all.uncertain) row |= u.placeholder;
+        expect(!row && all.sound(&why) && all.judged == all.scaffolds, "they are letters like all others, and the records hold them " + why);
+        std::vector<std::string> rows;
+        for (size_t i = 0; i < all.scaffolds.size(); ++i) {
+            std::string t = all.scaffolds[i], still = t;
+            certainty::applyMask(t, "k", all.scaffolds, all.uncertain, i, 0, &rows, 0);
+            for (const std::string& r : rows) still[std::stoul(r.substr(2))] = r[r.find("agreed\t") + 7];
+            expect(t == still, "the row names the letter that stands");
+        }
+        expect(rows.size() == 2 && std::all_of(rows.begin(), rows.end(), [](const std::string& r) { return r.find("\tagreed\t") != std::string::npos; }), "the table names both as agreed: " + std::to_string(rows.size()));
+        const std::string one = shown(some)[0];
+        expect(open(one) == 1 && fits(one, g) && (one[6026] == 'N' || one[one.size() - 1 - 6026] == 'N'), "where no molecule lies it stays N, and the reads that show the other one are heard: " + std::to_string(open(one)));
+        // one molecule alone does not close it
+        std::ifstream one1(file("a_1.fq")), one2(file("a_2.fq"));
+        std::ofstream few1(file("c_1.fq")), few2(file("c_2.fq"));
+        bool have = false;
+        for (std::string h1, s1, p1, q1, h2, s2, p2, q2; std::getline(one1, h1) && std::getline(one1, s1) && std::getline(one1, p1) && std::getline(one1, q1) && std::getline(one2, h2) && std::getline(one2, s2) &&
+                                                         std::getline(one2, p2) && std::getline(one2, q2);) {
+            bool over = false;
+            for (const std::string& s : {s1, rc(s1), s2, rc(s2)}) if (const size_t at = g.find(s); at != std::string::npos) over |= at <= 6026 && at + s.size() > 6007;
+            if (over && have) continue;
+            if (over) {                                       // the one that stays has to show both
+                bool both = false;
+                for (const std::string& s : {s1, rc(s1), s2, rc(s2)}) if (const size_t at = g.find(s); at != std::string::npos) both |= at < 5990 && at + s.size() > 6050;
+                if (!both) continue;
+                have = true;
+            }
+            few1 << h1 << "\n" << s1 << "\n+\n" << q1 << "\n";
+            few2 << h2 << "\n" << s2 << "\n+\n" << q2 << "\n";
+        }
+        few1.close();
+        few2.close();
+        setenv("TESSERACT_LAYER_AGREED", "1", 1);
+        const Book alone = with({{file("c_1.fq"), file("c_2.fq"), false}}, 2, 1);
+        unsetenv("TESSERACT_LAYER_AGREED");
+        expect(have && open(shown(alone)[0]) == 2, "one molecule alone does not close it: " + std::to_string(open(shown(alone)[0])));
+        text[26] = g[6026];
+        text[20] = wrong;
+    }
+    // Small letters 2: where no letter is known the record holds an A. The reads are asked; without a read the file shows N, however often it is judged.
+    setenv("TESSERACT_SMALL_LETTERS", "2", 1);
+    const auto lower = [](const Book& k) {
+        std::string s = k.scaffolds[0];
+        certainty::applyMask(s, "k", k.scaffolds, k.uncertain, 0, 0, nullptr, 2);
+        return s;
+    };
+    const auto upper = [](std::string s) { for (char& c : s) c = static_cast<char>(std::toupper(c)); return s; };
+    text[20] = g[6020];
+    text[27] = 'N';                                           // nothing of the second library reads it
+    const Book read = with(lib, 1, 1), blank = with({{file("b_1.fq"), file("b_2.fq"), false}}, 2, 1), again = with({{file("b_1.fq"), file("b_2.fq"), false}}, 5, 1);
+    Book later = with({{file("b_1.fq"), file("b_2.fq"), false}}, 2, 1);
+    text[27] = g[6027];
+    text[20] = wrong;
+    expect(fits(upper(lower(read)), g) && open(lower(read)) == 0, "both open letters are what the reads show");
+    const std::string bare = lower(blank);
+    expect(open(bare) == 1 && fits(upper(bare), g) && (bare[6027] == 'N' || bare[bare.size() - 1 - 6027] == 'N') && bare == lower(again), "the one that no read shows is N and not the A that holds its place, the other is read");
+    {
+        // a join near by is judged: the zone is asked again
+        std::vector<certainty::Site> fresh, held = certainty::heldPlaces(later.uncertain);
+        setenv("TESSERACT_BASE_CERTAINTY", "1", 1);
+        certainty::run(later.scaffolds, {{file("b_1.fq"), file("b_2.fq"), false}}, 2, 1, fresh, nullptr, nullptr, nullptr, &held);
+        unsetenv("TESSERACT_BASE_CERTAINTY");
+        oneplace::Review v;
+        oneplace::renew({{0, {{5000, 7000}}}}, fresh, later.uncertain, v, false);
+        expect(held.size() == 2 && open(lower(later)) == 1 && upper(lower(later)) == upper(bare), "judged once more: still N, and the other the letter of the reads");
+        oneplace::renew({{0, {{5000, 7000}}}}, {}, later.uncertain, v, false);
+        expect(open(lower(later)) == 0, "only a judgement that is sure of it takes the N away");
+    }
+    unsetenv("TESSERACT_SMALL_LETTERS");
     secondlayer::voter() = [&](const oneplace::Written&, const oneplace::Records&, const std::vector<certainty::Library>&, int) -> Decided { throw std::bad_alloc(); };
     expect(with(lib, 2, 1).scaffolds == contigs, "not enough memory: the assembly stays as it was");
     secondlayer::voter() = [&](const oneplace::Written&, const oneplace::Records&, const std::vector<certainty::Library>&, int) -> Decided { throw std::runtime_error("a file ends early"); };
     expect(with(lib, 2, 1).scaffolds == contigs && with(missing, 2, 1).scaffolds == contigs, "a file that ends early, or is not there: the same");
-    secondlayer::voter() = [&](const oneplace::Written& now, const oneplace::Records&, const std::vector<certainty::Library>&, int) -> Decided { return {{}, {}, {now.texts.at(99)}, "", ""}; };
+    secondlayer::voter() = [&](const oneplace::Written& now, const oneplace::Records&, const std::vector<certainty::Library>&, int) -> Decided { return {{}, {}, {now.texts.at(99)}, "", "", 0, 0, {}, {}, {}}; };
     expect(with(lib, 2, 1).scaffolds == contigs, "any other mishap: the same");
     // Something goes wrong in the middle of the writing (here a row of the tables that is none): nothing of it stays behind.
     secondlayer::voter() = [&](const oneplace::Written&, const oneplace::Records&, const std::vector<certainty::Library>&, int) {
@@ -520,6 +619,51 @@ void stage() {
             listed += u.action == certainty::Action::Doubt && u.fragments == 1 && u.written == k.scaffolds[0][u.position] && ((at == 6010 && u.wrong == 0.002) || (at == 6021 && u.wrong == 0.003));
         }
         expect(l.lone == 2 && listed == 2 && k.uncertain.size() == 2 && open(shown(k)[0]) == 0, "letters of a single molecule stay and are listed: " + std::to_string(listed));
+        std::string capital = k.scaffolds[0], small = k.scaffolds[0];
+        expect(certainty::applyMask(capital, "k", k.scaffolds, k.uncertain, 0, 0, nullptr, 0) == 0 && capital == k.scaffolds[0], "as letters like all others where nothing else is asked for");
+        size_t two = 0;
+        expect(certainty::applyMask(small, "k", k.scaffolds, k.uncertain, 0, 0, nullptr, 1, &two) == 0 && two == 2 && open(small) == 0, "and as small letters where single reads are written small: " + std::to_string(two));
+        for (const certainty::Site& u : k.uncertain) expect(small[u.position] == static_cast<char>(k.scaffolds[0][u.position] - 'A' + 'a'), "the small ones are those of the molecule");
+    }
+    // The letter of a long row that a single molecule counted: N by default, in lower case when single reads are asked for.
+    for (const bool other : {false, true}) {
+        secondlayer::voter() = [&](const oneplace::Written&, const oneplace::Records&, const std::vector<certainty::Library>&, int) {
+            Join j = join(R(0), R(1), 0, 0, g.substr(6000, 40));
+            j.lone = {{10, 0.004, true}};
+            Decided d;
+            d.joins = {other ? secondlayer::turned(j) : j};
+            return d;
+        };
+        Book k(contigs);
+        k.rec.graph = &graph;
+        oneplace::Applied before4;
+        const Books l = secondlayer::run(k.rec, {}, lib, 2, 1, before4);
+        expect(l.lone == 0 && k.uncertain.size() == 1 && open(shown(k)[0]) == 1, "a row that one molecule counted keeps an open letter");
+        std::vector<std::string> rows;
+        size_t lowered = 0;
+        std::string t = k.scaffolds[0];
+        const size_t n = certainty::applyMask(t, "x", k.scaffolds, k.uncertain, 0, 0, &rows, 1, &lowered);
+        expect(n == 0 && lowered == 1 && std::count_if(t.begin(), t.end(), [](char c) { return c >= 'a' && c <= 'z'; }) == 1, "or a small one");
+    }
+    {   // the middle contig first: one of its joins is told as it is read, the other from the far side, and the texts do not say which
+        secondlayer::voter() = [&](const oneplace::Written&, const oneplace::Records&, const std::vector<certainty::Library>&, int) {
+            Join left = secondlayer::turned(join(R(1), L(0), 0, 0, "GAATTC")), right = join(R(0), L(2), 0, 0, "GAATTC");
+            left.lone = {{4, 0.002}};                         // read out of the middle contig: genome letter 4001
+            right.lone = {{1, 0.003}};                        // genome letter 8001
+            Decided d;
+            d.joins = {left, right};
+            return d;
+        };
+        Book k({g.substr(4006, 3994), g.substr(0, 4000), g.substr(8006)});
+        k.rec.graph = &graph;
+        oneplace::Applied before5;
+        secondlayer::run(k.rec, {}, lib, 2, 1, before5);
+        std::string places;
+        for (const certainty::Site& u : k.uncertain) {
+            const size_t at = k.scaffolds[0] == g ? u.position : g.size() - 1 - u.position;
+            places += (places.empty() ? "" : " ") + std::to_string(at) + (u.wrong == 0.002 ? "a" : "b");
+        }
+        expect(fits(k.scaffolds[0], g) && (places == "4001a 8001b" || places == "8001b 4001a"), "a text that reads the same from both sides: the table names the letter meant: " + places);
     }
     secondlayer::voter() = [&](const oneplace::Written&, const oneplace::Records&, const std::vector<certainty::Library>&, int) {
         Decided d;
@@ -536,6 +680,171 @@ void stage() {
     std::filesystem::remove_all(std::filesystem::path(file("x")).parent_path());
 }
 
+// Letters behind open ends: at the ends of scaffolds and before their gaps, both strands, and beside a join.
+void grown() {
+    const std::string g = dna(20000, 60);
+    setenv("TESSERACT_BASE_CERTAINTY", "0", 1);
+    UnitigGraph graph;
+    {
+        std::ofstream one(file("g_1.fq")), two(file("g_2.fq"));
+        std::mt19937 rng(61);
+        for (int i = 0; i < 2600; ++i) {                      // 40-fold; nothing reads the letter 6010
+            const size_t l = 250 + rng() % 160, a = rng() % (g.size() - l + 1);
+            if ((a <= 6010 && a + 150 > 6010) || (a + l - 150 <= 6010 && a + l > 6010)) continue;
+            std::string m = g.substr(a, l);
+            if (rng() & 1) m = rc(m);
+            one << "@r" << i << "\n" << m.substr(0, 150) << "\n+\n" << std::string(150, 'I') << "\n";
+            two << "@r" << i << "\n" << rc(m).substr(0, 150) << "\n+\n" << std::string(150, 'I') << "\n";
+        }
+    }
+    const std::vector<certainty::Library> lib{{file("g_1.fq"), file("g_2.fq"), false}};
+    const auto growth = [](int end, const std::string& text, std::vector<secondlayer::Lone> lone = {}) { secondlayer::Growth x; x.end = end; x.text = text; x.lone = std::move(lone); x.wrong = 0.004; return x; };
+    const auto run = [&](Book& k, const Decided& d, Books* books = nullptr, oneplace::Applied before = {}) {
+        secondlayer::voter() = [&](const oneplace::Written&, const oneplace::Records&, const std::vector<certainty::Library>&, int) { return d; };
+        k.rec.graph = &graph;
+        const Books b = secondlayer::run(k.rec, {}, lib, 2, 1, before);
+        if (books) *books = b;
+        return before;
+    };
+    const std::string a = g.substr(1000, 2000), b = g.substr(3100, 2000), c = g.substr(7000, 3000);
+    std::string why;
+    for (const int turn : {0, 1, 2, 3}) {
+        Decided d;
+        const int A = turn & 1, C = turn >> 1;                // a and b stand in one scaffold, c alone; written as they are or turned
+        Book k({A ? rc(b) + N(100) + rc(a) : a + N(100) + b, C ? rc(c) : c});
+        const int left = A ? R(1) : L(0), right = A ? L(0) : R(1), before = A ? L(1) : R(0), behind = A ? R(0) : L(1);
+        d.grown = {growth(left, rc(g.substr(960, 40))), growth(right, g.substr(5100, 30)), growth(before, g.substr(3000, 25)), growth(behind, rc(g.substr(3090, 10))), growth(L(2) + C, rc(g.substr(6950, 50)))};
+        Books t;
+        run(k, d, &t);
+        const std::string first = g.substr(960, 2065) + N(65) + g.substr(3090, 2040), second = g.substr(6950, 3050);
+        expect(k.sound(&why) && k.scaffolds.size() == 2 && (k.scaffolds[0] == first || k.scaffolds[0] == rc(first)) && (k.scaffolds[1] == second || k.scaffolds[1] == rc(second)),
+               "ends of scaffolds grow, and the gap between two of them is shorter by as much " + why);
+        expect(t.grown == 5 && t.grownLetters == 155 && t.joins == 0 && t.links == 0 && t.gapsGivenUp == 0 && t.gapsRenewed == 0 && t.leftOut == 0 && shown(k).size() == 3, "five ends, no join, no link, no gap lost " + t.idle);
+    }
+    {   // more letters than the gap was thought to hold; a gap that only one side grows into
+        Decided d;
+        d.grown = {growth(R(0), g.substr(3000, 60)), growth(L(1), rc(g.substr(3065, 35)))};
+        Book k({a + N(30) + b, c});
+        run(k, d);
+        expect(k.sound(&why) && k.scaffolds[0] == g.substr(1000, 2060) + N(secondlayer::kShortestRun) + g.substr(3065, 2035), "a gap stays a gap " + why);
+        d.grown.pop_back();
+        Book one({a + N(100) + b, c});
+        run(one, d);
+        expect(one.sound(&why) && one.scaffolds[0] == g.substr(1000, 2060) + N(40) + b, "one side alone " + why);
+    }
+    {   // before a link: the end grows, and the link is the same one, over what is left
+        Decided d;
+        d.links = {link(R(0), L(1), 100), link(R(1), R(2), 40)};
+        d.grown = {growth(R(0), g.substr(3000, 60)), growth(L(1), rc(g.substr(3090, 10))), growth(R(1), g.substr(5100, 35))};
+        Book k({a, b, rc(g.substr(5140, 1500))}), z({a + N(70) + b, rc(g.substr(5140, 1500))});
+        for (Book* x : {&k, &z}) {
+            Books t;
+            run(*x, d, &t);
+            expect(x->sound(&why) && x->scaffolds.size() == 1 && (x->scaffolds[0] == g.substr(1000, 2060) + N(30) + g.substr(3090, 2045) + N(10) + g.substr(5140, 1500) || rc(x->scaffolds[0]) == g.substr(1000, 2060) + N(30) + g.substr(3090, 2045) + N(10) + g.substr(5140, 1500)),
+                   "linked ends grow, and the gap is what is left of the distance " + why);
+            size_t named = 0;
+            for (const auto& e : t.entries) if (!e.join.exact && !e.join.grows) named += (e.join.a == R(0) && e.join.b == L(1) && e.join.gap == 100) || (e.join.a == R(1) && e.join.b == R(2) && e.join.gap == 40);
+            size_t told = 0;
+            for (const EmitPiece& p : x->pieces) for (const GapNote& n : p.gap) told += n.kind == GapNote::Length::Estimated && n.length == static_cast<size_t>(n.estimate) && (n.estimate == 30 || n.estimate == 10);
+            expect(told == 2, "their gaps are known by what is left of the distance");
+            expect(named == 2 && t.links == 2 && t.grown == 3 && t.joins == 0 && t.leftOut == 0, "and the books name the links by the ends that they had");
+        }
+    }
+    {   // an end that has a join does not grow; its neighbour's other end does
+        Decided d;
+        d.joins = {join(R(0), L(1), 0, 0, g.substr(3000, 100))};
+        d.grown = {growth(R(0), g.substr(3000, 25)), growth(R(1), g.substr(5100, 25))};
+        Book k({a, b, c});
+        Books t;
+        oneplace::Applied rows;
+        rows.editRows = {"none\tx\t10\t20\t10"};
+        rows.editPieces = {1};
+        rows = run(k, d, &t, rows);
+        expect(k.sound(&why) && k.scaffolds.size() == 2 && k.scaffolds[0] == g.substr(1000, 4125) && t.joins == 1 && t.grown == 1 && t.letters == 100, "a join and a grown end " + why);
+        expect(rows.editRows.size() == 3 && rows.editRows[0] == "none\tx\t2110\t2120\t10" && rows.joins == 1, "the rows of the steps before name the same letters");
+    }
+    {   // nothing to write but what grew, and a scaffold that has letters of the trim at its end: that end stays
+        Decided d;
+        d.grown = {growth(R(0), g.substr(3000, 25))};
+        Book k({g.substr(1000, 2005), c});
+        k.pieces[0].seq = a;
+        k.pieces[0].cutBackSeq = g.substr(3000, 5);
+        for (p2::RecordRow& row : k.stage.rows) row.lenAfter = k.pieces[row.piece].seq.size();
+        const std::vector<std::string> was = k.scaffolds;
+        Books t;
+        run(k, d, &t);
+        expect(k.sound(&why) && k.scaffolds == was && t.grown == 0, "an end behind which the scaffold shows more stays " + why);
+    }
+    // A piece that the end takes along, in the place of its last seven letters, two of them wrong: the open letter before the piece stays, and the end
+    // goes on up to the first open letter behind the piece.
+    setenv("TESSERACT_BASE_CERTAINTY", "1", 1);
+    for (const bool turn : {false, true})
+        for (const bool wrongBehind : {false, true}) {
+            std::string s = g.substr(3000, 2107), x = g.substr(5100, 150);
+            for (const size_t i : {2101, 2105}) s[i] = s[i] == 'A' ? 'C' : 'A';
+            x[12] = 'N';
+            if (wrongBehind) x[130] = x[130] == 'A' ? 'C' : 'A';
+            Decided d;
+            d.grown = {growth(turn ? L(0) : R(0), x)};
+            d.grown[0].trim = 7;
+            d.grown[0].known = 120;
+            Book k({turn ? rc(s) : s, c.substr(0, 1500)});
+            Books t;
+            const std::vector<std::string> rows = run(k, d, &t).editRows;
+            expect(rows.size() == 1 && rows[0].compare(0, 9, "SL\tgrown:") == 0 && rows[0].find(":rule=end_piece\t") != std::string::npos, "its row names the rule");
+            const size_t letters = wrongBehind ? 130 : 150;
+            const std::string whole = g.substr(3000, 2100 + letters);
+            std::string is = k.scaffolds[0].substr(0, 50) == whole.substr(0, 50) ? k.scaffolds[0] : rc(k.scaffolds[0]);
+            if (is.size() > 2112) is[2112] = whole[2112];     // a placeholder: the N of the records is counted below
+            const bool same = is == whole;
+            expect(k.sound(&why) && same && t.grown == 1 && t.open == 1, "a piece in the place of the last letters, and an open letter before it " + why + t.idle + " " + std::to_string(t.grownLetters) + " open " + std::to_string(t.open));
+        }
+    // A row that one molecule counted: its open letter is an N, and what stands behind it is written. Not at the end of what is left of the text.
+    setenv("TESSERACT_BASE_CERTAINTY", "1", 1);
+    for (const bool turn : {false, true})
+        for (const bool wrongBehind : {false, true}) {
+            std::string x = g.substr(5100, 60);
+            if (wrongBehind) x[31] = x[31] == 'A' ? 'C' : 'A';
+            const std::string s = g.substr(3000, 2100);
+            Decided d;
+            d.grown = {growth(turn ? L(0) : R(0), x, {{12, 0.003, true}, {30, 0.004, true}})};
+            Book k({turn ? rc(s) : s, c.substr(0, 1500)});
+            Books t;
+            const std::vector<std::string> rows = run(k, d, &t).editRows;
+            expect(rows.size() == 1 && rows[0].compare(0, 9, "SL\tgrown:") == 0 && rows[0].find(":rule=") == std::string::npos, "letters without a piece have no mark");
+            const size_t letters = wrongBehind ? 30 : 60;     // the open letter 30 would be the last one
+            std::string whole = g.substr(3000, 2100 + letters);
+            const bool same = k.scaffolds[0] == whole || k.scaffolds[0] == rc(whole);
+            std::set<size_t> at;
+            for (const certainty::Site& u : k.uncertain) if (u.record == 0 && u.action == certainty::Action::Mask) at.insert((k.scaffolds[0] == whole ? u.position : whole.size() - 1 - u.position) - 2100);
+            std::string open;
+            for (const size_t i : at) open += " " + std::to_string(i);
+            expect(k.sound(&why) && same && t.grown == 1 && t.grownLetters == letters && t.open == (wrongBehind ? 1u : 2u) && open == (wrongBehind ? " 12" : " 12 30"),
+                   "an open letter in a row stays, and the end grows on " + why + t.idle + " " + std::to_string(t.grownLetters) + " open" + open);
+        }
+    // Judged by the reads: a letter that they contradict ends the contig. Those that one molecule shows are listed, wherever they stand.
+    setenv("TESSERACT_BASE_CERTAINTY", "1", 1);
+    for (const bool turn : {false, true}) {
+        std::string x = g.substr(5100, 60), y = rc(g.substr(2940, 60));
+        x[20] = x[20] == 'A' ? 'C' : 'A';
+        const std::string s = g.substr(3000, 2100);
+        Decided d;
+        d.grown = {growth(turn ? L(0) : R(0), x, {{5, 0.002}, {19, 0.003}, {40, 0.004}}), growth(turn ? R(0) : L(0), y, {{3, 0.002}, {59, 0.004}})};
+        Book k({turn ? rc(s) : s, c.substr(0, 1500)});
+        Books t;
+        run(k, d, &t);
+        const std::string whole = g.substr(2940, 2180);
+        expect(k.sound(&why) && (k.scaffolds[0] == whole || k.scaffolds[0] == rc(whole)) && t.grown == 2 && t.grownLetters == 80 && t.open == 0, "the end grows up to the letter that the reads contradict " + why + t.idle + " " + std::to_string(t.grown) + " " + std::to_string(t.grownLetters) + " " + std::to_string(t.open) + " " + std::to_string(k.scaffolds[0].size()));
+        std::string places;
+        for (const certainty::Site& u : k.uncertain) if (u.record == 0) places += " " + std::to_string(k.scaffolds[0] == whole ? u.position : whole.size() - 1 - u.position);
+        std::vector<int> at;
+        for (const certainty::Site& u : k.uncertain) if (u.record == 0 && u.action == certainty::Action::Doubt) at.push_back(static_cast<int>(k.scaffolds[0] == whole ? u.position : whole.size() - 1 - u.position));
+        std::sort(at.begin(), at.end());
+        expect(at == std::vector<int>{0, 56, 2165, 2179}, "letters of one molecule are listed where they stand:" + places);
+    }
+    unsetenv("TESSERACT_BASE_CERTAINTY");
+}
+
 }  // namespace
 
 int main() {
@@ -547,6 +856,7 @@ int main() {
     cutAtRandom();
     pieces();
     threads();
+    grown();
     stage();
     return finish("test_second_layer_apply");
 }

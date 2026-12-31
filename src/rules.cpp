@@ -1,6 +1,7 @@
-// See rules.h.
+// See rules.h. The tables are in src/isolate/isolate_rules.cpp and src/meta/meta_rules.cpp.
 #include "rules.h"
 #include "envflags.h"
+#include "program.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -8,57 +9,51 @@
 namespace ts { namespace rules {
 
 namespace {
-const Rule kAlpha[] = {
-    {"TESSERACT_BASE_CERTAINTY", "1"},
-    {"TESSERACT_CHAIN_RIVAL", "1"},
-    {"TESSERACT_CIRCLE_LR", "1"},
-    {"TESSERACT_COPY_BASES", "1"},
-    {"TESSERACT_CORE_WIRING", "1"},
-    {"TESSERACT_DEEP_PASS", "1"},
-    {"TESSERACT_DEEP_VISIBLE", "1"},
-    {"TESSERACT_DROPOUT_SINGLE", "1"},
-    {"TESSERACT_END_SOLVER", "1"},
-    {"TESSERACT_GAPFILL_COPY", "1"},
-    {"TESSERACT_GAPFILL_THREAD_WORD", "1"},
-    {"TESSERACT_GAP_POSTERIOR", "1"},
-    {"TESSERACT_LABEL_READS_ONLY", "0"},
-    {"TESSERACT_LADDER_LEARN", "1"},
-    {"TESSERACT_LAST_JOINS", "1"},
-    {"TESSERACT_LOOP_RIVAL", "0"},
-    {"TESSERACT_MOSAIC", "1"},
-    {"TESSERACT_ONE_PLACE", "1"},
-    {"TESSERACT_POLISH_LOCUS", "1"},
-    {"TESSERACT_REPEAT_JOINT", "1"},
-    {"TESSERACT_REPLICON_TRUE_DEPTH", "0"},
-    {"TESSERACT_RING_PROOF", "1"},
-    {"TESSERACT_ROUTE_SOLVER", "1"},
-    {"TESSERACT_SCAFFOLD_ODDS", "1"},
-    {"TESSERACT_SECOND_LAYER", "1"},
-    {"TESSERACT_SHORT_PIECES", "1"},
-    {"TESSERACT_SINGLE_GUARD", "1"},
-    {"TESSERACT_TANDEM_CERT", "1"},
-    {"TESSERACT_TANDEM_CONTRARY", "1"},
-    {"TESSERACT_TANDEM_COUNT", "1"},
-    {"TESSERACT_THIN_ORGANISM", "1"},
-    {"TESSERACT_TIPS", "1"},
-    {"TESSERACT_TIP_OVERLAP", "1"},
-    {"TESSERACT_WEAK_KMER", "1"},
-};
-}  // namespace
-
-const Rule* table(std::size_t& count) {
-    count = sizeof(kAlpha) / sizeof(kAlpha[0]);
-    return kAlpha;
-}
-
-std::size_t apply() {
-    const char* set = env::text("TESSERACT_RULES");
-    if (set && std::strcmp(set, "alpha") != 0) return 0;
-    std::size_t n = 0, done = 0;
-    const Rule* t = table(n);
+std::size_t applyTable(const Rule* t, std::size_t n) {
+    std::size_t done = 0;
     for (std::size_t i = 0; i < n; ++i) {
         if (env::isSet(t[i].flag)) continue;
         if (::setenv(t[i].flag, t[i].value, 0) == 0) ++done;
+    }
+    return done;
+}
+}  // namespace
+
+const Rule* modeTable(const char* mode, std::size_t& count, bool metagenome) {
+    const Rule* t = nullptr;
+    if constexpr (kMeta) if (metagenome) t = metaMode(mode);
+    if constexpr (kIsolate) if (!metagenome) t = isolateMode(mode);
+    for (count = 0; t && t[count].flag; ++count) {}
+    return t;
+}
+
+std::size_t modeInForce(const char* mode, bool metagenome) {
+    std::size_t n = 0, done = 0;
+    const Rule* t = modeTable(mode, n, metagenome);
+    if (n == 0) return 0;
+    for (const env::SetVariable& v : env::setVariables())        // a rule may be of any kind, and the readers of env ask for one kind each
+        for (std::size_t i = 0; i < n; ++i) done += v.name == t[i].flag && v.value == t[i].value;
+    return done;
+}
+
+std::size_t apply(bool metagenome, const char* mode) {
+    const char* set = env::text("TESSERACT_RULES");
+    const bool thin = set && std::strcmp(set, "thin") == 0;
+    if (set && !thin && std::strcmp(set, "alpha") != 0) return 0;
+    std::size_t n = 0, done = 0;
+    const Rule* o = modeTable(mode, n, metagenome);   // first: what is set here is not set again below
+    done += applyTable(o, n);
+    if constexpr (kMeta) if (metagenome) {
+        const Rule* m = metaTable(n);
+        return done + applyTable(m, n);
+    }
+    if constexpr (kIsolate) {
+        if (thin) {
+            const Rule* p = thinTable(n);
+            done += applyTable(p, n);
+        }
+        const Rule* t = table(n);
+        done += applyTable(t, n);
     }
     return done;
 }

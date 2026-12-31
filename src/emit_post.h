@@ -25,6 +25,7 @@
 #include "seqio.h"
 
 namespace ts {
+namespace certainty { struct Site; }
 
 // ---- terminal dovetails (moved unchanged from assembler.cpp) -------------------------------
 struct Dovetail {
@@ -35,12 +36,12 @@ struct Dovetail {
 };
 
 std::vector<Dovetail> findTerminalDovetails(const std::vector<std::string>& seqs,
-                                            size_t minOverlap, size_t window);
+                                            size_t minOverlap, size_t window, int threads = 1);
 
 // ---- fix 37: exact containment with an exact negative prefilter -------------------------------
 struct DedupStats {
     size_t queried = 0;          // sequences tested against the kept text
-    size_t exactSearches = 0;    // std::string::find calls actually made
+    size_t exactSearches = 0;    // of them and of their reverse complements, how often the filter could not say no
     size_t dropped = 0;
     size_t droppedBases = 0;
 };
@@ -49,10 +50,11 @@ struct DedupStats {
 // inside the concatenation of the sequences kept before it is marked contained. Protected
 // sequences are never dropped; `candidate`, when given, limits which may be dropped (the rest
 // are kept and join the text). Identical decisions to the release loop: a window filter over
-// every 32-byte window of the kept text only skips a find that cannot succeed.
+// every 32-byte window of the kept text only skips a find that cannot succeed, and strings shorter
+// than a window are looked for all together, on `threads` threads.
 std::vector<char> markContained(const std::vector<std::string>& seqs,
                                 const std::vector<char>& protectedSeq,
-                                const std::vector<char>* candidate, DedupStats* stats);
+                                const std::vector<char>* candidate, DedupStats* stats, int threads = 1);
 
 // ---- the split at every N ------------------------------------------------------------------
 struct EmitPiece {
@@ -64,15 +66,26 @@ struct EmitPiece {
     std::string tag;
     double cov = 0;
     std::string cutFrontSeq, cutBackSeq;   // bases the terminal trim removed, in piece orientation
-    uint8_t drop = 0;             // 0 written; 1 below the length floor, 2 exact duplicate (fix 25)
+    // Of a record that was left out because another one holds it, where that is known (certain_ends.h): the piece whose record that is (from the
+    // number of pieces on: one of owncopy::Result::made), where the letters that the scaffold still shows stand in it, and on which strand.
+    size_t heldIn = SIZE_MAX, heldAt = 0;
+    bool heldTurned = false;
+    uint8_t drop = 0;             // 0 written; 1 below the length floor, 2 exact duplicate (fix 25), 3 like 2, and its scaffold has gone (giveUpHeldTwice), 4 a shared piece that every owner has as its own copy: its scaffold stays but for the k - 1 letters that are the end of an arm, too (cutFrontSeq or cutBackSeq), and scaffolds.agp shows it in one of them
     std::string name;             // final contigs.fasta name, once assigned
     std::vector<uint64_t> walk;   // its own walk, when the scaffold has none (one_place.h)
+    // TESSERACT_OWN_COPY (own_copy.h): letters contigs.fasta has before and behind `seq`, and the walks they come from. No scaffold has them.
+    std::string ownFront, ownBack;
+    std::vector<uint64_t> ownFrontWalk, ownBackWalk;
+    bool ownExact = true;         // the walks spell them, but for N
+    GapNotes gap;                 // what is known of the gap before it in the scaffold (gap_note.h: places counted back from objBegin)
+    size_t length() const { return ownFront.size() + seq.size() + ownBack.size(); }   // of the record
 };
 
-// Release split: maximal non-N runs of every scaffold ('N' and 'n' both split).
+// Release split: maximal non-N runs of every scaffold ('N' and 'n' both split). `gaps`: what is known of the gaps, by scaffold.
 std::vector<EmitPiece> splitAtGaps(const std::vector<std::string>& scaffolds,
                                    const std::vector<std::string>& tags,
-                                   const std::vector<double>& covs);
+                                   const std::vector<double>& covs,
+                                   const std::vector<GapNotes>& gaps = {});
 
 // ---- scaffold paths cut at their gap steps -------------------------------------------------
 struct PathSegment {
@@ -98,11 +111,12 @@ struct SplitPostStats {
     size_t circularTagsDropped = 0;
     size_t covRelabelled = 0, covFallback = 0;
 };
-// `paths[i]` is scaffold i's walk (empty when it has none); `graph` may be null.
+// `paths[i]` is scaffold i's walk (empty when it has none); `graph` may be null. `minLen`: the shortest contig the user asked for
+// (--min-contig), 0 when none was: every letter of a scaffold then stands in some record, and scaffolds.agp can name it.
 void splitPostprocess(std::vector<EmitPiece>& pieces, const std::vector<std::string>& scaffolds,
                       const std::vector<GfaPath>& paths, const UnitigGraph* graph,
                       const std::vector<char>& protectedScaffold, size_t minLen,
-                      SplitPostStats& st);
+                      SplitPostStats& st, int threads = 1);
 void logSplitPost(const SplitPostStats& st);
 
 // ---- fix 10 / fix 22: the terminal dovetail trim -------------------------------------------------
@@ -126,6 +140,7 @@ struct TrimConfig {
     int k = 0;                   // final k
     bool boundarySafe = false;   // fix 10
     bool copyGuard = false;      // fix 22
+    int threads = 1;
 };
 struct TrimStats {
     size_t trimmed = 0, trimmedBases = 0;
@@ -142,6 +157,27 @@ TrimStats trimTerminalOverlaps(std::vector<std::string>& seqs, const TrimConfig&
                                std::vector<size_t>& cutFront, std::vector<size_t>& cutBack,
                                const EndEvidenceFn* evidence);
 void logTrimCounters(const TrimConfig& cfg, const TrimStats& st);
+// Which of these pieces are named circles, in the given order: the order of the texts that go with them, not that of the list.
+std::vector<char> circlesOf(const std::vector<EmitPiece>& pieces, const std::vector<size_t>& order);
+// contigs.fasta holds no letters twice: the trim takes a repeat from one of two contigs, and a piece between two gaps that another record
+// holds whole is no record (drop 2). Here the scaffolds give both up as well: at an outer end the letters go, and the gap that led to them,
+// beside a gap they become part of the gap, so that the distance stays. Then a scaffold is its contigs and its gaps, and no base of
+// a contig stands in scaffolds.agp twice. A piece whose letters no record shows any more, because a later step changed the one that did, stays.
+// A shared piece that every owner has as its own copy (drop 4) goes in the same way when a record holds its text between its copies: a join over the piece
+// (depth_floor.h) has written it there, and scaffolds.agp would name those letters twice. While only copies hold it, it stays but for the end of the arm.
+// `shared`: such joins were made. Without them it stays in every case.
+// `judged` and `sites` (base_certainty.h) speak of the same texts and follow. For records that no later step changes; the contigs keep their
+// letters. Returns how many scaffolds changed; one of which nothing is left is empty (dropEmptyScaffolds).
+size_t giveUpHeldTwice(std::vector<EmitPiece>& pieces, std::vector<std::string>& scaffolds, std::vector<std::string>& judged,
+                       std::vector<certainty::Site>& sites, int threads = 1, bool shared = false);
+// Takes the empty scaffolds out of the count: pieces and sites get the new numbers. Returns the scaffolds that stay, by their old numbers; the
+// caller shortens with keepOnly() whatever else goes by scaffold, `scaffolds` too. The pieces keep their places in the list.
+std::vector<size_t> dropEmptyScaffolds(std::vector<EmitPiece>& pieces, const std::vector<std::string>& scaffolds, std::vector<certainty::Site>& sites);
+template <class T> void keepOnly(const std::vector<size_t>& kept, std::vector<T>& v) {
+    size_t n = 0;
+    for (const size_t i : kept) if (i < v.size()) { if (n != i) v[n] = std::move(v[i]); ++n; }
+    v.erase(v.begin() + static_cast<std::ptrdiff_t>(n), v.end());
+}
 
 // Read-pair evidence for the copy guard (fix 22 stage 2): one pass over the reads.
 std::vector<EndEvidence> gatherEndEvidence(const std::vector<std::string>& seqs,
@@ -153,14 +189,32 @@ std::vector<EndEvidence> gatherEndEvidence(const std::vector<std::string>& seqs,
 struct AgpGfaStats {
     bool enabled = false;
     size_t w = 0, wPartner = 0, wUnlisted = 0, nPaired = 0, nUnspecified = 0;
+    size_t u = 0, unknownOther = 0, repeats = 0;    // gap rows of type U; of an unknown length that is not written as 100 N, so that they are of type N; of gap type repeat
     size_t pEmitted = 0, pDropped = 0;
 };
+// A gap row of scaffolds.agp: letters [from, to) of a scaffold.
+struct GapRow {
+    size_t scaffold = 0, from = 0, to = 0;
+    bool counted = false;         // letters that a contig gave up or that nothing bears out: their number is certain
+    GapNote note;                 // of the whole row, unless counted
+    bool typeU() const { return !counted && note.kind == GapNote::Length::Unknown && to - from == static_cast<size_t>(kUnknownGapN); }
+};
+// The rows of the gap [from, to) before a piece: an unknown length that is written as kUnknownGapN N gets a row of its own, everything else beside it
+// is one row of a known length.
+std::vector<GapRow> gapRows(size_t scaffold, size_t from, size_t to, const GapNotes& notes);
 // Writes scaffolds.agp: every scaffold tiled by W rows naming contigs.fasta records (and, for
-// bases the trim or the dedup removed from a piece, the record that still holds them) and by N
-// rows whose evidence is `gapEvidence`. Returns false on an I/O error.
+// bases the trim or the dedup removed from a piece, the record that still holds them) and by gap rows: U where the
+// length is not known, else N; gap type repeat where a repeat stands in it, else scaffold. The evidence is paired-ends, and `modelEvidence` for a gap
+// of which nothing is recorded. `rows`: takes the gap rows. `madeNames`: of the records of own copies (EmitPiece::heldIn). Returns false on an I/O error.
 bool writeAgpV2(const std::string& path, const std::vector<std::string>& scaffolds,
                 const std::vector<std::string>& scaffoldNames, const std::vector<EmitPiece>& pieces,
-                const std::string& gapEvidence, AgpGfaStats& st, std::string& error);
+                const std::string& modelEvidence, AgpGfaStats& st, std::string& error, int threads = 1, std::vector<GapRow>* rows = nullptr,
+                const std::vector<std::string>& madeNames = {});
+// Writes gaps.tsv: what is known of every gap row of scaffolds.agp, in the same order and with the same places. '-': not known.
+// `called`: the name in contigs.fasta of the letters [from, to) of a piece.
+bool writeGapTable(const std::string& path, const std::vector<GapRow>& rows, const std::vector<std::string>& scaffoldNames,
+                   const std::vector<EmitPiece>& pieces, const UnitigGraph& graph,
+                   const std::function<std::string(const std::string&, size_t, size_t)>& called, std::string& error, int threads = 1);
 // One P-line per written contig whose own walk spells it exactly; the rest are dropped. A scaffold without a walk
 // may hold pieces with one of their own.
 std::vector<GfaPath> contigPathsV2(const std::vector<std::string>& scaffolds,

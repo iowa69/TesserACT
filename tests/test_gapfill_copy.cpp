@@ -129,7 +129,7 @@ int main() {
         int n[3] = {0, 0, 0};
         for (int i = 0; i < 12; ++i) {
             const std::string rep = dna(260), copy = diverged(rep, 60);
-            const std::string g = dna(1300) + rep + dna(1300), h = dna(1300) + copy + dna(1300);
+            const std::string g3 = dna(1300), g = dna(1300) + rep + g3, h3 = dna(1300), h = dna(1300) + copy + h3;
             const std::string left = g.substr(1400 - F, F), right = g.substr(1500, F), truth = g.substr(1400 - F, F + 100 + F);
             std::vector<Fragment> pool;
             sample(pool, g, 20);
@@ -300,7 +300,7 @@ int main() {
             const std::string rep = dna(260);
             std::string copy = rep;
             for (size_t x : {110u, 121u, 150u}) copy[x] = other(copy[x]);
-            const std::string g = dna(2500) + rep + dna(2500), h = dna(2500) + copy + dna(2500);
+            const std::string g3 = dna(2500), g = dna(2500) + rep + g3, h3 = dna(2500), h = dna(2500) + copy + h3;
             const std::string scaffold = g.substr(0, 2570) + std::string(100, 'N') + g.substr(2690);
             std::vector<Fragment> pool;
             sample(pool, g, 20);

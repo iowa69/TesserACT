@@ -115,7 +115,7 @@ struct Background {
     bool ready() const { return sites >= kMinSites && !density.empty(); }
 };
 // Beta-binomial over sites, averaged over a flat grid of (mean, concentration): zero exits leave a rate above 0.
-Background fitBackground(const std::vector<std::vector<double>>& siteLikelihoods);
+Background fitBackground(const std::vector<std::vector<double>>& siteLikelihoods, int threads = 1);
 
 // ---- decision ------------------------------------------------------------------------------------
 double exitShareFloor(double copies);             // q0 for an array of that many copies, at most 1/4

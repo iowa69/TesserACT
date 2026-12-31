@@ -42,12 +42,12 @@ public:
         std::vector<route::Pair> pairs(in.pairs.size());
         for (size_t i = 0; i < pairs.size(); ++i) { pairs[i].a = std::move(in.pairs[i].a); pairs[i].b = std::move(in.pairs[i].b); }
         in.pairs = std::vector<Pair>();
-        if (!lib_.learn(in.single, pairs)) { report = "learning failed: " + lib_.why; return false; }
+        if (!lib_.learn(in.single, pairs, in.threads)) { report = "learning failed: " + lib_.why; return false; }
         if (in.kept < 1) correctForSample(in.kept);
         route::Work& w = route::work();
-        w = {0, kSelfTestLimit};
+        w = {0, kSelfTestLimit, nullptr};
         bool whole = true;
-        try { route::calibrate(lib_, in.single, pairs, in.word, kPhantoms); }
+        try { route::calibrate(lib_, in.single, pairs, in.word, kPhantoms, in.threads); }
         catch (const route::OutOfWork&) { whole = false; }
         const double used = w.used;
         w = route::Work();
@@ -162,6 +162,7 @@ private:
         }
         w = route::Work();
         spent += std::max(used, 1e-9);
+        out.work = used;
         if (!have) { out.why = "work limit"; return; }
         out.walk = best.walk;
         out.second = best.second;

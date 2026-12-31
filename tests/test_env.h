@@ -15,8 +15,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <list>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 // C linkage, matching glibc <unistd.h> (which declares it under _GNU_SOURCE) and platforms
 // whose headers do not declare it at all.
@@ -52,5 +56,27 @@ inline void pinRelease130Flags() {
     setenv("TESSERACT_EXCLUDE_SHARED_REPEAT_SUPPORT", "0", 1);
     setenv("TESSERACT_DROPOUT_BRIDGE", "0", 1);
 }
+
+// The name of a folder or file of the test's own, for mkdtemp() or mkstemp(): in TMPDIR, or in /tmp where that is not set.
+// It is taken away when the program ends, whatever the checks said; a child process of the test takes nothing away.
+class Scratch {
+public:
+    explicit Scratch(const std::string& name) : path_(kept().add(name)) {}
+    operator char*() { return &path_[0]; }
+    const std::string& path() const { return path_; }
+    static std::string folder() { const char* t = std::getenv("TMPDIR"); return t && *t ? t : "/tmp"; }
+private:
+    struct Kept {
+        std::list<std::string> paths;
+        pid_t owner = getpid();
+        std::string& add(const std::string& name) { paths.push_back(folder() + "/" + name + ".XXXXXX"); return paths.back(); }
+        ~Kept() {
+            std::error_code e;
+            if (getpid() == owner) for (const std::string& p : paths) if (p.compare(p.size() - 6, 6, "XXXXXX") != 0) std::filesystem::remove_all(p, e);
+        }
+    };
+    static Kept& kept() { static Kept k; return k; }
+    std::string& path_;
+};
 
 }  // namespace testenv

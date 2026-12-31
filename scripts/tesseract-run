@@ -1,0 +1,727 @@
+# The common part of the two commands, `tesseract` (one isolate) and `metatesseract` (a metagenome). They are short files that say who they are, have
+# their own help, and read this one in. They give:
+#   here       the folder in which the command lives, links followed
+#   PROGRAM    its name;  ENGINE  the name of its engine;  META  1 for a metagenome
+#   usage      prints its help
+#   before_reads   (metatesseract alone) see "the place for a step before the reads"
+#
+# A run does three things, in order, and stops at the first one that fails:
+#   1. preflight  every read file is readable, complete (gzip -t), well-formed FASTQ in Phred+33,
+#                 and the two files pair record for record. It measures read length, depth,
+#                 adapter read-through and two-colour poly-G tails, and checks disk and memory.
+#   2. assembly   the engine with the 1.6 profile. Vanilla means no prediction: an organism
+#                 model is used ONLY when --organism is given.
+#   3. postflight every output file exists, parses and is internally consistent; the k-mer
+#                 self-check, the circle verification and (if minimap2 is installed) a read
+#                 map-back are summarised in OUT/SUMMARY.txt. If the reads look like an organism
+#                 that has a model, the summary says so -- it never applies the model by itself.
+set -uo pipefail
+export LC_ALL=C   # numbers with a point: where the locale has a comma, mawk writes 100,00 and then compares it as text
+# macOS comes with bash 3.2, where "${A[@]}" of an empty array counts as an unset variable: lists that may be
+# empty are written ${A[@]+"${A[@]}"}. And a case inside $( ) needs the bracket before its pattern, case x in (x): without it
+# the bracket behind the pattern ends the $( ).
+
+VERSION="1.9.3a1"      # of both commands
+# The engine and the model fetcher are helpers: installed in ../libexec/tesseract, or beside this
+# script in a source checkout.
+ASM="${TESSERACT_ASM:-}"
+if [ -z "$ASM" ]; then
+    for c in "$here/../libexec/tesseract/$ENGINE" "$here/$ENGINE"; do [ -x "$c" ] && { ASM="$c"; break; }; done
+    [ -n "$ASM" ] || ASM="$(command -v "$ENGINE" || true)"
+elif [ "$META" -eq 1 ] && [ "$(basename "$ASM")" = tesseract-asm ] && [ -x "$(dirname "$ASM")/$ENGINE" ]; then
+    ASM="$(dirname "$ASM")/$ENGINE"      # who names the engine for isolates means the build it belongs to
+fi
+# Packagers may also put every file in one bin/ directory; each helper is looked for there too.
+GETMODELS=""
+for c in "$here/../libexec/tesseract/tesseract-get-models" "$here/scripts/tesseract-get-models" "$here/tesseract-get-models"; do
+    [ -x "$c" ] && { GETMODELS="$c"; break; }
+done
+[ -n "$GETMODELS" ] || GETMODELS="$(command -v tesseract-get-models || true)"
+# The graph drawer (v1.8): the engine runs it as `tesseract-draw-graph <gfa> <svg> [<highlight>]`.
+DRAWER=""
+for c in "$here/../libexec/tesseract/tesseract-draw-graph" "$here/scripts/tesseract-draw-graph" "$here/tesseract-draw-graph"; do
+    [ -x "$c" ] && { DRAWER="$c"; break; }
+done
+[ -n "$DRAWER" ] || DRAWER="$(command -v tesseract-draw-graph || true)"
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf '%s: %s\n' "$PROGRAM" "$*" >&2; exit 2; }
+
+# ---------------------------------------------------------------- arguments
+cmd=run
+case "${1:-}" in
+    models)
+        shift
+        [ "$META" -eq 0 ] || die "organism models are for isolates: tesseract models"
+        [ -n "$GETMODELS" ] || die "the model fetcher is missing from this installation"
+        case "${1:-}" in
+            list) shift; exec "$GETMODELS" --list "$@" ;;
+            download) shift; exec "$GETMODELS" "$@" ;;
+            ""|-h|--help) say "tesseract models list                 show the models and which are installed"
+                          say "tesseract models download            download all models (~1.7 GB, once)"
+                          say "tesseract models download NAME...    download only these"
+                          say "Models go to ~/.tesseract/models (TESSERACT_MODEL_DIR or --dir PATH moves them)."; exit 0 ;;
+            *) die "unknown models command '$1' (list or download)" ;;
+        esac ;;
+    --help-all)
+        [ -n "$ASM" ] || die "assembler engine not found"
+        "$ASM" --help 2>&1 | sed -n '/^OUTPUT/,$p' | sed 's/tesseract-asm/tesseract/g; s/tesseract-get-models/tesseract models download/g'
+        exit 0 ;;
+    evaluate)   # the evaluation of existing contigs is the engine's own subcommand
+        [ -n "$ASM" ] || die "assembler engine not found"
+        shift; exec "$ASM" evaluate "$@" ;;
+    check) cmd=check; shift ;;
+    run) shift ;;
+    version|--version|-v) say "TesserACT $VERSION"; exit 0 ;;
+    ""|-h|--help|help) usage; exit 0 ;;
+esac
+ASKED=("$@")
+R1=""; R2=""; OUT=""; TH="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"; ORG=""; GSIZE=""; FORCE=0; KEEPGOING=0; EXTRA=()
+GCROBUST=auto
+SELFCALMODE=auto
+EVALUATE=auto; GRAPHFIG=auto; LEDGER=0; METAWORD=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -1|--read1|-2|--read2|-o|--out|-t|--threads|--organism|-organism|--genome-size|--gc-robust|--self-calibration|--evaluate|--graph-figure)
+            [ $# -ge 2 ] || die "$1 needs a value" ;;
+    esac
+    case "$1" in
+        -1|--read1) R1="${2:-}"; shift 2 ;;
+        -2|--read2) R2="${2:-}"; shift 2 ;;
+        -o|--out) OUT="${2:-}"; shift 2 ;;
+        -t|--threads) TH="${2:-}"; shift 2 ;;
+        --organism|-organism) ORG="${2:-}"; shift 2 ;;
+        --genome-size) GSIZE="${2:-}"; shift 2 ;;
+        --force) FORCE=1; shift ;;
+        --gc-robust) GCROBUST="${2:-}"; shift 2 ;;
+        --self-calibration) SELFCALMODE="${2:-}"; shift 2 ;;
+        --evaluate) EVALUATE="${2:-}"; shift 2 ;;
+        --graph-figure) GRAPHFIG="${2:-}"; shift 2 ;;
+        --ledger) LEDGER=1; shift ;;
+        --keep-going) KEEPGOING=1; shift ;;
+        --meta) METAWORD=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; EXTRA+=("$@"); break ;;
+        *) EXTRA+=("$1"); shift ;;   # passed to the engine unchanged
+    esac
+done
+if [ "${#EXTRA[@]}" -gt 0 ]; then   # also behind "--"
+    keep=(); for x in ${EXTRA[@]+"${EXTRA[@]}"}; do if [ "$x" = --meta ]; then METAWORD=1; else keep+=("$x"); fi; done
+    EXTRA=(${keep[@]+"${keep[@]}"})
+fi
+# This branch holds the program for isolates alone: a metagenome is refused, also where a metatesseract of another version is installed.
+if [ "$METAWORD" -eq 1 ] && [ "$META" -eq 0 ]; then
+    die "--meta: this test build ($VERSION, branch 1.9.3alphaV) is for bacterial isolates alone; the metagenome program is not part of it. Nothing was started"
+fi
+# A run that goes on from a save point of an earlier one. A second assembly below (thin data, GC bias) has other settings from the start on: it begins
+# anew, without these two options.
+FROM=""; ANEW=(); skip=0
+for x in ${EXTRA[@]+"${EXTRA[@]}"}; do
+    case "$skip" in 1) skip=0; continue ;; 2) skip=0; FROM="$x"; continue ;; esac
+    case "$x" in --continue-from) skip=2 ;; --continue-at) skip=1 ;; *) ANEW+=("$x") ;; esac
+done
+if [ "$META" -eq 1 ]; then
+    [ -z "$ORG" ] || die "$( [ "$METAWORD" -eq 1 ] && echo "--meta and --organism cannot be used together" || echo "--organism is for isolates (tesseract)"): a model describes one organism, a metagenome holds many"
+    EXTRA+=(--meta); ANEW+=(--meta)      # metatesseract-asm does not need the word; the trial engine of the tests (TESSERACT_ASM) does
+    # The GC-robust second assembly answers a bias inside ONE genome; organisms of different GC and depth look the same.
+    [ "$GCROBUST" = auto ] && GCROBUST=off
+fi
+[ -n "$R1" ] && [ -n "$R2" ] || die "give both read files: -1 R1.fq.gz -2 R2.fq.gz"
+[ "$cmd" = check ] || [ -n "$OUT" ] || die "give an output directory: -o OUTDIR"
+[[ "$TH" =~ ^[0-9]+$ ]] && [ "$TH" -ge 1 ] || die "-t needs a positive integer"
+if [ -n "$GSIZE" ] && ! LC_ALL=C awk -v g="$GSIZE" 'BEGIN { exit !(g ~ /^[0-9]*\.?[0-9]+$/ && g + 0 > 0 && g + 0 < 100000) }'; then
+    die "--genome-size takes the size in Mb, for example 5 or 2.8 (given: $GSIZE)"
+fi
+case "$GCROBUST" in auto|on|off) ;; *) die "--gc-robust needs auto, on or off" ;; esac
+case "$SELFCALMODE" in auto|on|off) ;; *) die "--self-calibration needs auto, on or off" ;; esac
+case "$EVALUATE" in auto|on|off) ;; *) die "--evaluate needs auto, on or off" ;; esac
+case "$GRAPHFIG" in auto|on|off) ;; *) die "--graph-figure needs auto, on or off" ;; esac
+case "$ORG" in klebsiella) ORG=kpneumoniae ;; salmonella) ORG=senterica ;; esac
+case "$ORG" in ""|kpneumoniae|ecoli|ecloacae|abaumannii|paeruginosa|saureus|efaecium|senterica) ;;
+    *) die "unknown organism '$ORG' (kpneumoniae, ecoli, ecloacae, abaumannii, paeruginosa, saureus, efaecium, senterica)" ;; esac
+[ -n "$ASM" ] && [ -x "$ASM" ] || die "the assembler engine is missing from this installation (reinstall, or set TESSERACT_ASM)"
+
+genome_mb_for() {
+    case "$1" in kpneumoniae) echo 5.5 ;; ecoli) echo 5.1 ;; ecloacae) echo 5.0 ;; abaumannii) echo 4.0 ;;
+        paeruginosa) echo 6.6 ;; saureus) echo 2.8 ;; efaecium) echo 3.0 ;; senterica) echo 4.9 ;; *) echo "" ;; esac
+}
+
+# The detection sketch ships next to the binary (share/tesseract) or in the source tree (models/).
+SKETCH="${TESSERACT_P2_DETECT_SKETCH:-}"
+if [ -z "$SKETCH" ]; then
+    for c in "$here/../share/tesseract/om2detect.sketch" "$here/models/om2detect.sketch" "$here/om2detect.sketch" \
+             "${TESSERACT_MODEL_DIR:-$HOME/.tesseract/models}/om2detect.sketch"; do
+        [ -s "$c" ] && { SKETCH="$c"; break; }
+    done
+fi
+MODEL_DIR=""
+
+# ---------------------------------------------------------------- preflight
+LOG=/dev/null
+fails=0; warns=0
+pf()   { printf '  %-6s %-22s %s\n' "$1" "$2" "$3" | tee -a "$LOG"; case "$1" in FAIL) fails=$((fails+1)) ;; WARN) warns=$((warns+1)) ;; esac; }
+
+if [ "$cmd" = run ]; then
+    mkdir -p "$OUT" || die "cannot create $OUT"
+    # One run per folder: two that start together would write over each other's files. OUT/.running names the process that has it; one that a
+    # killed run left behind is taken over.
+    if ! mkdir "$OUT/.running" 2>/dev/null; then
+        [ -d "$OUT/.running" ] || die "cannot write into $OUT"
+        IFS=' ' read -r who where 2>/dev/null < "$OUT/.running/pid"
+        # Gone is what the system calls so: not every machine has a ps, and a process of somebody else may not be asked. Of two runs that find
+        # the same old mark, one gets the folder inside it.
+        { [ "${where:-}" = "${HOSTNAME:-}" ] && [ -n "${who:-}" ] && case "$(export LC_ALL=C; kill -0 "$who" 2>&1)" in *"No such process"*) mkdir "$OUT/.running/after.$who" 2>/dev/null ;; *) false ;; esac; } ||
+            die "another run${who:+ (process $who)} is writing into $OUT; choose another output directory, or delete $OUT/.running when there is none"
+    fi
+    printf '%s %s\n' "$$" "${HOSTNAME:-}" > "$OUT/.running/pid"; trap 'rm -rf "${OUT:?}/.running"' EXIT
+    [ -e "$OUT/contigs.fasta" ] && die "$OUT already holds an assembly; choose a new output directory"
+    LOG="$OUT/preflight.txt"; : > "$LOG"
+fi
+# The place for a step before the reads: nothing has looked at them yet, OUT is there and belongs to this run. The step finds R1 and R2 and may put
+# files of its own in their place, below OUT. tesseract has none; metatesseract has the place, and nothing in it yet.
+if [ "$cmd" = run ] && [ "$(type -t before_reads)" = function ]; then before_reads || die "the step before the reads failed"; fi
+say "TesserACT $VERSION preflight: $R1 + $R2" | tee -a "$LOG"
+
+reader() {   # print the file decompressed, whatever its extension says, four lines a record: without the blank lines between records, which the engine skips, without a tab in a header and without the carriage returns of Windows
+    if [ "$(head -c2 "$1" | od -An -tx1 | tr -d ' \n')" = "1f8b" ]; then gzip -dc "$1"; else cat "$1"; fi | LC_ALL=C tr -d '\r' |
+        LC_ALL=C awk '{ if (r == 0 && $0 == "") next; if (r % 2 == 0) gsub(/\t/, " "); print; r = (r + 1) % 4 }'
+}
+for f in "$R1" "$R2"; do
+    if [ ! -r "$f" ]; then pf FAIL "file" "cannot read '$f'"; continue; fi
+    if [ ! -s "$f" ]; then pf FAIL "file" "'$f' is empty"; continue; fi
+    if [ "$(head -c2 "$f" | od -An -tx1 | tr -d ' \n')" = "1f8b" ]; then
+        if gzip -t "$f" 2>/dev/null; then pf OK "gzip" "'$(basename "$f")' is complete"
+        else pf FAIL "gzip" "'$f' is truncated or corrupt (gzip -t failed)"; fi
+    fi
+done
+[ "$R1" -ef "$R2" ] && pf FAIL "pairing" "-1 and -2 are the same file"
+
+if [ "$fails" -eq 0 ]; then
+    # One pass over both files, record by record: format, pairing, length, quality, adapters, poly-G.
+    stats="$(paste <(reader "$R1" | paste - - - -) <(reader "$R2" | paste - - - -) | LC_ALL=C awk -F'\t' '
+        function nm(h,  s) { s = h; sub(/^@/, "", s); sub(/[ \t].*$/, "", s); sub(/\/[12]$/, "", s); return s }
+        function dot(s) { return s ~ /.\.[12]$/ ? substr(s, 1, length(s) - 2) : "" }   # fastq-dump --readids: the mates are X.1 and X.2
+        BEGIN { for (i = 33; i < 127; i++) ord[sprintf("%c", i)] = i; qmin = 999; qmax = 0; qmin2 = 999; qmax2 = 0 }
+        {
+            n++
+            if (NF == 4 || (NF > 4 && $5 == "" && $6 == "")) { short2++; next }
+            if ($1 == "" && NF <= 5) { short1++; next }
+            if (NF < 8 || substr($1,1,1) != "@" || substr($5,1,1) != "@" || substr($3,1,1) != "+" || substr($7,1,1) != "+") { bad++; if (!badrec) badrec = n; next }
+            if (length($2) != length($4) || length($6) != length($8)) { badlen++; if (!badrec) badrec = n }
+            m1 = nm($1); m2 = nm($5)
+            if (m1 != m2 && (dot(m1) == "" || dot(m1) != dot(m2))) { mism++; if (!firstm) firstm = m1 " vs " m2 }
+            l1 = length($2); l2 = length($6); bases += l1 + l2
+            if (l1 > maxlen) maxlen = l1; if (l2 > maxlen) maxlen = l2
+            if (n <= 200000) {
+                s++; sumlen += l1 + l2
+                if (index($2, "AGATCGGAAGAGC") || index($6, "AGATCGGAAGAGC")) adapt++
+                if ($2 ~ /GGGGGGGGGG$/ || $6 ~ /GGGGGGGGGG$/) polyg++
+                for (i = 1; i <= length($4); i += 7) { c = ord[substr($4, i, 1)]; if (c < qmin) qmin = c; if (c > qmax) qmax = c }
+                for (i = 1; i <= length($8); i += 7) { c = ord[substr($8, i, 1)]; if (c < qmin2) qmin2 = c; if (c > qmax2) qmax2 = c }
+                nn += gsub(/N/, "N", $2) + gsub(/N/, "N", $6)
+            }
+        }
+        END {
+            printf "pairs=%d bad=%d badlen=%d badrec=%d mism=%d bases=%d maxlen=%d meanlen=%.1f adapt=%.4f polyg=%.4f qmin=%d qmax=%d qmin2=%d qmax2=%d nfrac=%.5f short1=%d short2=%d firstm=%s\n",
+                n, bad, badlen, badrec, mism, bases, maxlen, (s ? sumlen / (2 * s) : 0), (s ? adapt / s : 0), (s ? polyg / s : 0), qmin, qmax, qmin2, qmax2, (sumlen ? nn / sumlen : 0), short1 + 0, short2 + 0, (firstm ? firstm : "-")
+        }')"
+    get() { printf '%s\n' "$stats" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
+    pairs=$(get pairs); bad=$(get bad); badlen=$(get badlen); mism=$(get mism); bases=$(get bases)
+    maxlen=$(get maxlen); meanlen=$(get meanlen); adapt=$(get adapt); polyg=$(get polyg); qmin=$(get qmin); qmax=$(get qmax); nfrac=$(get nfrac)
+    if [ "${pairs:-0}" -eq 0 ]; then pf FAIL "format" "no FASTQ records read"
+    else
+        [ "$bad" -eq 0 ] && pf OK "format" "$pairs read pairs, every record well-formed" || pf FAIL "format" "$bad malformed records (first at pair $(get badrec)); is this FASTQ?"
+        [ "$badlen" -eq 0 ] || pf FAIL "format" "$badlen records whose sequence and quality lengths differ"
+        [ "$(get short1)" -eq 0 ] || pf FAIL "pairing" "the -1 file has $(get short1) fewer reads than the -2 file (truncated, or not the mate file)"
+        [ "$(get short2)" -eq 0 ] || pf FAIL "pairing" "the -2 file has $(get short2) fewer reads than the -1 file (truncated, or not the mate file)"
+        # Unequal file lengths show up as a short paste row on the shorter side.
+        [ "$mism" -eq 0 ] && pf OK "pairing" "mate names agree on every pair" || pf FAIL "pairing" "$mism pairs whose mate names differ (first: $(get firstm)); the files are not in the same order, or one is truncated"
+        qmin2=$(get qmin2); qmax2=$(get qmax2); qok=1
+        for side in "-1 $qmin $qmax" "-2 $qmin2 $qmax2"; do
+            set -- $side
+            if [ "$2" -lt 33 ]; then pf FAIL "quality" "$1 file: quality characters below '!' (code $2): not FASTQ Phred+33"; qok=0
+            elif [ "$2" -ge 64 ] && [ "$3" -gt 74 ]; then pf FAIL "quality" "$1 file: qualities look Phred+64 (codes $2-$3); convert to Phred+33 first (e.g. seqtk seq -VQ64)"; qok=0; fi
+        done
+        [ "$qok" -eq 1 ] && pf OK "quality" "Phred+33 (codes $qmin-$qmax / $qmin2-$qmax2)"
+        pf OK "read length" "max ${maxlen} bp, mean ${meanlen} bp ($( [ "$maxlen" -ge 240 ] && echo 'long-read MiSeq-type library: 2x250/2x300' || echo 'short-read library: 2x150 or shorter'))"
+        [ -n "$ORG" ] && [ -z "$GSIZE" ] && GSIZE="$(genome_mb_for "$ORG")"
+        gs="${GSIZE:-5}"
+        depth=$(awk -v b="$bases" -v g="$gs" 'BEGIN { printf "%.0f", b / (g * 1e6) }')
+        dnote="for a ${gs} Mb genome$( [ -z "$GSIZE" ] && echo ' (assumed; set --genome-size for a better estimate)')"
+        if [ "$META" -eq 1 ]; then pf OK "bases" "$(awk -v b="$bases" 'BEGIN { printf "%.0f", b / 1e6 }') Mb of reads (metagenome: no depth, it differs from organism to organism)"
+        elif [ "$depth" -lt 15 ]; then pf WARN "depth" "about ${depth}x ${dnote}: too thin for a reliable assembly; expect many breaks"
+        elif [ "$depth" -lt 30 ]; then pf WARN "depth" "about ${depth}x ${dnote}: low; dropouts are likely"
+        elif [ "$depth" -gt 400 ]; then pf WARN "depth" "about ${depth}x ${dnote}: very deep; runtime and memory grow with depth, results do not improve beyond ~150x"
+        else pf OK "depth" "about ${depth}x ${dnote}"; fi
+        awk -v a="$adapt" 'BEGIN { exit !(a > 0.05) }' && pf WARN "adapters" "$(awk -v a="$adapt" 'BEGIN{printf "%.1f", a*100}')% of read pairs carry Illumina adapter sequence: trim them first (fastp, cutadapt)" \
+            || pf OK "adapters" "$(awk -v a="$adapt" 'BEGIN{printf "%.2f", a*100}')% of read pairs with adapter read-through"
+        awk -v a="$polyg" 'BEGIN { exit !(a > 0.02) }' && pf WARN "poly-G" "$(awk -v a="$polyg" 'BEGIN{printf "%.1f", a*100}')% of read pairs end in a poly-G run (two-colour chemistry): consider fastp --trim_poly_g" \
+            || pf OK "poly-G" "$(awk -v a="$polyg" 'BEGIN{printf "%.2f", a*100}')% of read pairs end in a poly-G run"
+        awk -v a="$nfrac" 'BEGIN { exit !(a > 0.05) }' && pf WARN "N bases" "$(awk -v a="$nfrac" 'BEGIN{printf "%.1f", a*100}')% of bases are N" || true
+    fi
+fi
+if [ "$cmd" = run ]; then
+    avail_kb=$(df -Pk "$OUT" | awk 'NR==2 {print $4}')
+    # Three times the read files and 2 GB: the results, and for the time of the run the packed reads (as large as the read files, only for a metagenome and where memory is short).
+    need_kb=2097152; for f in "$R1" "$R2"; do [ -r "$f" ] && need_kb=$(( need_kb + $(wc -c < "$f") * 3 / 1024 )); done
+    [ "${avail_kb:-0}" -ge "$need_kb" ] && pf OK "disk" "$((avail_kb / 1048576)) GB free in $OUT" || pf FAIL "disk" "only $((avail_kb / 1048576)) GB free in $OUT; need about $((need_kb / 1048576)) GB"
+    if [ -r /proc/meminfo ]; then mem_kb=$(awk '/MemAvailable/ {print $2}' /proc/meminfo)
+    else mem_kb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1024 )); fi
+    if [ "${mem_kb:-0}" -gt 0 ]; then
+        [ "$mem_kb" -ge 4194304 ] && pf OK "memory" "$((mem_kb / 1048576)) GB available" || pf WARN "memory" "only $((mem_kb / 1048576)) GB available; a bacterial assembly needs 2-6 GB"
+    fi
+fi
+say "preflight: $fails failed, $warns warnings" | tee -a "$LOG"
+[ "$cmd" = check ] && { [ "$fails" -eq 0 ] && exit 0 || exit 1; }
+if [ "$fails" -gt 0 ] && [ "$FORCE" -eq 0 ]; then
+    say "Stopping before assembly. Fix the failures above, or rerun with --force." >&2; exit 1
+fi
+
+# ---------------------------------------------------------------- assembly
+# The 1.6 profile: verified circles, library guard, spike-in labels, end audit, k-mer
+# self-check, provenance, organism report, and high-copy plasmid recovery. Values the user
+# sets in the environment win.
+PROFILE=(TESSERACT_P2_LIBGUARD=1 TESSERACT_P2_CIRC=verify TESSERACT_P2_SPIKEIN=1 TESSERACT_P2_ENDS=1
+         TESSERACT_P2_TIPS_LOWERCASE=1 TESSERACT_P2_SELF_QA=1 TESSERACT_P2_PROVENANCE=1
+         TESSERACT_DEEP_NORM=30 TESSERACT_DEEP_NORM_MATE=both)
+[ -n "$SKETCH" ] && PROFILE+=(TESSERACT_P2_DETECT_REPORT=1 "TESSERACT_P2_DETECT_SKETCH=$SKETCH")
+ENVS=()
+for kv in ${PROFILE[@]+"${PROFILE[@]}"}; do
+    k="${kv%%=*}"
+    # Thinning of very deep pairs is for the small plasmids of one genome; the engine's rules for metagenomes switch it off.
+    [ "$META" -eq 1 ] && case "$k" in TESSERACT_DEEP_NORM|TESSERACT_DEEP_NORM_MATE) continue ;; esac
+    [ -n "${!k:-}" ] || ENVS+=("$kv")
+done
+# The GC-robust profile (gc-aware-repeat): relative erroneous-connection and bubble cuts, the
+# GC-aware repeat test, and the cross-source guard (a collapsed two-copy core whose both ends branch
+# counts as shared repeat evidence). Values the user sets in the environment win, as for the
+# profile above.
+GC_PROFILE=(TESSERACT_EC_RELATIVE=0.1 TESSERACT_BUBBLE_RELATIVE=0.3 TESSERACT_GC_AWARE_REPEAT=1
+            TESSERACT_CROSS_SOURCE_EXCLUSION=1)
+GC_BIAS_MIN=1.8
+GCENVS=()
+for kv in ${GC_PROFILE[@]+"${GC_PROFILE[@]}"}; do k="${kv%%=*}"; [ -n "${!k:-}" ] || GCENVS+=("$kv"); done
+# Self-calibration in auto mode belongs to the GC-robust profile: it changes the graph the
+# gc_bias statistic is measured on, so the first (default) attempt runs without it and the
+# re-assembly decision stays that of the plain run.
+SELFCAL_IN_GC=0
+[ "$SELFCALMODE" = auto ] && [ -z "${TESSERACT_SELFCAL:-}" ] && { GCENVS+=(TESSERACT_SELFCAL=1); SELFCAL_IN_GC=1; }
+GCAPPLIED=0
+[ "$GCROBUST" = on ] && { ENVS+=(${GCENVS[@]+"${GCENVS[@]}"}); GCAPPLIED=1; }
+# Self-calibration (1.8): strand evidence and a per-library error model decide weak branches
+# (additive: it only adds removals of one-strand error branches to the base rules). It gates
+# itself off where the library does not separate errors from real sequence. An explicit on/off
+# on the command line wins; in auto mode a value the user exported wins, otherwise it rides
+# with the GC-robust profile (above).
+SELFCALON=0
+case "$SELFCALMODE" in
+    on)   if [ "${TESSERACT_SELFCAL:-}" != 1 ]; then ENVS+=(TESSERACT_SELFCAL=1); fi; SELFCALON=1 ;;
+    off)  [ -n "${TESSERACT_SELFCAL:-}" ] && ENVS+=(TESSERACT_SELFCAL=0) ;;
+    auto) [ "${TESSERACT_SELFCAL:-}" = 1 ] && SELFCALON=1 ;;
+esac
+
+# The 1.8 report-only switches. The engine does the work (it writes report.json and report.html
+# before this script's postflight runs); this script only decides whether to ask for it. None of
+# them changes contigs.fasta. An explicit on/off on the command line wins over the environment;
+# in auto mode a value the user exported wins, as for the profiles above.
+#   --evaluate      TESSERACT_EVALUATE=1 plus TESSERACT_EVAL_MAPPER=<path of minimap2 or bwa>
+#   --graph-figure  off: TESSERACT_GRAPH_VIEW=0 (report.html carries no graph)
+#                   on:  TESSERACT_GRAPH_FIGURE_CMD=<command>, which the engine runs as CMD <gfa> <svg-out>
+#   --ledger        TESSERACT_LEDGER=1
+UNSETS=()
+EVALMAPPER="${TESSERACT_EVAL_MAPPER:-}"
+if [ -z "$EVALMAPPER" ]; then
+    for m in minimap2 bwa; do
+        mp="$(command -v "$m" 2>/dev/null || true)"
+        [ -n "$mp" ] && { EVALMAPPER="$mp"; break; }
+    done
+fi
+EVALON=0
+case "$EVALUATE" in
+    on)   EVALON=1; ENVS+=(TESSERACT_EVALUATE=1) ;;
+    off)  [ -n "${TESSERACT_EVALUATE:-}" ] && ENVS+=(TESSERACT_EVALUATE=0) ;;
+    auto) if [ -n "${TESSERACT_EVALUATE:-}" ]; then [ "$TESSERACT_EVALUATE" = 1 ] && EVALON=1
+          elif [ -n "$EVALMAPPER" ]; then EVALON=1; ENVS+=(TESSERACT_EVALUATE=1); fi ;;
+esac
+[ "$EVALON" -eq 1 ] && [ -n "$EVALMAPPER" ] && [ -z "${TESSERACT_EVAL_MAPPER:-}" ] && ENVS+=("TESSERACT_EVAL_MAPPER=$EVALMAPPER")
+# The figure command. The engine appends the paths to the command it is given
+# (CMD <gfa> <svg-out> [<highlight-ids>]) and stops it after 120 s; the command is the
+# tesseract-draw-graph wrapper, which runs Plastr's headless `plastr draw` (PLASTR_BIN, plastr on
+# the PATH, or the `plastr` conda environment) and needs Node.js >= 18 (PATH, beside plastr, or
+# PLASTR_NODE). Only --graph-figure on asks for it (a figure that cannot be drawn is one line in the
+# report); the picture in report.html needs none of this, the browser draws it.
+# The engine runs the command through /bin/sh (dash on Debian/Ubuntu), so quote for POSIX sh
+# (single quotes), not with bash's printf %q, whose $'...' form dash does not read.
+shq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+FIGDEFAULT="$(shq "${DRAWER:-tesseract-draw-graph}")"
+FIGCMD="${TESSERACT_GRAPH_FIGURE_CMD:-}"
+FIGON=0
+case "$GRAPHFIG" in
+    off)  ENVS+=(TESSERACT_GRAPH_VIEW=0); [ -n "$FIGCMD" ] && UNSETS+=(-u TESSERACT_GRAPH_FIGURE_CMD) ;;
+    on)   FIGON=1; [ -n "$FIGCMD" ] || ENVS+=("TESSERACT_GRAPH_FIGURE_CMD=$FIGDEFAULT") ;;
+    auto) [ -n "$FIGCMD" ] && FIGON=1 ;;
+esac
+[ "$LEDGER" -eq 1 ] && ENVS+=(TESSERACT_LEDGER=1)
+
+MODEL_ARGS=()
+if [ -n "$ORG" ]; then
+    MODEL_DIR="${TESSERACT_MODEL_DIR:-$HOME/.tesseract/models}"
+    [ -s "$MODEL_DIR/$ORG.tsm" ] || { say "The $ORG model is not installed in $MODEL_DIR. Download it once with: tesseract models download $ORG" >&2; exit 1; }
+    MODEL_ARGS=(--organism "$ORG")
+    ENVS+=("TESSERACT_MODEL_DIR=$MODEL_DIR")
+fi
+# Files that were in OUT before the first assembly are the user's (reads, notes, ...): a retry
+# moves aside only what the engine wrote, and puts it back if the retry fails.
+PRE=(); for f in "$OUT"/* "$OUT"/.[!.]*; do [ -e "$f" ] && PRE+=("$(basename "$f")"); done
+is_pre() { local x; for x in "${PRE[@]:-}"; do [ "$x" = "$1" ] && return 0; done; return 1; }
+engine_files() {   # the entries of OUT the engine wrote (not the user's, preflight.txt or an attempt dir)
+    local f b
+    for f in "$OUT"/* "$OUT"/.[!.]*; do
+        [ -e "$f" ] || continue; b="$(basename "$f")"
+        case "$b" in preflight.txt|attempt1_default_k|attempt1_gc_default) continue ;; esac
+        is_pre "$b" || printf '%s\n' "$b"
+    done
+}
+stash_attempt() {   # $1 = directory name under OUT
+    local b; mkdir -p "$OUT/$1"
+    while IFS= read -r b; do [ -n "$b" ] && mv "$OUT/$b" "$OUT/$1/"; done < <(engine_files)
+}
+restore_attempt() {   # the retry failed: drop what it wrote and put the first attempt back
+    local b; cp "$OUT/assembly.log" "$OUT/retry_failed.log" 2>/dev/null
+    while IFS= read -r b; do [ -n "$b" ] && [ "$b" != retry_failed.log ] && rm -rf "${OUT:?}/$b"; done < <(engine_files)
+    for b in "$OUT/$1"/* "$OUT/$1"/.[!.]*; do [ -e "$b" ] && mv "$b" "$OUT/"; done
+    mv "$OUT/retry_failed.log" "$OUT/$1.failed.log" 2>/dev/null; rmdir "$OUT/$1" 2>/dev/null
+}
+say "assembling into $OUT $( if [ "$META" -eq 1 ]; then echo "as a metagenome"; elif [ -n "$ORG" ]; then echo "with the $ORG model"; else echo "(vanilla)"; fi) ..."
+memory_notice() {   # the engine foretells its memory once it has counted the words of the reads: a warning is shown at once, not after hours
+    local line point=""
+    while kill -0 $$ 2>/dev/null; do
+        if [ -z "$point" ] && point="$(grep -a -m1 '^\[save-point\] [a-z]* of an earlier run is whole and fits this one' "$OUT/assembly.log" 2>/dev/null)"; then
+            say "  WARN   the folder holds a save point of an earlier run, and this run begins anew. To go on from there instead, stop it and give: $(printf '%q ' "$0" run ${ASKED[@]+"${ASKED[@]}"} --continue-from "$OUT")"
+        fi
+        line="$(grep -a -m1 '^\[memory\] ' "$OUT/assembly.log" 2>/dev/null)"
+        case "$line" in "") sleep 2 ;; *WARNING*) say "  WARN   ${line#*WARNING: }"; return ;; *) return ;; esac
+    done
+}
+# Going on in the same folder: the log that stands there is kept. Nothing is read from it: what counts below of the part before the save point, the engine says again.
+[ -n "$FROM" ] && [ "$FROM" -ef "$OUT" ] && [ -s "$OUT/assembly.log" ] && cp "$OUT/assembly.log" "$OUT/assembly.before.log"
+: > "$OUT/assembly.log"
+memory_notice & NOTICE=$!
+env ${UNSETS[@]+"${UNSETS[@]}"} ${ENVS[@]+"${ENVS[@]}"} "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} > "$OUT/assembly.log" 2>&1
+rc_v=$?
+kill "$NOTICE" 2>/dev/null; wait "$NOTICE" 2>/dev/null
+# Very thin libraries (about 10x and below) can leave the default k ladder with nothing at its
+# top rung. Measured: S. aureus at ~10x gave 0 contigs with the default ladder and 1,590 contigs
+# (85 % of the genome) with k = 21,33,55, while at 28x the short ladder was worse (NGA50 105 ->
+# 73 kb). So the short ladder is a retry, not a default: it runs only when the default assembly
+# covers less than a fifth of the expected genome AND its top rung was left with almost no k-mer
+# depth, and only if -k was not given.
+RETRIED=0; THINFAILED=0; GCFAILED=0
+if [ "$rc_v" -eq 0 ] && [ "$META" -eq 0 ] && ! printf '%s\n' "${EXTRA[@]:-}" | grep -qxE -- '-k|--kmers'; then
+    got=$(grep -v '^>' "$OUT/contigs.fasta" 2>/dev/null | tr -d '\n' | wc -c | tr -d ' ')   # wc of macOS writes blanks before the number
+    want=$(awk -v g="${gs:-5}" 'BEGIN { printf "%d", g * 1e6 * 0.2 }')
+    # The failure has a signature: the top rung of the ladder is left with almost no k-mer depth
+    # ("k-mer depth 0.0x" in the log). A genuinely small genome assembles fine and is not retried.
+    kdepth=$(grep -o 'k-mer depth *[0-9.]*x' "$OUT/assembly.log" 2>/dev/null | tail -1 | grep -o '[0-9.]*' | head -1)
+    if [ "${got:-0}" -lt "$want" ] && awk -v d="${kdepth:-99}" 'BEGIN { exit !(d < 2) }'; then
+        say "the assembly holds only ${got:-0} bp: retrying with a short k ladder (21,33,55) for thin data ..."
+        stash_attempt attempt1_default_k
+        env ${UNSETS[@]+"${UNSETS[@]}"} ${ENVS[@]+"${ENVS[@]}"} "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" -k 21,33,55 ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} ${ANEW[@]+"${ANEW[@]}"} > "$OUT/assembly.log" 2>&1
+        rc_v=$?; RETRIED=1
+        if [ "$rc_v" -ne 0 ]; then   # keep the first attempt: it is complete, only thin
+            restore_attempt attempt1_default_k; rc_v=0; RETRIED=0; THINFAILED=1
+        fi
+    fi
+fi
+# GC coverage bias: the engine logs a gc_bias score on every resolver run ([gc-repeat] line; only that line counts, the report-only [evaluate] line has its own eval_gc_bias). In auto
+# mode a biased library is assembled again with the GC-robust profile; the first attempt is kept.
+gcbias_of() { grep "^\[gc-repeat\]" "$1" 2>/dev/null | grep -o 'gc_bias=[0-9.]*' | head -1 | cut -d= -f2; }
+GCBIAS="$(gcbias_of "$OUT/assembly.log")"; GCRETRIED=0
+if [ "$rc_v" -eq 0 ] && [ "$GCROBUST" = auto ] && [ -n "$GCBIAS" ] && \
+   awk -v b="$GCBIAS" -v m="$GC_BIAS_MIN" 'BEGIN { exit !(b >= m) }'; then
+    say "GC coverage bias ${GCBIAS}x: assembling again with the GC-robust profile ..."
+    stash_attempt attempt1_gc_default
+    KARGS=(); [ "$RETRIED" -eq 1 ] && KARGS=(-k 21,33,55)
+    env ${UNSETS[@]+"${UNSETS[@]}"} ${ENVS[@]+"${ENVS[@]}"} ${GCENVS[@]+"${GCENVS[@]}"} "$ASM" -1 "$R1" -2 "$R2" -o "$OUT" -t "$TH" ${KARGS[@]+"${KARGS[@]}"} ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} ${ANEW[@]+"${ANEW[@]}"} > "$OUT/assembly.log" 2>&1
+    rc_v=$?; GCRETRIED=1; GCAPPLIED=1
+    if [ "$rc_v" -ne 0 ]; then   # keep the good first attempt and say so
+        restore_attempt attempt1_gc_default; rc_v=0; GCRETRIED=0; GCAPPLIED=0; GCFAILED=1
+    fi
+fi
+detected=""
+if [ "$rc_v" -eq 0 ] && [ -s "$OUT/report.json" ]; then
+    detected=$(tr -d '\n ' < "$OUT/report.json" | grep -o '"organism_detect":{.*' | grep -o '"call":"[a-z]*"' | head -1 | sed 's/"call":"\(.*\)"/\1/')
+    case "$detected" in kpneumoniae|ecoli|ecloacae|abaumannii|paeruginosa|saureus|efaecium|senterica) ;; *) detected="" ;; esac
+fi
+
+# ---------------------------------------------------------------- postflight
+SUM="$OUT/SUMMARY.txt"; LOG="$SUM"; : > "$SUM"
+fails=0; warns=0
+say "TesserACT $VERSION run summary" | tee -a "$SUM"
+say "  reads    $R1 + $R2" | tee -a "$SUM"
+say "  version  $( [ "$METAWORD" -eq 1 ] && echo tesseract || echo "$PROGRAM") $VERSION, engine $("$ASM" --version 2>/dev/null | grep -m1 TesserACT)" | tee -a "$SUM"
+say "  settings $( if [ "$METAWORD" -eq 1 ]; then echo "metagenome, asked for with --meta"; elif [ "$META" -eq 1 ]; then echo metagenome; else echo standard; fi) (read-verified circles, library check, PhiX label, small-plasmid recovery, self-check)$( [ -n "$ORG" ] && echo " + $ORG model")$( [ "$GCAPPLIED" -eq 1 ] && echo " + GC-robust profile")$( { [ "$SELFCALON" -eq 1 ] || { [ "$SELFCAL_IN_GC" -eq 1 ] && [ "$GCAPPLIED" -eq 1 ]; }; } && echo " + self-calibration")" | tee -a "$SUM"
+say "  preflight $(tail -1 "$OUT/preflight.txt")" | tee -a "$SUM"
+
+check_dir() {   # $1 = assembly dir, $2 = label, $3 = assembler exit status
+    local d="$1" lab="$2" rc="$3"
+    say "[$lab] $d" | tee -a "$SUM"
+    if [ "$rc" -ne 0 ]; then
+        pf FAIL "exit status" "$rc (see $d/assembly.log)"
+        local no; no="$(sed -n 's/^error: \(cannot continue .*\)/\1/p' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+        [ -z "$no" ] || pf FAIL "save point" "$no$( [ -d "$FROM/attempt1_gc_default" ] && echo '. That folder holds the second of two assemblies, made with the GC-robust profile: go on from it with --gc-robust on')"
+        return
+    fi
+    pf OK "exit status" "0"
+    local f
+    for f in contigs.fasta report.json assembly_graph.gfa; do
+        [ -s "$d/$f" ] || { [ "$f" = assembly_graph.gfa ] && printf '%s\n' "${EXTRA[@]:-}" | grep -qx -- --no-gfa && continue; pf FAIL "file" "$f missing or empty"; }
+    done
+    # scaffolds.fasta is written only when some scaffold still carries a gap (1.5.0 behaves the
+    # same way). Without one the genome can still be in many contigs.
+    [ -s "$d/scaffolds.fasta" ] && pf OK "scaffolds.fasta" "$(grep -c '>' "$d/scaffolds.fasta") records (scaffolds with N gaps; scaffolds.agp lists them)" \
+        || pf OK "scaffolds.fasta" "not written: no scaffold has a gap, it would hold the same as contigs.fasta"
+    [ -s "$d/contigs.fasta" ] || return
+    local st
+    # Records marked _short are pieces of the graph written behind the contigs: checked like every record, but
+    # counted apart, so that the numbers here are those of report.json.
+    st=$(LC_ALL=C awk '
+        function done() { if (name == "") return
+               if (len == 0) empty++
+               if (name ~ /_short$/) { sn++; sb += len; return }
+               print len > "/dev/stderr"; tot += len; n++ }
+        /^>/ { done(); name = substr($1, 2); if (seen[name]++) dup++; len = 0; next }
+        { if ($0 ~ /[^ACGTNacgtn]/) badch++; len += length($0) }
+        END { done(); printf "%d %d %d %d %d %d %d\n", n, tot, dup + 0, empty + 0, badch + 0, sn + 0, sb + 0 }' "$d/contigs.fasta" 2> "$d/.lens")
+    local shortn shortbp; read -r shortn shortbp < <(printf '%s\n' "$st" | cut -d' ' -f6,7)
+    # N50/N90 and L50/L90 over every contig written (no length filter).
+    local big n50 n90 l50 l90
+    read -r big n50 n90 l50 l90 < <(sort -rn "$d/.lens" | awk -v t="$(printf '%s' "$st" | cut -d' ' -f2)" '
+        NR == 1 { big = $1 }
+        { a += $1; i++
+          if (!n50 && a >= t * 0.5) { n50 = $1; l50 = i }
+          if (!n90 && a >= t * 0.9) { n90 = $1; l90 = i } }
+        END { printf "%d %d %d %d %d\n", big, n50, n90, l50, l90 }')
+    rm -f "$d/.lens"
+    st="$(printf '%s' "$st" | awk -v b="${big:-0}" -v m="${n50:-0}" '{ print $1, $2, b, m, $3, $4, $5 }')"
+    read -r n tot big n50 dup empty badch <<< "$st"
+    [ "$dup$empty$badch" = "000" ] && pf OK "contigs.fasta" "$n contigs, $tot bp; largest $big; N50 $n50 (L50 $l50); N90 $n90 (L90 $l90)$( [ "${shortn:-0}" -gt 0 ] && printf '; behind them %d short graph pieces marked _short (%d bp), not counted' "$shortn" "$shortbp")" \
+        || pf FAIL "contigs.fasta" "malformed: $dup duplicate names, $empty empty records, $badch lines with non-ACGTN characters"
+    STATS=("contigs	$n" "total_bp	$tot" "largest	$big" "N50	$n50" "L50	$l50" "N90	$n90" "L90	$l90")
+    [ "${shortn:-0}" -gt 0 ] && STATS+=("short_pieces	$shortn" "short_pieces_bp	$shortbp")
+    local thin; thin=$(grep -m1 '^\[thin-organism\] certain=1 ' "$d/assembly.log" 2>/dev/null)
+    if [ -n "$thin" ] && [ -s "$d/thin_contigs.fasta" ]; then
+        pf WARN "second organism" "$(printf '%s' "$thin" | awk -v n="$(grep -c '^>' "$d/thin_contigs.fasta")" '{ for (i = 2; i <= NF; i++) { split($i, a, "="); v[a[1]] = a[2] }
+            printf "%d contigs (%.0f kb) at about %.0fx beside %.0fx are another organism, probably contamination: written to thin_contigs.fasta, not to contigs.fasta", n, v["thin_bases"] / 1000, v["thin_depth"], v["main_depth"] }')"
+    fi
+    local copies; copies=$(grep -m1 '^\[second-copy\] mode=1 .* contigs=[1-9]' "$d/assembly.log" 2>/dev/null)
+    if [ -n "$copies" ] && [ -s "$d/second_copies.fasta" ]; then
+        pf WARN "second strain" "$(printf '%s' "$copies" | awk '{ for (i = 2; i <= NF; i++) { split($i, a, "="); v[a[1]] = a[2] }
+            printf "%d thin contigs at about %.0fx beside %.0fx repeat %.0f kb of the other contigs, as a second, closely related strain in the sample does: written whole to second_copies.fasta; what only they have is also in contigs.fasta", v["contigs"], v["copy_depth"], v["main_depth"], v["repeated"] / 1000 }')"
+    fi
+    local gexp="${GSIZE:-}"
+    [ -z "$gexp" ] && [ -n "${detected:-}" ] && gexp="$(genome_mb_for "$detected")"
+    if [ "$META" -eq 0 ] && [ -n "$gexp" ] && [ "$tot" -gt 0 ]; then
+        gs="$gexp"
+        awk -v t="$tot" -v g="$gs" 'BEGIN { r = t / (g * 1e6); exit !(r < 0.8 || r > 1.3) }' \
+            && pf WARN "size" "total $(awk -v t="$tot" 'BEGIN{printf "%.2f", t/1e6}') Mb vs ~${gs} Mb expected: contamination, a mixed sample, or the wrong genome size" || true
+    fi
+    local js; js=$(tr -d '\n' < "$d/report.json")
+    # A report that stops in the middle is no report: a full disk cuts files.
+    printf '%s' "$js" | grep -q '"version"' && [ "$(tail -c 100 "$d/report.json" | tr -d ' \r\n\t' | tail -c 1)" = "}" ] || pf FAIL "report.json" "cut or unreadable"
+    [ ! -e "$d/report.html" ] || tail -c 100 "$d/report.html" | grep -q '</html>' || pf FAIL "report.html" "cut: it does not end where the page ends"
+    local ncirc nlin spike q="$d/p2_self_qa.tsv"
+    if [ -s "$q" ]; then
+        local comp qv alarm lost crumbs
+        comp=$(awk -F'\t' '$1=="completeness"{print $2}' "$q"); qv=$(awk -F'\t' '$1=="qv_read0"{print $2}' "$q")
+        alarm=$(awk -F'\t' '$1=="lost_replicon_alarm"{print $2}' "$q"); lost=$(awk -F'\t' '$1=="missing_bp_est_gt10x"{print $2}' "$q")
+        crumbs=$(awk -F'\t' '$1=="short_only_bp_est_gt10x"{print $2}' "$q")
+        if [ "$alarm" = 1 ]; then
+            pf WARN "self-check" "k-mer completeness ${comp}, QV ${qv}; about $(awk -v b="${lost:-0}" 'BEGIN{printf "%.1f", b/1000}') kb of sequence seen in the reads at >10x genome depth is not in the assembly (a small high-copy plasmid, rRNA or IS copies); see p2_self_qa.missing_hi.tsv"
+        elif [ "${crumbs:-0}" -ge 1000 ]; then
+            pf WARN "self-check" "k-mer completeness ${comp}, QV ${qv}; nothing is missing, but about $(awk -v b="$crumbs" 'BEGIN{printf "%.1f", b/1000}') kb of sequence at >10x genome depth stands only in pieces under 500 bases: copies of a repeat, or a small plasmid that did not assemble"
+        else
+            pf OK "self-check" "k-mer completeness ${comp}, QV ${qv}; no high-copy sequence lost"
+        fi
+    fi
+    ncirc=$(printf '%s' "$js" | grep -o '"written_circular": *[0-9]*' | head -1 | sed 's/.*: *//')
+    nlin=$(printf '%s' "$js" | grep -o '"written_linear": *[0-9]*' | head -1 | sed 's/.*: *//')
+    [ -n "$ncirc" ] && pf OK "circles" "${ncirc} replicons written circular (read-verified join), ${nlin:-0} circle candidates failed verification and were written linear"
+    local mode; mode="$(grep '^\[mode\] ' "$d/assembly.log" 2>/dev/null | tail -n 1)"        # --mode conservative or bold
+    case "$mode" in
+        "") ;;
+        *" rules=0 "*) pf WARN "mode" "$(sed 's/.* name=\([a-z]*\) .*/\1/' <<< "$mode") was asked for, but this version has no rule of its own for it: the assembly is that of --mode normal" ;;
+        *) pf OK "mode" "$(sed 's/.* name=\([a-z]*\) rules=\([0-9]*\) in_force=\([0-9]*\).*/\1, \3 of its \2 rules in force (a switch that is set by hand wins)/' <<< "$mode")" ;;
+    esac
+    local cut; cut="$(grep '^\[cut-at-n\] ' "$d/assembly.log" 2>/dev/null | tail -n 1)"        # --cut-at-n
+    if [ -n "$cut" ]; then
+        grep -v '^>' "$d/contigs.fasta" | grep -qi n && pf FAIL "cut at N" "asked for with --cut-at-n, but contigs.fasta still holds N"
+        local low=""; grep -q '^\[base-certainty\] small_letters=[1-9]' "$d/assembly.log" 2>/dev/null && low="; letters in lower case are not cut at (with --uncertain-letters N each of them is an N, and so cut)"
+        [[ "$cut" == *" cut=0 "* ]] && pf OK "cut at N" "asked for with --cut-at-n: no contig held an N$low"
+        [[ "$cut" == *" cut=0 "* ]] || pf OK "cut at N" "$(sed 's/.* contigs=\([0-9]*\) cut=\([0-9]*\) pieces=\([0-9]*\) letters_n=\([0-9]*\) minimum=\([0-9]*\) too_short=\([0-9]*\) too_short_letters=\([0-9]*\).*/\2 of \1 contigs held an N and became \3 pieces, \4 N taken out; \6 pieces (\7 letters) below \5 bases left out of contigs.fasta: cut_at_n.tsv lists them/' <<< "$cut")$low"
+    fi
+    # A run that went on from a save point of an earlier one.
+    local cont; cont="$(sed -n 's/^\[continue\] from save point //p' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    if [ -n "$cont" ]; then
+        if grep -q '^\[continue\] warning: ' "$d/assembly.log"; then pf WARN "continued" "from save point $cont. Another build of the engine did the steps before it: what has changed there since has no effect here"
+        else pf OK "continued" "from save point $cont"; fi
+    fi
+    # Steps that were asked for and could not be done: the engine goes on without them.
+    local without; without=$(sed -n 's/^ *warning: step left out: //p' "$d/assembly.log" 2>/dev/null | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+    [ -n "$without" ] && pf WARN "steps left out" "$without$(case "$without" in (*memory*) printf '. With enough memory the result can be another one: run again with more' ;; esac)"
+    local over; over="$(sed -n 's/^ *warning: memory limit: //p' "$d/assembly.log" 2>/dev/null | head -1)"
+    [ -z "$over" ] || pf WARN "memory limit" "$over"
+    # A gzip file filled up with zero bytes passes gzip -t: only the engine can say that its text ends there.
+    local zeros; while IFS= read -r zeros; do pf WARN "gzip" "$zeros"; done < <(sed -n 's/^ *warning: \(.* zero bytes behind its last gzip member.*\)/\1/p' "$d/assembly.log" 2>/dev/null)
+    # Letters that the reads do not prove, where some of them are written small (--uncertain-letters; not where all are N).
+    local ln lo; ln="$(sed -n 's/^\[base-certainty\] written_n=\([0-9]*\) .*/\1/p' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    lo="$(sed -n 's/^\[base-certainty\] small_letters=\([0-9]*\) .*/\1/p' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    local again; again="$(sed -n 's/^\[second-look\] small_letters=[0-9]* changed=\([0-9]*\) open=[0-9]* read_now=\([0-9]*\) .*/; a second look on the finished text gave \1 another letter, and \2 that were N a letter/p' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    [ -n "$lo" ] && pf OK "uncertain letters" "$lo in lower case, $ln written N (base_certainty.tsv lists them)$again"
+    # --uncertain-letters N: not one of them in lower case.
+    lo="$(sed -n 's/^\[base-certainty\] all_n=\([0-9]*\) .*/\1/p' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    if [ -n "$lo" ]; then
+        if grep -v '^>' "$d/contigs.fasta" | grep -q '[acgt]'; then pf FAIL "uncertain letters" "asked for as N, but contigs.fasta still holds letters in lower case"
+        elif [ -n "$cut" ]; then pf OK "uncertain letters" "every one is an N, as asked for, and so taken out: $lo would be in lower case without --uncertain-letters N (cut_at_n.tsv lists them)"
+        else pf OK "uncertain letters" "every one is an N, as asked for: $ln in contigs.fasta, $lo of them would be in lower case without --uncertain-letters N (base_certainty.tsv lists them)"; fi
+    fi
+    # Two letters, one read each: which of them the genes of the sample chose (TESSERACT_GENE_WITNESS).
+    local gw; gw="$(sed -n 's/^\[gene-witness\] .* changed_by_stop=\([0-9]*\) changed_by_codons=\([0-9]*\) .*/\1 \2/p' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    [ -z "$gw" ] || [ "$gw" = "0 0" ] || pf OK "letters by genes" "where one read stands against one: ${gw% *} letters that would end a gene in its middle and ${gw#* } unusual codons replaced by the letter of the other read (gene_stop, gene_codon in base_certainty.tsv)"
+    # A letter that would break a gene and is likelier wrong than right (TESSERACT_GENE_VETO).
+    local gv; gv="$(sed -n 's/^\[gene-veto\] .* taken_back=\([0-9]*\) .*/\1/p' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    [ -z "$gv" ] || [ "$gv" = 0 ] || pf OK "letters taken back" "$gv uncertain letters would have ended a gene in its middle and are N instead (breaks_gene in base_certainty.tsv)"
+    # The late steps, each when it is on: contigs that ran from one place of the genome into another (TESSERACT_MOSAIC=1), and the
+    # second layer (TESSERACT_SECOND_LAYER=1): what they changed.
+    local mo; mo="$(grep '^\[mosaic\] written ' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    [ -n "$mo" ] && pf OK "one place" "$(sed 's/.* opened=\([0-9]*\) rewritten=\([0-9]*\) letters=\([0-9]*\) .*/\1 contigs opened where two parts of the genome met; \3 bases in \2 places corrected to their own copy/' <<< "$mo")"
+    local sl; sl="$(grep '^\[second-layer\] mode=1 ' "$d/assembly.log" 2>/dev/null | tail -n 1)"
+    case "$sl" in
+        "") ;;
+        *" idle="*) pf OK "second layer" "0 joins; not asked: ${sl#* idle=}" ;;
+        *" quiet="*) pf OK "second layer" "0 joins between contig ends that were still open: ${sl#* quiet=}" ;;
+        *) pf OK "second layer" "$(sed 's/.* joins=\([0-9]*\) links=\([0-9]*\) .* renewed=\([0-9]*\) .*/\1 joins between contig ends that were still open; \2 neighbours with an estimated distance in scaffolds.fasta, \3 of them known before/' <<< "$sl")" ;;
+    esac
+    spike=$(printf '%s' "$js" | grep -o '"spikein": *[0-9]*' | head -1 | sed 's/.*: *//')
+    [ "${spike:-0}" -gt 0 ] && pf WARN "spike-in" "${spike} PhiX record(s) labelled _spikein: remove them before submission" || true
+    local guard; guard=$(printf '%s' "$js" | grep -o '"r2": *{.*' | grep -o '"verdict": *"[a-z_]*"' | head -1 | sed 's/.*"verdict": *"//; s/"$//')
+    case "$guard" in fired_*) pf WARN "library" "pair orientation check '$guard': not a standard FR library; pair-based joins were disabled" ;; esac
+    # Read map-back: a sample of read pairs aligned to the contigs, as the share of reads that
+    # map and of pairs that map as proper pairs. bwa (a dependency of the conda package) or
+    # minimap2; skipped, and said so, when neither is installed.
+    local mapper=""
+    command -v bwa >/dev/null 2>&1 && mapper=bwa
+    [ -z "$mapper" ] && command -v minimap2 >/dev/null 2>&1 && mapper=minimap2
+    if [ -n "$mapper" ]; then
+        local tmp; tmp=$(mktemp -d)
+        # both samples are taken, and the contigs indexed, at the same time; the mapping is counted as it comes
+        reader "$R1" | head -n 800000 > "$tmp/s1.fq" & local s1=$!
+        reader "$R2" | head -n 800000 > "$tmp/s2.fq" & local s2=$!
+        [ "$mapper" = bwa ] && bwa index -p "$tmp/idx" "$d/contigs.fasta" >/dev/null 2>&1
+        wait "$s1" "$s2"
+        local mb; mb=$(if [ "$mapper" = bwa ]; then bwa mem -t "$TH" "$tmp/idx" "$tmp/s1.fq" "$tmp/s2.fq" 2>/dev/null
+            else minimap2 -ax sr -t "$TH" "$d/contigs.fasta" "$tmp/s1.fq" "$tmp/s2.fq" 2>/dev/null; fi | awk -F'\t' '!/^@/ && int($2 / 256) % 2 == 0 && int($2 / 2048) % 2 == 0 {
+                n++; if (int($2 / 4) % 2 == 0) m++; if (int($2 / 2) % 2 == 1) p++ }
+                END { if (n) printf "%.2f %.2f %d", 100 * m / n, 100 * p / n, n; else print "0 0 0" }')
+        rm -rf "$tmp"
+        local mapped proper nreads; read -r mapped proper nreads <<< "$mb"
+        if [ "${nreads:-0}" -gt 0 ]; then
+            STATS+=("reads_mapped_pct	$mapped" "reads_properly_paired_pct	$proper" "reads_sampled	$nreads")
+            awk -v p="$mapped" 'BEGIN { exit !(p < 95) }' \
+                && pf WARN "map-back" "${mapped}% of ${nreads} sampled reads map back (${proper}% as proper pairs): some of what was sequenced is not in the assembly" \
+                || pf OK "map-back" "${mapped}% of ${nreads} sampled reads map back, ${proper}% as proper pairs ($mapper)"
+        else
+            pf WARN "map-back" "$mapper gave no alignments, NOT checked: nothing says how many reads map back"
+        fi
+    else
+        # Flags off: the 1.7 line, byte for byte. Asked for an evaluation: a skipped check is a warning.
+        if [ "$EVALON" -eq 1 ]; then
+            pf WARN "map-back" "skipped, NOT checked: bwa or minimap2 is not on the PATH, so nothing says how many reads map back"
+        else
+            pf OK "map-back" "skipped: install bwa or minimap2 to measure how many reads map back"
+        fi
+    fi
+    # The 1.8 report-only switches, as the engine reported them. A check that was asked for and
+    # did not run is a warning, never an OK.
+    if [ "$EVALON" -eq 1 ]; then
+        local ev; ev=$(printf '%s' "$js" | grep -o '"evaluation": *{.*' | head -1)
+        if [ -z "$ev" ]; then
+            pf WARN "evaluation" "asked for, but report.json carries no evaluation"
+        elif printf '%s' "$ev" | grep -q '^"evaluation": *{"enabled": *true, *"implemented": *false'; then
+            pf WARN "evaluation" "not run: this engine build carries only the evaluation hook, so no junction or read check was made and there is no verdict"
+        else
+            local everd; everd=$(printf '%s' "$ev" | grep -o '"verdict": *"[A-Za-z_]*"' | head -1 | sed 's/.*: *"//; s/"$//')
+            local evn="" ev_get=""
+            ev_get() { local v; v=$(printf '%s' "$ev" | grep -o "\"$1\": *[0-9]*" | head -1 | sed 's/.*: *//'); printf '%s' "${v:-?}"; }
+            # v1.8 evaluation-8: with no graph the engine writes null for the junction counts: n/a, never 0.
+            ev_na() { if printf '%s' "$ev" | grep -q "\"$1\": *null"; then printf 'n/a (no graph)'; else ev_get "$1"; fi; }
+            evn="$(ev_na verified) verified, $(ev_na unverified) unverified, $(ev_na refuted) refuted, $(ev_get breakpoints) breakpoints; read-supported N50 $(ev_get read_supported_n50)"
+            # v1.8 evaluation-7: rows merged into events, when the engine did it
+            if printf '%s' "$ev" | grep -q '"events_refuted": *[0-9]'; then
+                evn="$evn; $(ev_get events_refuted) refuted event(s), $(ev_get events_flagged) flagged"
+            fi
+            case "$everd" in
+                PASS) pf OK "evaluation" "integrity verdict PASS ($evn; details in report.html)" ;;
+                "")   pf WARN "evaluation" "ran without reaching a verdict: no read audit, so this is NOT a pass (details in report.html)" ;;
+                *)    pf WARN "evaluation" "integrity verdict $everd ($evn; details in report.html)" ;;
+            esac
+        fi
+    fi
+    if [ "$GRAPHFIG" != off ] && [ -s "$d/report.html" ]; then
+        # No word when an older engine (or one told TESSERACT_GRAPH_VIEW=0) wrote the report.
+        case "$(grep -m1 '^\[graph-view\] status=' "$d/assembly.log" 2>/dev/null)" in
+            *"status=embedded"*) pf OK "graph picture" "in report.html, drawn by the browser" ;;
+        esac
+    fi
+    if [ "$FIGON" -eq 1 ]; then
+        local fgl; fgl="$(grep -m1 '^\[graph-figure\] status=' "$d/assembly.log" 2>/dev/null)"
+        case "$fgl" in
+            *"status=drawn"*)
+                if [ -s "$d/report.html" ] && grep -q 'class="graphfig"' "$d/report.html" 2>/dev/null; then
+                    pf OK "graph figure" "drawn into report.html (also graph.svg)"
+                elif [ -s "$d/graph.svg" ]; then pf OK "graph figure" "drawn to graph.svg (no report.html to embed it in)"
+                else pf WARN "graph figure" "not drawn; the assembly is not affected"; fi ;;
+            *"reason=\"no assembly graph was written"*)
+                [ "$GRAPHFIG" = on ] && pf WARN "graph figure" "not drawn: no assembly graph was written (--no-gfa)" ;;
+            *) pf WARN "graph figure" "not drawn$( [ -n "$fgl" ] && printf ': %s' "$(printf '%s' "$fgl" | sed 's/.*reason=//; s/^"//; s/"$//')"); the assembly is not affected" ;;
+        esac
+    fi
+    if [ "$LEDGER" -eq 1 ]; then
+        if [ -s "$d/decisions.tsv" ]; then
+            pf OK "ledger" "$(( $(wc -l < "$d/decisions.tsv") - 1 )) rows in decisions.tsv"
+        elif [ -s "$d/decisions.tsv.gz" ]; then   # TESSERACT_LEDGER_GZIP_BYTES: a large ledger is compressed
+            pf OK "ledger" "$(( $(gzip -dc "$d/decisions.tsv.gz" | wc -l) - 1 )) rows in decisions.tsv.gz"
+        else
+            pf WARN "ledger" "decisions.tsv was not written"
+        fi
+    fi
+    printf '%s\n' "metric	value" ${STATS[@]+"${STATS[@]}"} > "$d/assembly_stats.tsv" || pf FAIL "file" "assembly_stats.tsv could not be written"
+}
+check_dir "$OUT" "$( if [ "$META" -eq 1 ]; then echo "metagenome assembly"; elif [ -n "$ORG" ]; then echo "assembly with the $ORG model"; else echo "vanilla assembly"; fi)" "$rc_v"
+[ "$rc_v" -eq 0 ] || { grep '^error: ' "$OUT/assembly.log" 2>/dev/null | tail -n 1 | sed 's/^/  /' | tee -a "$SUM"; }   # which file, and whether the contigs are complete
+[ "$rc_v" -eq 0 ] || grep -a -m1 '^\[memory\] WARNING' "$OUT/assembly.log" 2>/dev/null | sed 's/^/  /' | tee -a "$SUM"   # the likeliest reason, if the engine foretold it
+if [ -n "$GCBIAS" ] && { [ "$META" -eq 0 ] || [ "$GCAPPLIED" -eq 1 ]; }; then
+    if [ "$GCFAILED" -eq 1 ]; then
+        pf WARN "GC bias" "${GCBIAS}x, but the GC-robust re-assembly failed (log: attempt1_gc_default.failed.log); this result is the first, default-profile assembly"
+    elif [ "$GCRETRIED" -eq 1 ]; then
+        pf OK "GC bias" "${GCBIAS}x more depth at the GC-rich tail than at the median GC: assembled again with the GC-robust profile (first attempt in attempt1_gc_default/)"
+    elif [ "$GCAPPLIED" -eq 1 ]; then
+        pf OK "GC bias" "${GCBIAS}x (GC-robust profile on, --gc-robust on)"
+    elif awk -v b="$GCBIAS" -v m="$GC_BIAS_MIN" 'BEGIN { exit !(b >= m) }'; then
+        pf WARN "GC bias" "${GCBIAS}x more depth at the GC-rich tail than at the median GC: unique GC-rich sequence looks repetitive and contigs break there; rerun with --gc-robust on"
+    else
+        pf OK "GC bias" "${GCBIAS}x: no GC coverage bias to correct"
+    fi
+fi
+[ "$THINFAILED" -eq 1 ] && pf WARN "thin data" "the short-k-ladder retry failed (log: attempt1_default_k.failed.log); this result is the first assembly"
+[ "$RETRIED" -eq 1 ] && pf WARN "thin data" "the default k ladder assembled almost nothing; this result uses k = 21,33,55 (the first attempt is in attempt1_default_k/). Expect a fragmented assembly: sequence more deeply if you can"
+if [ "$META" -eq 1 ]; then :
+elif [ -n "$detected" ] && [ -z "$ORG" ]; then
+    say "  hint     the reads look like $detected, which has an organism model. To use it (your choice): tesseract models download $detected, then rerun with --organism $detected" | tee -a "$SUM"
+elif [ -n "$detected" ] && [ -n "$ORG" ] && [ "$detected" != "$ORG" ]; then
+    pf WARN "organism" "--organism $ORG was given but the reads look like $detected"
+fi
+say "" | tee -a "$SUM"
+say "postflight: $fails failed, $warns warnings (details above; this text is in $SUM)" | tee -a "$SUM"
+[ "${PIPESTATUS[1]}" -eq 0 ] || { say "error: $SUM could not be written" >&2; exit 1; }
+[ "$fails" -eq 0 ] || [ "$KEEPGOING" -eq 1 ] && exit 0 || exit 1

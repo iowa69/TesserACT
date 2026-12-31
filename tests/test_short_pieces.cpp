@@ -43,6 +43,18 @@ int main() {
     for (int i = 0; i < 60; ++i) many.push_back(i % 3 ? dna(g, 130 + g() % 100) : contig.substr(g() % 4500, 150));
     const auto pick = missing(records, many, none);
     check(pick.size() == 40, "forty new ones among sixty");
+    // records of one molecule: written behind the contigs, in small letters, when no record shows them
+    {
+        ts::shortpieces::Lone lone;
+        check(!lone.holds(fresh), "nothing taken, nothing held");
+        lone.add(fresh, 1.5);
+        lone.add(contig.substr(300, 250), 1);          // a contig shows it already
+        lone.add("", 1);
+        check(lone.text.size() == 2 && lone.depth.size() == 2 && lone.depth[0] == 1.5, "an empty record is no piece");
+        check(lone.holds(fresh) && !lone.holds(fresh2), "a piece is known by its text");
+        check(missing(records, lone.text, none) == std::vector<size_t>{0}, "what a contig shows is not written again");
+        check(ts::shortpieces::small("ACGTNacgt") == "acgtNacgt", "one molecule shows it: small letters, and N stays N");
+    }
     std::printf("test_short_pieces: %d/%d checks failed\n", failed, checks);
     return failed ? 1 : 0;
 }

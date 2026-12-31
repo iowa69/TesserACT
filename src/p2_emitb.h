@@ -24,6 +24,7 @@
 #pragma once
 
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -86,6 +87,8 @@ struct EmitBRecords {
     std::vector<Library> libraries;                     // the run's libraries, as loaded into `reads`
     std::vector<std::string> stretches;                 // sequence up to former tips that a join made interior ...
     std::vector<size_t>* stretchTips = nullptr;         // ... and their unsupported tips by the raw reads (with the ends audit)
+    bool tipsOnly = false;                              // the reads are asked for the tips alone: no file is written
+    std::function<void(double, const char*)> room;      // --meta: called with the bytes that a part will take, before it takes them; may be empty
 };
 
 // The input read files in library order, and for each one its (base, stride) in the read store's

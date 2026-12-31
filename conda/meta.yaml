@@ -1,8 +1,8 @@
 {% set name = "tesseract-assembler" %}
-{% set version = "1.9.2" %}
-{# sha256 of the v1.9.2 tag's tarball (same as GitHub's archive), computed as: #}
-{# git archive --prefix=TesserACT-1.9.2/ v1.9.2 | gzip -n | sha256sum #}
-{# Recipe of the stable version 1.9.2. #}
+{% set version = "1.9.3a0" %}
+{# The sha256 below is still that of the v1.9.2 tarball. The one of v1.9.3a0 is pinned in a follow-up commit, after the tag: #}
+{# git archive --prefix=TesserACT-1.9.3a0/ v1.9.3a0 | gzip -n | sha256sum #}
+{# Alpha: there is no conda package for 1.9.3a0; the recipe is kept consistent for the check. #}
 {% set sha256 = "d970924e91d94934682ce641518c554ce9aad3e4878f9b43f0f01123a9c56680" %}
 
 package:
@@ -51,6 +51,8 @@ test:
     - tesseract --version
     - tesseract --help
     - tesseract models --help
+    - metatesseract --version
+    - metatesseract --help
     # The flag checks live in run_test.sh, against help text captured to a file.
     #
     # They were `tesseract-asm --help | grep -q -- --flag` and that is a race: grep -q exits on
@@ -76,6 +78,7 @@ about:
     `tesseract -1 R1.fq.gz -2 R2.fq.gz -o OUTDIR`. It checks the reads before assembling,
     builds de Bruijn graphs over a ladder of k-mer sizes, resolves repeats with read pairs,
     writes verified circular replicons, and checks every output, with a plain-language summary.
+    A metagenome has a program of its own, `metatesseract`, with the same options.
     Optional organism models (tesseract models download; --organism NAME) lay the chromosome
     out from the conserved gene order of closed genomes of the same species.
   doc_url: https://github.com/iowa69/TesserACT#readme

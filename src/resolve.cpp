@@ -1,4 +1,7 @@
 #include "resolve.h"
+#include "program.h"
+#include "util.h"
+#include "worker_pool.h"
 #include "deep_norm.h"
 #include "flow_cert.h"
 #include "defaults.h"
@@ -17,6 +20,7 @@
 #include "v18_flags.h"
 
 #include "organism.h"   // forEachMarkerKmer, for the plasmid vouch below
+#include "rule_count.h"
 #include "steady_sort.h"
 
 #include <algorithm>
@@ -70,8 +74,7 @@ constexpr double kRepeatMultiplier = 1.6;
 // match at D >= 0 had L <= 3 (one L=45 row is a misplaced join).
 constexpr size_t kMinFlankOverlap = 4;
 // fix 20: a join whose flanks the estimate says overlap, but which share no verified
-// overlap, has no measurable length. It is written as this many Ns (AGP type U length).
-constexpr int kUnknownGapN = 100;
+// overlap, has no measurable length. It is written as kUnknownGapN Ns (gap_note.h).
 // fix 3: bases of flank context on each side of an N-run that identify a gap record when
 // restoreGapFlanks() runs after gap filling (both flanks are at least k+1 >= 32 bases).
 constexpr size_t kGapFlankContext = 32;
@@ -191,12 +194,9 @@ constexpr size_t kAnchorCoreMaxLen = 1000;
 constexpr int kMaxProbes = 12;        // k-mer lookups per read before deciding
 constexpr int kMinVotes = 2;
 constexpr int kAnchorK = 31;
-constexpr uint64_t kAmbiguous = UINT64_MAX;
 
-inline uint64_t packIndex(uint32_t unitig, uint32_t pos, int strand) {
-    return (static_cast<uint64_t>(unitig) << 33) | (static_cast<uint64_t>(pos) << 1) |
-           static_cast<uint64_t>(strand & 1);
-}
+// A place of UniqueWords. The strand flag records whether the unitig's forward k-mer is the canonical one, so a read hit
+// can be resolved to an orientation.
 inline uint32_t idxUnitig(uint64_t v) { return static_cast<uint32_t>(v >> 33); }
 inline uint32_t idxPos(uint64_t v) { return static_cast<uint32_t>((v >> 1) & 0xFFFFFFFFULL); }
 inline int idxStrand(uint64_t v) { return static_cast<int>(v & 1); }
@@ -546,7 +546,7 @@ void PairedResolver::fitGcAwareRepeatThresholds() {
         std::snprintf(buf, sizeof buf, "%s%d:%.2f", curve.empty() ? "" : ",", b, f[b]);
         curve += buf;
     }
-    std::fprintf(stderr,
+    util::sayAndKeep(
         "[gc-repeat] enabled=%d model=windowed applied=%d gc_bias=%.2f gc_p50=%d gc_p95=%d spread=%.2f "
         "windows=%zu freed=%zu freed_bp=%zu added=%zu added_bp=%zu curve=%s\n", enabled ? 1 : 0,
         apply ? 1 : 0, gcBias, p50, p95, spread, wins.size(), freed, freedBp, added, addedBp,
@@ -568,37 +568,7 @@ void PairedResolver::fitGcAwareRepeatThresholds() {
     }
 }
 
-void PairedResolver::buildIndex() {
-    size_t totalKmers = 0;
-    for (const Unitig& u : g_.nodes) {
-        if (!u.deleted && u.seq.size() >= static_cast<size_t>(kMap_)) {
-            totalKmers += u.seq.size() - static_cast<size_t>(kMap_) + 1;
-        }
-    }
-    index_.reserve(totalKmers * 2);
-
-    for (uint32_t i = 0; i < g_.nodes.size(); ++i) {
-        const Unitig& u = g_.nodes[i];
-        if (u.deleted || u.seq.size() < static_cast<size_t>(kMap_)) continue;
-        Kmer fwd = 0, rc = 0;
-        int valid = 0;
-        for (uint32_t p = 0; p < u.seq.size(); ++p) {
-            int c = baseCode(u.seq[p]);
-            if (c < 0) { valid = 0; continue; }
-            fwd = pushBack(fwd, c, kMap_);
-            rc = pushFrontRc(rc, c, kMap_);
-            if (++valid < kMap_) continue;
-            const uint32_t start = p + 1 - static_cast<uint32_t>(kMap_);
-            const Kmer canon = fwd < rc ? fwd : rc;
-            // strand flag records whether the unitig's forward k-mer is the
-            // canonical one, so a read hit can be resolved to an orientation.
-            const int strand = (fwd == canon) ? 0 : 1;
-            auto it = index_.find(canon);
-            if (it == index_.end()) index_.emplace(canon, packIndex(i, start, strand));
-            else it->second = kAmbiguous;   // occurs elsewhere; cannot locate a read
-        }
-    }
-}
+void PairedResolver::buildIndex() { index_ = UniqueWords(g_, kMap_, threads_); }
 
 Anchor PairedResolver::anchorRead(size_t read) const {
     Anchor best;
@@ -616,23 +586,23 @@ Anchor PairedResolver::anchorRead(size_t read) const {
     // every k-mer overlapping it; one error must not veto the whole anchor.
     for (int t = 0; t < probes; ++t) {
         const int rp = probes == 1 ? 0 : span * t / (probes - 1);
-        Kmer fwd = 0, rcv = 0;
+        uint64_t fwd = 0, rcv = 0;
         bool ok = true;
         for (int j = 0; j < kMap_; ++j) {
             int c = reads_.baseAt(read, static_cast<uint32_t>(rp + j));
             if (c < 0) { ok = false; break; }
-            fwd = pushBack(fwd, c, kMap_);
-            rcv = pushFrontRc(rcv, c, kMap_);
+            fwd = (fwd << 2) | static_cast<uint64_t>(c);
+            rcv |= static_cast<uint64_t>(3 - c) << (2 * j);
         }
         if (!ok) continue;
 
-        const Kmer canon = fwd < rcv ? fwd : rcv;
-        auto it = index_.find(canon);
-        if (it == index_.end() || it->second == kAmbiguous) continue;
+        const uint64_t canon = std::min(fwd, rcv);
+        const uint64_t place = index_.find(canon);
+        if (place == UniqueWords::kNone) continue;   // nowhere, or at several places: cannot locate a read
 
-        const uint32_t u = idxUnitig(it->second);
-        const int up = static_cast<int>(idxPos(it->second));
-        const int sflag = idxStrand(it->second);
+        const uint32_t u = idxUnitig(place);
+        const int up = static_cast<int>(idxPos(place));
+        const int sflag = idxStrand(place);
         const int rflag = (fwd == canon) ? 0 : 1;
         const int orient = rflag ^ sflag;
 
@@ -708,11 +678,10 @@ void PairedResolver::buildSupport() {
         }
         // Reuse the actual ambiguity-aware anchoring index. Nominal low depth
         // alone does not imply a mappable training opportunity.
-        for (const auto& entry : index_) {
-            if (entry.second == kAmbiguous) continue;
-            const uint32_t u = idxUnitig(entry.second), pos = idxPos(entry.second);
+        index_.eachPlace([&](uint64_t place) {
+            const uint32_t u = idxUnitig(place), pos = idxPos(place);
             if (pos < uniqueStarts[u].size()) uniqueStarts[u][pos] = 1;
-        }
+        });
         for (size_t u = 0; u < g_.nodes.size(); ++u) {
             routeIntervals[u] = detail::uniqueSeedIntervals(uniqueStarts[u], size_t(kMap_));
             if (!routeIntervals[u].empty()) ++routeTrainingNodes;
@@ -734,7 +703,8 @@ void PairedResolver::buildSupport() {
     // R2 (TESSERACT_LOOP_RIVAL, TESSERACT_CHAIN_RIVAL; src/rival_cert.h): the same-unitig
     // forward/reverse fragments are kept (start and apparent length), not only their length.
     // Nothing the release decides reads them.
-    const bool keepSame = env::integer("TESSERACT_LOOP_RIVAL", 1) != 0 || env::integer("TESSERACT_CHAIN_RIVAL", 0) != 0;
+    const bool keepSame = env::integer("TESSERACT_LOOP_RIVAL", 0) != 0 || env::integer("TESSERACT_CHAIN_RIVAL", 0) != 0;
+    ownLoop_ = keepSame && env::on("TESSERACT_OWN_LOOP", false);
     // The deep pass needs only how many there are.
     const bool countSame = env::integer("TESSERACT_DEEP_PASS", 0) != 0;
     std::vector<std::atomic<uint32_t>> sameCount(countSame ? g_.nodes.size() : 0);
@@ -750,16 +720,10 @@ void PairedResolver::buildSupport() {
 
         for (size_t p = static_cast<size_t>(tid); p < pairs; p += static_cast<size_t>(threads_)) {
             const size_t i1 = p * 2, i2 = p * 2 + 1;
-            const Anchor a1 = anchorRead(i1);
-            if (keepAnchors) readAnchors_[i1] = a1;
-            if (!a1.mapped()) {
-                if (keepAnchors) readAnchors_[i2] = anchorRead(i2);
-                continue;
-            }
-            const Anchor a2 = anchorRead(i2);
-            if (keepAnchors) readAnchors_[i2] = a2;
-            if (!a2.mapped()) continue;
-            localMapped += 2;
+            const Anchor a1 = anchorRead(i1), a2 = anchorRead(i2);
+            if (keepAnchors) { readAnchors_[i1] = a1; readAnchors_[i2] = a2; }
+            localMapped += static_cast<size_t>(a1.mapped()) + static_cast<size_t>(a2.mapped());   // reads, not pairs: a mate without a place takes nothing from the other
+            if (!a1.mapped() || !a2.mapped()) continue;
 
             const int len1 = static_cast<int>(reads_.length(i1));
             const int len2 = static_cast<int>(reads_.length(i2));
@@ -843,7 +807,7 @@ void PairedResolver::buildSupport() {
         }
     };
 
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 0; t < threads_; ++t) pool.emplace_back(worker, t);
     for (auto& th : pool) th.join();
 
@@ -975,6 +939,17 @@ void PairedResolver::buildSupport() {
 
 
 double PairedResolver::scoreCandidate(uint64_t from, uint64_t terminal, int interLen) const {
+    // A pair from one copy of a unitig to the next lies on one unitig and is not in the support table.
+    if (ownLoop_ && from == terminal && insert_.usable && sameFrags_.size() == g_.nodes.size()) {
+        const uint32_t u = unitigOf(from);
+        const int wraps = rival::wrapCount(sameFrags_[u], static_cast<int>(g_.nodes[u].seq.size()) - (k_ - 1) + interLen, insert_.minPlausible, insert_.maxPlausible);
+        if (wraps && ownLoopStray_ && ownLoopStray_(u, interLen)) return 0;
+        if (wraps) {
+            const std::lock_guard<std::mutex> hold(ownLoopLock_);
+            if (ownLoopHeard_.insert(u).second) fired::add(fired::OwnLoop, 1, "unitig=" + std::to_string(u) + " length=" + std::to_string(g_.nodes[u].seq.size()) + " pairs_as_votes=" + std::to_string(wraps));
+        }
+        return wraps;
+    }
     auto it = support_.find(from);
     if (it == support_.end()) return 0;
     auto jt = it->second.find(terminal);
@@ -1387,16 +1362,29 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     // F4b: single-read counts of each step (oriented node -> oriented successor) over every exact
     // thread route; F4b's evidence for a loop-back against the exit that leaves it.
     std::map<std::pair<uint64_t, uint64_t>, size_t> stepReads;
-    auto collectThreads = [&]() {   // the deep pass calls it again, with its own anchors
+    const auto ownRoute = [&](const ReadThreadRoute& r) { return ownLoop_ && r.oriented.front() == r.oriented.back(); };
+    const auto betweenEnds = [&](const ReadThreadPath& p) {
+        int len = 0;
+        for (size_t q = 1; q + 1 < p.size(); ++q) len += static_cast<int>(g_.nodes[unitigOf(p[q])].seq.size()) - (k_ - 1);
+        return len;
+    };
+    auto collectThreads = [&](bool sameReads = false) {   // the deep pass calls it again, with its own anchors; sameReads: the routes are known, some may be strays
         threadPorts.clear();
         stepReads.clear();
         threadPairedExcluded = threadFreshFragments = 0;
         std::vector<uint8_t> eligible(n, 0);
         for (uint32_t u = 0; u < n; ++u) eligible[u] = anchorable(u);
-        threadEvidence = collectReadThreadEvidence(g_, reads_, eligible);
+        ReadThreadLimits threadLimits;
+        threadLimits.ownCopy = ownLoop_;
+        if (!sameReads) threadEvidence = collectReadThreadEvidence(g_, reads_, eligible, threadLimits, threads_, index_.empty() ? nullptr : &index_);
         freshThreadSupport.assign(threadEvidence.routes.size(), 0);
         for (size_t i = 0; i < threadEvidence.routes.size(); ++i) {
             const auto& route = threadEvidence.routes[i];
+            if (ownRoute(route)) {
+                const uint32_t u = unitigOf(route.oriented.front());
+                if (ownLoopStray_ && ownLoopStray_(u, betweenEnds(route.oriented))) continue;
+                if (ownLoopStray_) fired::add(fired::OwnLoop, 1, "unitig=" + std::to_string(u) + " reads_to_its_own_copy=" + std::to_string(route.fragments.size()));
+            }
             for (size_t fragment : route.fragments) {
                 bool alreadyPaired = false;
                 if (!libGuardFired_ && fragment < reads_.pairCount()) {
@@ -1421,6 +1409,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                     stepReads[{b ^ 1, a ^ 1}] += route.fragments.size();
                 }
         }
+        if (sameReads) return;
         const auto& stats = threadEvidence.stats;
         std::fprintf(stderr,
             "[readthread] reads=%zu acceptedReads=%zu molecules=%zu fresh=%zu pairedExcluded=%zu "
@@ -1525,6 +1514,14 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                      tandemParams.alpha, tandemParams.maxCertified, tandem::kFlank, tandemSeconds);
     }
     const bool tandemDecide = tandemMode == 1;
+    // A repeat whose own loop is in the graph stands in the genome at least twice, whatever its depth says. Joined as a unique unitig it is
+    // written once and a period is lost: it is looked through, and the loop guard and the certificate decide.
+    if (ownLoop_ && tandemDecide)
+        for (const tandem::LocusResult& lr : tandemTable.loci) {
+            char& through = lookthrough[unitigOf(lr.locus.R)];
+            if (!through) fired::add(fired::OwnLoop, 1, "repeat=" + std::to_string(unitigOf(lr.locus.R)) + " length=" + std::to_string(g_.nodes[unitigOf(lr.locus.R)].seq.size()) + " looked_through=1");
+            through = 1;
+        }
 
     auto flip = [](uint64_t oid) { return orientedId(unitigOf(oid), 1 - orientOf(oid)); };
     auto addedLen = [&](uint64_t oid) { return g_.nodes[unitigOf(oid)].seq.size() - ov; };
@@ -2070,14 +2067,14 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     long long dbgWeakJoin = 0, dbgWeakThread = 0, dbgFbmKept = 0, dbgFbmRefused = 0;
     long long dbgJtExt = 0, dbgFbTraced = 0, dbgFbTracedRefused = 0;   // JOIN_TRACE extensions
 
-    // ---- R2 (TESSERACT_LOOP_RIVAL default 1, TESSERACT_CHAIN_RIVAL default 0; src/rival_cert.h) -----------
+    // ---- R2 (TESSERACT_LOOP_RIVAL, TESSERACT_CHAIN_RIVAL; default 0; src/rival_cert.h) -----------
     // 1 = decide, 2 = audit only (every trigger is counted, decided and logged; no score changes).
     // A near-tied rival that is the nominating end's own unitig by a direct loop (LR), or an
     // interior member of the pick's partner chain at the distance that chain predicts (CR), is
     // scored with pairs the pick's own route explains. Each rule measures the one observation
     // its rival would additionally need and takes the rival out of the tie only at a posterior
     // of 1 - alpha; otherwise the tie ratio decides as in the release.
-    const int loopMode = static_cast<int>(env::integer("TESSERACT_LOOP_RIVAL", 1));
+    const int loopMode = static_cast<int>(env::integer("TESSERACT_LOOP_RIVAL", 0));
     const int chainMode = static_cast<int>(env::integer("TESSERACT_CHAIN_RIVAL", 0));
     std::vector<uint8_t> rivalSingleCopy;   // the control unitigs: anchorable and within 0.5-1.5 of theta (F1's flank test)
     double rivalSingleBp = 0;               // their total length
@@ -2218,6 +2215,71 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         loopIndex.emplace(key, static_cast<int>(loopRows.size()) - 1);
         return static_cast<int>(loopRows.size()) - 1;
     };
+
+    // OL (TESSERACT_OWN_LOOP; rival_cert.h). What leads from a unitig to its own next copy is heard unless no copy is there.
+    std::map<std::pair<uint32_t, int>, bool> ownCopies;
+    double strayShare = 0, depthShape = 0;                    // of the molecules that thread out of single-copy unitigs, those that go another way than most
+    const struct Forget { std::function<bool(uint32_t, int)>& f; ~Forget() { f = nullptr; } } forget{ownLoopStray_};
+    if (ownLoop_ && rivalReady) {
+        std::vector<double> depths;
+        for (uint32_t u = 0; u < n; ++u) if (anchorable(u) && repeatThresholdOf(u) > 0) depths.push_back(g_.nodes[u].coverage * kRepeatMultiplier / repeatThresholdOf(u));
+        depthShape = rival::relativeShape(depths);
+        double all = 0, other = 0;
+        for (const auto& port : threadPorts) {
+            if (!rivalSingleCopy[unitigOf(port.first)] ||      // nor where a way leads back: that is the question
+                std::any_of(port.second.begin(), port.second.end(), [&](const auto& e) { return ownRoute(threadEvidence.routes[e.first]); })) continue;
+            std::vector<ReadThreadPath> ways;
+            size_t most = 0;
+            for (const auto& e : port.second) {
+                ways.push_back(e.second ? reverseReadThreadPath(threadEvidence.routes[e.first].oriented) : threadEvidence.routes[e.first].oriented);
+                if (threadEvidence.routes[e.first].fragments.size() > threadEvidence.routes[port.second[most].first].fragments.size()) most = ways.size() - 1;
+            }
+            for (size_t i = 0; i < ways.size(); ++i) {        // a way that only ends sooner is the same one
+                const double m = static_cast<double>(threadEvidence.routes[port.second[i].first].fragments.size());
+                all += m;
+                if (!std::equal(ways[i].begin(), ways[i].begin() + static_cast<long>(std::min(ways[i].size(), ways[most].size())), ways[most].begin())) other += m;
+            }
+        }
+        strayShare = (other + 0.5) / (all + 1);
+        ownLoopStray_ = [&](uint32_t U, int interLen) {
+            const std::lock_guard<std::mutex> hold(ownLoopLock_);
+            const auto known = ownCopies.find({U, interLen});
+            if (known != ownCopies.end()) return known->second;
+            const int lenU = static_cast<int>(g_.nodes[U].seq.size()), period = lenU - (k_ - 1) + interLen, lo = insert_.minPlausible, hi = insert_.maxPlausible;
+            rival::OwnCopyEvidence e;
+            double leave = 0;                                 // molecules that thread out of U, to anywhere
+            for (const auto& r : threadEvidence.routes) {
+                const bool own = ownRoute(r) && unitigOf(r.oriented.front()) == U;
+                if (own && betweenEnds(r.oriented) == interLen) e.reads.seen += static_cast<double>(r.fragments.size());
+                if (unitigOf(r.oriented.front()) == U || unitigOf(r.oriented.back()) == U) leave += static_cast<double>(r.fragments.size());
+            }
+            std::vector<double> wraps, threads;
+            for (const auto& slot : tandem::controlSlots(g_, rivalSingleCopy, static_cast<size_t>(period) + static_cast<size_t>(lenU), rival::kControlSlots)) {
+                const auto& f = sameFrags_[slot.first];
+                const int y = static_cast<int>(slot.second);
+                wraps.push_back(rival::virtualWrapCount(f, y, lenU, period, lo, hi) / rivalNorm(slot.first));
+                threads.push_back(rival::virtualThreadCount(f, y, lenU, k_ - 1, period, std::min(31, k_), lo, hi) / rivalNorm(slot.first));
+            }
+            rival::controlMoments(wraps, e.pairs.lambda, e.pairs.shape);
+            rival::controlMoments(threads, e.reads.lambda, e.reads.shape);
+            e.controls = static_cast<int>(wraps.size());
+            e.pairs.seen = rival::insideWrapCount(sameFrags_[U], lenU, period, lo, hi);
+            e.pairs.lambda *= anchorExposure(U);
+            double noise = 0;
+            for (uint32_t u = 0; u < n; ++u) if (rivalSingleCopy[u]) noise += rival::wrapNoiseCount(sameFrags_[u], lenU, period, lo, hi);
+            e.pairs.nu = (noise + 0.5) * static_cast<double>(lenU) / rivalSingleBp;
+            e.reads.nu = strayShare * leave;
+            e.depth = g_.nodes[U].coverage * kRepeatMultiplier / repeatThresholdOf(U);
+            e.depthShape = depthShape;
+            e.rate = rivalNorm(U);
+            const rival::OwnCopyVerdict v = rival::decideOwnCopy(e);
+            std::fprintf(stderr, "[own-copy] unitig=%u length=%d period=%d depth=%.2f/%.2f shape=%.2f pairs=%.0f expected=%.2f/%.2f strays=%.3g reads=%.0f expected=%.2f/%.2f strays=%.3g leave=%.0f share=%.3g controls=%d "
+                         "none=%.4f verdict=%s\n", U, lenU, period, e.depth, e.rate, e.depthShape, e.pairs.seen, e.pairs.lambda, e.pairs.shape, e.pairs.nu, e.reads.seen, e.reads.lambda, e.reads.shape, e.reads.nu,
+                         leave, strayShare, e.controls, v.posterior, v.none ? "strays" : "heard");
+            return ownCopies[{U, interLen}] = v.none;
+        };
+        collectThreads(true);
+    }
 
     // CR. One row per (nominating end, pick, rival, the two route distances, the arm): two routes
     // of equal length to the same terminal have arms of their own, and each needs its own verdict;
@@ -4861,11 +4923,12 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         joint.mode = jointMode;
         joint.word = kMap_;
         joint.lookup = [&](const Kmer& canon, uint32_t& u, uint32_t& pos, int& strand) {
-            const auto it = index_.find(canon);
-            if (it == index_.end() || it->second == kAmbiguous) return false;
-            u = idxUnitig(it->second); pos = idxPos(it->second); strand = idxStrand(it->second);
+            const uint64_t place = index_.find(canon.w[0]);   // kMap_ <= 31: one word holds it
+            if (place == UniqueWords::kNone) return false;
+            u = idxUnitig(place); pos = idxPos(place); strand = idxStrand(place);
             return true;
         };
+        joint.ahead = [&](const Kmer& canon, int stage) { index_.ahead(canon.w[0], stage); };
         joint.anchor.assign(n, 0);
         joint.seed.assign(n, 0);
         for (uint32_t u = 0; u < n; ++u) {
@@ -4874,8 +4937,46 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                               g_.nodes[u].coverage < rjoint::kAnchorDepth / kRepeatMultiplier * repeatThresholdOf(u);
         }
         joint.fixed = settledPorts;
+        // Nor does the joint table count a pair from a unitig to its own next copy. Where such pairs over a direct loop reach the bar, the unitig
+        // stands more than once and is not joined as if it stood once.
+        if (ownLoop_ && insert_.usable && sameFrags_.size() == n)
+            for (uint32_t u = 0; u < n; ++u) {
+                if (!joint.anchor[u]) continue;
+                int wraps = 0;
+                for (const Link& x : g_.exits(u, 0)) {
+                    const uint64_t X = orientedId(x.to, UnitigGraph::enterOrient(x));
+                    for (const Link& b : g_.exits(x.to, orientOf(X)))
+                        if (x.to != u && b.to == u && UnitigGraph::enterOrient(b) == 0) {
+                            const int w = rival::wrapCount(sameFrags_[u], static_cast<int>(addedLen(orientedId(u, 0)) + addedLen(X)),
+                                                           insert_.minPlausible, insert_.maxPlausible);
+                            if (w >= linkBarGlobal && !(ownLoopStray_ && ownLoopStray_(u, static_cast<int>(addedLen(X))))) wraps = std::max(wraps, w);
+                        }
+                }
+                if (wraps >= linkBarGlobal) { fired::add(fired::OwnLoop, 1, "unitig=" + std::to_string(u) + " length=" + std::to_string(g_.nodes[u].seq.size()) + " pairs_to_its_own_copy=" + std::to_string(wraps)); joint.fixed.push_back(rjoint::port(u, 0)); joint.fixed.push_back(rjoint::port(u, 1)); }
+            }
         for (const rjoint::Port p : rjoint::run(joint, chains)) jointOpen.insert(p);
         if (jointMode == 1) reindex();
+    }
+
+    // TESSERACT_ARM_DENIED (arm_denied.h): the joins over a shared piece that the arm's own fragments deny. Here every chain is finished, and nothing is scaffolded yet: an end that
+    // is freed looks for its own partner there.
+    armdenied::Bars armBars;
+    if constexpr (kMeta) if (armDenied_ != 0 && insert_.usable && !libGuardFired_) {
+        armdenied::Setting how;
+        how.act = armDenied_ == 2;
+        how.trace = joinTrace_;
+        how.threads = threads_;
+        how.reach = static_cast<size_t>(std::max(0, insert_.maxPlausible));
+        how.prefix = defaults::commonPrefix();
+        const double length = reads_.size() > 0 ? static_cast<double>(reads_.totalBases()) / static_cast<double>(reads_.size()) : 0;
+        how.perDepth = length / std::max(1.0, length - k_ + 1);
+        const armdenied::Stats said = armdenied::run(g_, chains, how, armFragments_, armBars, [&](double bytes) {
+            const long long free = util::freeMemoryBytes();
+            return free <= 0 || bytes + armReading_ < static_cast<double>(free);
+        });
+        armdenied::logStats(said, how.act);
+        if (!said.room) util::leftOut("the joins that an arm's own fragments deny", "not enough memory");
+        if (how.act) reindex();
     }
 
     // ---- scaffolding -----------------------------------------------------
@@ -5328,7 +5429,21 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 rec.left = seq.substr(flankNStart - lc, lc);
                 rec.nWritten = flankJoin;
                 rec.nOpen = nN;
+                stats_.gapBases += static_cast<size_t>(nN);   // what the scaffold keeps, not the Ns written below for the filler
                 rec.restore = piece.substr(from, ov - from);
+                GapNote& note = rec.note;
+                note.kind = trim ? GapNote::Length::Overlap : dEst >= 1 ? GapNote::Length::Estimated : GapNote::Length::Unknown;
+                note.measured = true;
+                note.estimate = static_cast<int>(dEst);
+                note.spread = joinSigma[flankPort];
+                if (!trim) {
+                    // As for an overlap above: 3 standard errors, and slack for the short bias of the estimate.
+                    const double slack = 3.0 * note.spread + 20.0;
+                    const RepeatBetween r = repeatBetween(g_, curPath.oriented[curPath.oriented.size() - 2], oid,
+                                                          static_cast<double>(dEst) - slack, static_cast<double>(dEst) + slack);
+                    note.repeat = r.unitig;
+                    note.copies = r.copies;
+                }
                 gapFlank_.push_back(std::move(rec));   // `right` is filled once the chain is rendered
                 // The release layout: the Ns already written stand for this piece's first k-1.
                 seq += piece.substr(ov);
@@ -5631,8 +5746,15 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
         size_t added = 0;
         uint64_t cur = tail;
         std::vector<uint64_t> visited{tail};
+        // What the arm's own fragments deny (arm_denied.h) is not absorbed either. `came`: what stands before `cur`, if no gap lies between them.
+        uint64_t came = UINT64_MAX;
+        if (const size_t size = curPath.oriented.size(); !armBars.at.empty() && size > 1) {
+            if (!head && curPath.gaps[size - 1] == 0) came = curPath.oriented[size - 2];
+            if (head && curPath.gaps[1] == 0) came = flip(curPath.oriented[1]);
+        }
         for (int step = 0; step < 8; ++step) {
             const auto& exits = g_.exits(unitigOf(cur), orientOf(cur));
+            if (!armBars.at.empty() && ((came != UINT64_MAX && armBars.beyond(came, cur)) || (exits.size() == 1 && armBars.into(cur, orientedId(exits[0].to, UnitigGraph::enterOrient(exits[0])))))) break;
             std::vector<uint64_t> next;
             bool bubble = false;
             if (exits.size() == 1) {
@@ -5746,6 +5868,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 curPath.oriented.push_back(nxt);
                 curPath.gaps.push_back(0);
                 visited.push_back(nxt);
+                came = cur;
                 cur = nxt;
             }
             if (!completePrefixBubbles && g_.exits(unitigOf(cur), orientOf(cur)).size() != 1) break;
@@ -5819,7 +5942,7 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
                 flankNStart = seq.size();
             }
             seq.append(static_cast<size_t>(joinGap[outPort]), 'N');
-            stats_.gapBases += static_cast<size_t>(joinGap[outPort]);
+            if (!fixGapFlank) stats_.gapBases += static_cast<size_t>(joinGap[outPort]);   // else counted where the flank is recorded
             ++stats_.scaffoldJoins;
             pendingGap = joinGap[outPort];
             cur = nextC;
@@ -5968,7 +6091,46 @@ void PairedResolver::resolve(std::vector<std::string>& contigs, std::vector<doub
     }
 }
 
-void restoreGapFlanks(std::vector<std::string>& seqs, const std::vector<GapFlankRecord>& records) {
+RepeatBetween repeatBetween(const UnitigGraph& g, uint64_t from, uint64_t to, double least, double most) {
+    const auto unitig = [&](uint64_t o) -> const Unitig& { return g.nodes[static_cast<size_t>(o >> 1)]; };
+    const long ov = g.k() - 1;
+    // Letters between the end of `from` and the start of an oriented unitig; the unitig before it on the way.
+    std::map<uint64_t, std::pair<long, uint64_t>> reached;
+    std::set<std::pair<long, uint64_t>> next;
+    RepeatBetween found;
+    const auto leave = [&](uint64_t o, long at) {
+        for (const Link& l : unitig(o).ends[(o & 1) ? 0 : 1]) {
+            const uint64_t t = (static_cast<uint64_t>(l.to) << 1) | (l.toEnd ? 1u : 0u);
+            if (unitig(t).deleted || static_cast<double>(at) > most) continue;
+            const auto had = reached.find(t);
+            if (had != reached.end() && had->second.first <= at) continue;
+            if (had != reached.end()) next.erase({had->second.first, t});
+            reached[t] = {at, o};
+            next.insert({at, t});
+        }
+    };
+    leave(from, -ov);
+    while (!next.empty()) {
+        const auto [at, o] = *next.begin();
+        next.erase(next.begin());
+        if (o == to) break;                                   // the nearest first: this is the shortest way
+        leave(o, at + static_cast<long>(unitig(o).seq.size()) - ov);
+    }
+    const auto there = reached.find(to);
+    if (there == reached.end() || static_cast<double>(there->second.first) < least) return found;
+    const double beside = (unitig(from).coverage + unitig(to).coverage) / 2;
+    size_t longest = 0;
+    for (uint64_t o = there->second.second; o != from; o = reached.at(o).second) {
+        const Unitig& u = unitig(o);
+        if (u.degree(0) < 2 || u.degree(1) < 2 || beside <= 0 || std::lround(u.coverage / beside) < 2 || u.seq.size() <= longest) continue;
+        longest = u.seq.size();
+        found.unitig = static_cast<int>(o >> 1);
+        found.copies = u.coverage / beside;
+    }
+    return found;
+}
+
+void restoreGapFlanks(std::vector<std::string>& seqs, const std::vector<GapFlankRecord>& records, std::vector<GapNotes>* notes) {
     // Key: left|right|nWritten in the resolver's orientation (forward) and the reverse
     // complement of the whole gap (reverse). A key two records share is ambiguous and
     // restores nothing.
@@ -5989,7 +6151,9 @@ void restoreGapFlanks(std::vector<std::string>& seqs, const std::vector<GapFlank
     size_t runs = 0, restored = 0, ambiguous = 0, bases = 0;
     long long nDelta = 0;
     std::vector<char> used(records.size(), 0);
-    for (std::string& s : seqs) {
+    if (notes) notes->assign(seqs.size(), GapNotes());
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        std::string& s = seqs[i];
         if (s.find('N') == std::string::npos) continue;
         std::string out;
         out.reserve(s.size() + 256);
@@ -6000,6 +6164,9 @@ void restoreGapFlanks(std::vector<std::string>& seqs, const std::vector<GapFlank
             while (e < s.size() && s[e] == 'N') ++e;
             ++runs;
             bool done = false;
+            GapNote note;
+            note.at = out.size();
+            note.length = e - pos;
             if (pos >= kGapFlankContext && e + kGapFlankContext <= s.size()) {
                 const std::string key = s.substr(pos - kGapFlankContext, kGapFlankContext) + "|" +
                                         s.substr(e, kGapFlankContext) + "|" + std::to_string(e - pos);
@@ -6007,6 +6174,9 @@ void restoreGapFlanks(std::vector<std::string>& seqs, const std::vector<GapFlank
                 if (it != index.end() && it->second.ambiguous) ++ambiguous;
                 else if (it != index.end()) {
                     const GapFlankRecord& g = records[it->second.rec];
+                    note = g.note;
+                    note.at = out.size() + (it->second.reverse ? g.restore.size() : 0);
+                    note.length = static_cast<size_t>(g.nOpen);
                     if (it->second.reverse) {
                         out += reverseComplement(g.restore);
                         out.append(static_cast<size_t>(g.nOpen), 'N');
@@ -6022,6 +6192,7 @@ void restoreGapFlanks(std::vector<std::string>& seqs, const std::vector<GapFlank
                 }
             }
             if (!done) out.append(s, pos, e - pos);
+            if (notes) (*notes)[i].push_back(note);
             pos = e;
         }
         s.swap(out);

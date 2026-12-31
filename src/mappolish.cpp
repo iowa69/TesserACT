@@ -274,7 +274,8 @@ bool MapperStream::finish(std::string& error) {
 MapPolishStats mapPolish(std::vector<std::string>& contigs, const MapPolishOptions& opt) {
     MapPolishStats st;
     st.mapper = mapperName(opt.mapper);
-    if (opt.mapper == Mapper::None || contigs.empty() || opt.reads1.empty()) return st;
+    const size_t libraries = opt.reads1.size() + opt.single.size() + opt.interleaved.size();
+    if (opt.mapper == Mapper::None || contigs.empty() || libraries == 0) return st;
 
     util::Timer timer;
     // The same lesson the k-mer polisher learned, for the same reason: inside a
@@ -287,7 +288,7 @@ MapPolishStats mapPolish(std::vector<std::string>& contigs, const MapPolishOptio
     // bowtie2 takes its mates as a comma-separated list, so a comma inside a
     // read path cannot be told from a separator no matter how it is quoted.
     if (opt.mapper == Mapper::Bowtie2) {
-        for (const std::vector<std::string>* list : {&opt.reads1, &opt.reads2}) {
+        for (const std::vector<std::string>* list : {&opt.reads1, &opt.reads2, &opt.single, &opt.interleaved}) {
             for (const std::string& p : *list) {
                 if (p.find(',') != std::string::npos) {
                     st.error = "bowtie2 cannot take a read file whose path contains a comma: " + p;
@@ -308,35 +309,37 @@ MapPolishStats mapPolish(std::vector<std::string>& contigs, const MapPolishOptio
     std::string cmd;
     const std::string qref = shellQuote(safePath(ref));
     const std::string t = std::to_string(opt.threads > 0 ? opt.threads : 1);
+    std::string files;   // of the one library that bwa and minimap2 take
+    for (const std::vector<std::string>* list : {&opt.reads1, &opt.reads2, &opt.single, &opt.interleaved}) {
+        if (!list->empty()) files += " " + joinList(*list);
+    }
     if (opt.mapper == Mapper::Bowtie2) {
         cmd = binary(opt.mapperDir, "bowtie2-build") + " --threads " + t + " -q " + qref + " " +
               qref + " >/dev/null 2>&1 && " + binary(opt.mapperDir, "bowtie2") +
-              " -p " + t + " -x " + qref + " -1 " + joinList(opt.reads1);
-        if (!opt.reads2.empty()) cmd += " -2 " + joinList(opt.reads2);
+              " -p " + t + " -x " + qref;
+        if (!opt.reads1.empty()) cmd += " -1 " + joinList(opt.reads1) + " -2 " + joinList(opt.reads2);
+        if (!opt.single.empty()) cmd += " -U " + joinList(opt.single);
+        if (!opt.interleaved.empty()) cmd += " --interleaved " + joinList(opt.interleaved);
         // Local alignment keeps a read whose tail runs off a contig end, which
         // is exactly where the assembly is least certain.
         cmd += " --local --no-unal 2>/dev/null";
     } else if (opt.mapper == Mapper::Minimap2) {
         // Not reachable from --map-polish (parseMapper does not return it); here so that a
         // caller that sets the option directly gets minimap2 and not the bwa command line.
-        cmd = binary(opt.mapperDir, "minimap2") + " -ax sr -t " + t + " " + qref + " " +
-              joinList(opt.reads1);
-        if (!opt.reads2.empty()) cmd += " " + joinList(opt.reads2);
+        cmd = binary(opt.mapperDir, "minimap2") + " -ax sr -t " + t + " " + qref + files;
         cmd += " 2>/dev/null";
     } else {
         cmd = binary(opt.mapperDir, "bwa") + " index " + qref + " >/dev/null 2>&1 && " +
-              binary(opt.mapperDir, "bwa") + " mem -t " + t + " " + qref + " " +
-              joinList(opt.reads1);
-        if (!opt.reads2.empty()) cmd += " " + joinList(opt.reads2);
+              binary(opt.mapperDir, "bwa") + " mem -t " + t + (opt.interleaved.empty() ? " " : " -p ") + qref + files;
         cmd += " 2>/dev/null";
     }
     // bwa takes its mates as two file arguments rather than a comma list.
-    if (opt.mapper == Mapper::BwaMem && opt.reads1.size() > 1) {
-        st.error = "bwa polishing takes a single read pair";
+    if (opt.mapper == Mapper::BwaMem && libraries > 1) {
+        st.error = "bwa polishing takes a single library";
         return st;
     }
-    if (opt.mapper == Mapper::Minimap2 && opt.reads1.size() > 1) {
-        st.error = "minimap2 polishing takes a single read pair";
+    if (opt.mapper == Mapper::Minimap2 && libraries > 1) {
+        st.error = "minimap2 polishing takes a single library";
         return st;
     }
 

@@ -1,7 +1,11 @@
 // The second layer (second_layer.h) on made-up samples: who has to agree on a join, what the reads must bear out, and that nothing but the
 // letters counts. What may never happen is checked at every place: a wrong neighbour, a wrong distance, a letter that is not in the genome.
+#include "rule_count.h"
+#include "end_bridge.h"
 #include "end_samples.h"
 #include "second_layer.h"
+#include "second_layer_grow.h"
+#include "second_layer_runs.h"
 #include "test_env.h"
 
 using namespace samples;
@@ -141,6 +145,100 @@ void agreement() {
     expect(d.joins.size() == 1 && d.joins[0].trimA == 3 && d.joins[0].trimB == 0 && static_cast<int>(d.joins[0].text.size()) == 13, "a wrong last letter of a contig is given up, and what stands behind it");
 }
 
+// Two that say the same are surer than each of them (TESSERACT_LAYER_CONFIRM): beside the trial it is enough that another solver leans to the pair.
+void confirmed() {
+    using namespace ts::secondlayer;
+    std::mt19937 r(43);
+    vector<string> c;
+    for (int i = 0; i < 6; ++i) c.push_back(random(r, 2000));
+    const string t = "ACGTTGCAAC";
+    Join lean = join(1, 2, 10, t);
+    lean.p = 0.7;
+    auto told = [&](const vector<std::pair<int, Join>>& named, const vector<std::pair<int, Join>>& leaning) {
+        Named n;
+        for (const auto& x : named) (x.second.exact ? n.by[x.first].joins : n.by[x.first].links).push_back(x.second);
+        for (const auto& x : leaning) n.by[x.first].leaning.push_back(x.second);
+        return vote(c, n, nullptr);
+    };
+    Decided d = told({{Trial, join(1, 2, 10, t)}}, {{Odds, lean}});
+    expect(d.joins.empty() && d.links.empty(), "without the switch a solver that leans says nothing");
+    const struct Switch { Switch() { setenv("TESSERACT_LAYER_CONFIRM", "1", 1); } ~Switch() { unsetenv("TESSERACT_LAYER_CONFIRM"); } } on;
+    d = told({{Trial, join(1, 2, 10, t)}}, {{Odds, lean}});
+    expect(d.joins.size() == 1 && d.joins[0].text == t && d.joins[0].p == 0.999, "the trial names it and another leans to it: a join, as sure as the trial");
+    expect(d.joins.size() == 1 && d.joins[0].reason == "trial+odds_leaning", "and the reason says who only leans");
+    d = told({{Trial, join(1, 2, 10, t)}}, {{Local, turned(lean)}});
+    expect(d.joins.size() == 1 && d.joins[0].text == t, "told from the other side it is the same");
+    d = told({{Trial, join(1, 2, 10, t)}}, {});
+    expect(d.joins.empty() && d.links.empty(), "the trial alone is still not enough");
+    d = told({{Odds, join(1, 2, 10, t)}}, {{Local, lean}, {Trial, lean}});
+    expect(d.joins.empty() && d.links.empty(), "nobody can confirm where the trial names nothing");
+    d = told({{Trial, link(1, 2, 10, 20)}}, {{Odds, lean}});
+    expect(d.joins.empty() && d.links.empty(), "nor where the trial does not know the distance");
+    Join other = join(1, 2, 11, t + "A");
+    other.p = 0.7;
+    d = told({{Trial, join(1, 2, 10, t)}}, {{Odds, other}});
+    expect(d.joins.empty() && d.links.empty(), "another distance confirms nothing");
+    d = told({{Trial, join(1, 2, 10, t)}, {Local, join(1, 4, 10, t)}}, {{Odds, lean}});
+    expect(d.joins.empty() && d.links.empty(), "nor does it where somebody names another neighbour of the first end");
+    d = told({{Trial, join(1, 2, 10, t)}, {Local, link(2, 5, 30, 20)}}, {{Odds, lean}});
+    expect(d.joins.empty() && d.links.empty(), "or of the second one");
+    d = told({{Trial, join(1, 2, 10, t)}, {Odds, join(1, 2, 10, t)}}, {});
+    expect(d.joins.size() == 1 && d.joins[0].reason == "odds+trial", "what two solvers name is a join as before");
+    // the price up to which it is made: the least sure of the trial's word and of the distance by the one that knows it better
+    expect(d.joins.size() == 1 && price(d.joins[0]) == 999, "wrong once in a thousand: made up to 999 to 1");
+    lean.pGap = 0.95;
+    d = told({{Trial, join(1, 2, 10, t)}}, {{Odds, lean}});
+    expect(d.joins.size() == 1 && price(d.joins[0]) == 19 && d.joins[0].p == 0.95, "a distance that is wrong once in twenty: up to 19 to 1, and the join is no surer than that");
+    Join better = lean;
+    better.pGap = 0.98;
+    d = told({{Trial, join(1, 2, 10, t)}}, {{Odds, lean}, {Local, better}});
+    expect(d.joins.size() == 1 && price(d.joins[0]) == 49, "one that knows the distance better is enough");
+    Join shaky = join(1, 2, 10, t);
+    shaky.p = 0.9;
+    d = told({{Trial, shaky}}, {{Odds, better}});
+    expect(d.joins.size() == 1 && price(d.joins[0]) == 9, "never surer than the trial");
+}
+
+// The trial leaves a pair open only for a second neighbour or an open order, and both others name it (TESSERACT_LAYER_OUTVOTED).
+void outvoted() {
+    using namespace ts::secondlayer;
+    std::mt19937 r(47);
+    vector<string> c;
+    for (int i = 0; i < 6; ++i) c.push_back(random(r, 2000));
+    const string t = "ACGTTGCAAC";
+    Join seen = join(1, 2, 10, "");                              // the trial gives no letters for a pair that it leaves open
+    auto told = [&](const vector<std::pair<int, Join>>& named, const vector<Join>& torn) {
+        Named n;
+        for (const auto& x : named) (x.second.exact ? n.by[x.first].joins : n.by[x.first].links).push_back(x.second);
+        n.by[Trial].torn = torn;
+        return vote(c, n, nullptr);
+    };
+    const auto nothing = [](const Decided& d) { return d.joins.empty() && d.links.empty(); };
+    const vector<std::pair<int, Join>> both = {{Odds, join(1, 2, 10, t)}, {Local, turned(join(1, 2, 10, t))}};
+    expect(nothing(told(both, {seen})), "without the switch the trial cannot be outvoted");
+    const struct Switch { Switch() { setenv("TESSERACT_LAYER_OUTVOTED", "1", 1); } ~Switch() { unsetenv("TESSERACT_LAYER_OUTVOTED"); } } on;
+    Decided d = told(both, {seen});
+    expect(d.joins.size() == 1 && d.joins[0].text == t && d.joins[0].reason == "odds+local_outvoting_trial", "both others name what it leaves open: a join, and the reason says so");
+    expect(d.joins.size() == 1 && string(madeBy(d.joins[0])) == ":rule=outvoted", "it is marked for the tables");
+    Join less = join(1, 2, 10, t);
+    less.p = 0.9;
+    d = told({{Odds, join(1, 2, 10, t)}, {Local, less}}, {seen});
+    expect(d.joins.size() == 1 && price(d.joins[0]) == 9 && d.joins[0].p == 0.9, "it is as sure as the less sure of the two");
+    d = told(both, {turned(seen)});
+    expect(d.joins.size() == 1 && d.joins[0].text == t, "told from the other side it is the same");
+    d = told(both, {link(1, 2, 25, 20)});
+    expect(d.joins.size() == 1 && d.joins[0].gap == 10, "the trial need not know the distance");
+    expect(nothing(told(both, {join(1, 2, 11, "")})), "but where it knows another one, nothing is made");
+    expect(nothing(told(both, {})), "a pair of which the trial has no word stays open");
+    expect(nothing(told({{Odds, join(1, 2, 10, t)}}, {seen})), "one of the others is not enough");
+    expect(nothing(told({{Odds, join(1, 2, 10, t)}, {Local, join(1, 2, 11, t + "A")}}, {seen})), "nor are two that differ in the distance");
+    expect(nothing(told({{Odds, join(1, 2, 10, t)}, {Local, link(1, 2, 10, 20)}}, {seen})), "nor one that only estimates it");
+    d = told({{Odds, join(1, 2, 10, t)}, {Local, join(1, 2, 10, t)}, {Trial, join(2, 5, 30, random(r, 30))}}, {seen});
+    expect(nothing(d), "where the trial itself names another neighbour, nothing is made");
+    d = told({{Trial, join(1, 2, 10, t)}, {Odds, join(1, 2, 10, t)}, {Local, join(1, 2, 10, t)}}, {});
+    expect(d.joins.size() == 1 && d.joins[0].reason == "odds+trial+local" && string(madeBy(d.joins[0])).empty(), "what all three name is a join as before, without a mark");
+}
+
 // ---- what the reads bear out ------------------------------------------------------------------------------------------------------------
 // Two contigs of 3000 letters with `between` in the genome, and molecules made by hand.
 struct Place {
@@ -254,6 +352,90 @@ void folded() {
     expect(q.turned > 0 && !q.proven() && q.text == string(50, 'N'), "a molecule that folds back is no witness");
 }
 
+// Joins of 5 to 10 letters, every third one between contigs with a wrong letter near the end, so that 30 letters are given up at either side.
+// TESSERACT_LAYER_LAW_GAP: how usual its distance is does not depend on what is given up. No wrong distance is proven either way.
+void lawOfDistances() {
+    std::mt19937 r(7);
+    const int cut = 30;
+    Raw raw;
+    raw.chromosome(8);
+    vector<Join> right, wrong;
+    for (int i = 0; i < 60; ++i) {
+        const string g = random(r, 3600);
+        const int gap = 5 + static_cast<int>(r() % 6), a = static_cast<int>(raw.contigs.size());
+        raw.genomes.push_back(g);
+        raw.depth.push_back(2 + static_cast<double>(r() % 5));
+        string x = g.substr(0, 1800), y = g.substr(1800 + gap);
+        const bool foul = i % 3 == 0;
+        if (foul) for (char* c : {&x[1800 - cut], &y[cut - 1]}) *c = *c == 'A' ? 'C' : 'A';
+        raw.contig("a", x);
+        raw.contig("b", y);
+        right.push_back(foul ? join(2 * a + 1, 2 * a + 2, gap, g.substr(1800 - cut, gap + 2 * cut), cut, cut) : join(2 * a + 1, 2 * a + 2, gap, g.substr(1800, gap)));
+        wrong.push_back(right.back());
+        ++wrong.back().gap;
+        wrong.back().text.insert(wrong.back().text.size() / 2, 1, "ACGT"[r() & 3]);
+    }
+    const auto pairs = raw.sequence();
+    const State s = makeState(raw.contigs, raw.closed, raw.graph, source(pairs), 2);
+    const auto was = ts::secondlayer::Witnesses(s, 2).weigh(right);
+    setenv("TESSERACT_LAYER_LAW_GAP", "1", 1);
+    ts::secondlayer::Witnesses now(s, 2);
+    const auto is = now.weigh(right), no = now.weigh(wrong);
+    unsetenv("TESSERACT_LAYER_LAW_GAP");
+    expect(ts::fired::count(ts::fired::LayerLawGap) > 0, "the log counts the joins that are asked with another distance");
+    double most = 1;
+    int proven = 0, before = 0, lies = 0;
+    bool same = true;
+    for (size_t i = 0; i < is.size(); ++i) {
+        if (!right[i].trimA) same = same && was[i].wrong == is[i].wrong;
+        else if (was[i].wrong < 0.5) most = std::max(most, was[i].wrong / is[i].wrong);
+        proven += is[i].proven();
+        before += was[i].proven();
+        lies += no[i].proven();
+    }
+    expect(same, "where no letters are given up nothing changes");
+    expect(most > 10 && proven >= before && proven > 50, "where they are, a usual distance is one (up to " + std::to_string(static_cast<int>(most)) + " times too doubtful before)");
+    expect(lies == 0, "a distance one letter too long is proven nowhere");
+}
+
+// An overlap with its letters given up at the second contig, at the first, or some at each. TESSERACT_LAYER_TRIM_BOTH: that is one record, and the
+// same evidence.
+void overlapForms() {
+    std::mt19937 r(5);
+    Raw raw;
+    raw.chromosome(12);
+    vector<Join> form[3];
+    for (int i = 0; i < 20; ++i) {
+        const string g = random(r, 3600);
+        const int n = 20 + static_cast<int>(r() % 40), a = static_cast<int>(raw.contigs.size());
+        raw.genomes.push_back(g);
+        raw.depth.push_back(4 + static_cast<double>(r() % 8));
+        raw.contig("a", g.substr(0, 1800));
+        raw.contig("b", g.substr(1800 - n));
+        form[0].push_back(join(2 * a + 1, 2 * a + 2, -n, "", 0, n));
+        form[1].push_back(join(2 * a + 1, 2 * a + 2, -n, "", n, 0));
+        form[2].push_back(join(2 * a + 1, 2 * a + 2, -n, "", n / 2, n - n / 2));
+    }
+    const auto pairs = raw.sequence();
+    const State s = makeState(raw.contigs, raw.closed, raw.graph, source(pairs), 2);
+    setenv("TESSERACT_LAYER_TRIM_BOTH", "1", 1);
+    ts::secondlayer::Witnesses W(s, 2);
+    const auto one = W.weigh(form[0]), two = W.weigh(form[1]), three = W.weigh(form[2]);
+    unsetenv("TESSERACT_LAYER_TRIM_BOTH");
+    expect(ts::fired::count(ts::fired::LayerTrimBoth) == form[1].size() + form[2].size(), "the log counts the joins with letters given up at the first contig");
+    const auto old = ts::secondlayer::Witnesses(s, 2).weigh(form[0]), other = ts::secondlayer::Witnesses(s, 2).weigh(form[1]);
+    bool same = true, kept = true, differ = false;
+    int proven = 0;
+    for (size_t i = 0; i < one.size(); ++i) {
+        same = same && one[i].weakest == two[i].weakest && one[i].weakest == three[i].weakest && one[i].proven() == two[i].proven() && one[i].proven() == three[i].proven();
+        kept = kept && old[i].weakest == one[i].weakest && old[i].wrong == one[i].wrong;
+        differ = differ || other[i].weakest != two[i].weakest;
+        proven += one[i].proven();
+    }
+    expect(same && differ && proven > 15, "an overlap is proven or not, however its letters are given up");
+    expect(kept, "given up at the second contig alone it is judged as before");
+}
+
 // One read alone leads across, and before the last 25 letters of a it says something else than a: these letters stand in two places, and the
 // read is from the other one. Both solvers lean on it, so their agreement is one mistake and not two.
 void loneReadThatContradicts() {
@@ -326,6 +508,249 @@ void slippedLetter() {
         else expect(q.slip < 0.01 && q.proven(), "a read without contradiction carries it");
     }
 }
+// Switches that are on as long as this lives.
+struct Rules {
+    vector<const char*> names;
+    explicit Rules(vector<const char*> n) : names(std::move(n)) { for (const char* x : names) setenv(x, "1", 1); }
+    ~Rules() { for (const char* x : names) unsetenv(x); }
+};
+// How often reads err is counted over all reads (TESSERACT_LAYER_ALL_READS): the state keeps every read that errs, and of the good ones only
+// those near an end.
+double toldRate(const string& log, const string& what, const string& of) {
+    const size_t p = log.find(what), q = p == string::npos ? p : log.find(" " + of + ":", p);
+    return q == string::npos ? -1 : std::atof(log.c_str() + q + of.size() + 2);
+}
+void ratesOverAllReads() {
+    std::mt19937 r(21);
+    Raw raw;
+    raw.chromosome(20);
+    raw.graph.overlap = 30;
+    raw.error = 0;
+    const string g = random(r, 6000);
+    raw.genomes.push_back(g);
+    raw.depth.push_back(20);
+    raw.contig("a", g.substr(0, 3000));
+    raw.contig("b", g.substr(3000));
+    const auto pairs = raw.sequence();
+    // one letter lost in the middle of a few reads, wherever they stand; how often runs of four are counted wrongly by that
+    int slipped = 0;
+    double letters = 0;
+    for (Pair& p : *pairs)
+        for (int m = 0; m < 2; ++m) {
+            letters += 150 - 2 * 23;
+            if (r() % 200) continue;
+            p.seq[m].erase(static_cast<size_t>(60 + r() % 30), 1);
+            p.qual[m].pop_back();
+            ++slipped;
+        }
+    const State s = makeState(raw.contigs, raw.closed, raw.graph, source(pairs), 2);
+    double kept = 0, runs = 0, spread = 0;
+    for (size_t n = 0; n < s.lib.quietReads.size(); ++n) kept += static_cast<double>(s.lib.quietReads[n]);
+    expect(kept == 2 * static_cast<double>(s.lib.plain) && s.fragments.size() + s.lib.plain == pairs->size(), "every pair is kept or counted");
+    double stand = 0;
+    for (const auto& f : s.fragments) if (!f.copy) stand += s.lib.standsFor(f);
+    expect(std::abs(stand / (static_cast<double>(pairs->size()) * s.lib.unique()) - 1) < 0.01, "the kept pairs stand for all");
+    for (size_t l = 1; l < s.lib.quietRuns.size(); ++l) { runs += static_cast<double>(s.lib.quietRuns[l]); spread += static_cast<double>(l * s.lib.quietRuns[l]); }
+    expect(std::abs(spread / runs - 4.0 / 3) < 0.03 && spread / kept > 150 - 2 * 31 - 2 && spread / kept < 150 - 2 * 31, "the runs of a random text, but for those at the rims of a read, where nobody would see them miscounted");
+    const string what = "a_letter_too_many_or_too_few_per_letter";
+    const double truth = slipped / letters, before = toldRate(ts::secondlayer::Witnesses(s, 2).learned(), what, "1");
+    setenv("TESSERACT_LAYER_ALL_READS", "1", 1);
+    const double now = toldRate(ts::secondlayer::Witnesses(s, 2).learned(), what, "1");
+    unsetenv("TESSERACT_LAYER_ALL_READS");
+    expect(before > 4 * truth, "counted near the ends alone, slips are far too frequent (" + std::to_string(before / truth) + " times)");
+    expect(now > truth / 2 && now < 2 * truth, "counted over all reads they are as frequent as they are (" + std::to_string(now / truth) + " times)");
+    const auto runsOf = [&](bool all) {
+        if (all) setenv("TESSERACT_LAYER_ALL_READS", "1", 1);
+        const Decided d = ask(raw, pairs);
+        unsetenv("TESSERACT_LAYER_ALL_READS");
+        string t;
+        for (const string& l : d.log) t += l + "\n";
+        return toldRate(t, "miscounted_runs", "3");
+    };
+    const double some = runsOf(false), all = runsOf(true);
+    expect(all > 0 && some > 4 * all, "and so are miscounted runs of one letter (" + std::to_string(some) + " and " + std::to_string(all) + ")");
+}
+// The same for the share of reads with many errors (TESSERACT_BRIDGE_ALL_READS): in one pair of two hundred a part of one read fits nowhere, and the
+// other one has eight wrong letters.
+void poorReadsOverAll() {
+    std::mt19937 r(23);
+    Raw raw;
+    raw.chromosome(20);
+    raw.graph.overlap = 30;
+    raw.error = 0;
+    const string g = random(r, 40000);
+    raw.genomes.push_back(g);
+    raw.depth.push_back(20);
+    raw.contig("a", g.substr(0, 20000));
+    raw.contig("b", g.substr(20000));
+    const auto pairs = raw.sequence();
+    for (Pair& p : *pairs) {
+        if (r() % 200) continue;
+        for (int i = 0; i < 8; ++i) { char& c = p.seq[0][static_cast<size_t>(15 + 15 * i)]; c = c == 'A' ? 'C' : 'A'; }
+        for (size_t i = 100; i < p.seq[1].size(); ++i) p.seq[1][i] = "ACGT"[r() % 4];
+    }
+    const State s = makeState(raw.contigs, raw.closed, raw.graph, source(pairs), 2);
+    const auto poor = [&](vector<const char*> on) { const Rules rules(std::move(on)); return ts::endbridge::poorReads(s); };
+    const auto old = poor({}), now = poor({"TESSERACT_BRIDGE_ALL_READS"});
+    expect(old.first > 0.0075 && now.first > 0.00125 && now.first < 0.005, "one read in four hundred has many errors: " + std::to_string(old.first) + ", over all reads " + std::to_string(now.first));
+}
+// A molecule shorter than its reads: behind its other end they show the adapter. That is no contradiction (TESSERACT_LAYER_FOREIGN); what they show
+// before that end is.
+void adapterBehindTheMolecule() {
+    std::mt19937 r(22);
+    const string mid = random(r, 30), tail[2] = {random(r, 50), random(r, 50)}, elsewhere = random(r, 40);
+    for (const bool foreign : {false, true}) {
+        Place p(mid);
+        p.molecule(60, 330);
+        p.molecule(75, 350);
+        const string piece = p.a.substr(p.a.size() - 60) + (foreign ? elsewhere : mid + p.b.substr(0, 10));     // a hundred letters
+        Pair x;
+        x.seq[0] = piece + tail[0];
+        x.seq[1] = rc(piece) + tail[1];
+        for (int m = 0; m < 2; ++m) x.qual[m].assign(150, static_cast<char>(33 + 35));
+        p.pairs->push_back(x);
+        const ts::secondlayer::Proof was = p.weigh(30, mid);
+        setenv("TESSERACT_LAYER_FOREIGN", "1", 1);
+        const size_t fired = ts::fired::count(ts::fired::LayerForeign);
+        const ts::secondlayer::Proof is = p.weigh(30, mid);
+        unsetenv("TESSERACT_LAYER_FOREIGN");
+        expect(was.foreign == 1 && was.hanging == is.hanging, "a tail of adapter was taken for a contradiction");
+        if (foreign) expect(is.foreign == 1 && is.wrong == was.wrong, "a molecule that says something else before its end still contradicts");
+        else expect(is.foreign == 0 && is.wrong < was.wrong && is.proven() && ts::fired::count(ts::fired::LayerForeign) > fired, "what comes behind the end of the molecule does not");
+    }
+}
+// A good read over the place with an error in its last letter: no contradiction. With all letters behind the place other ones it is.
+void errorAtTheRim() {
+    std::mt19937 r(23);
+    const string mid = random(r, 30), elsewhere = random(r, 40);
+    for (const int wrong : {1, 40}) {
+        Place p(mid);
+        p.molecule(75, 350);
+        Pair x;
+        const string g = p.a + mid + p.b;
+        x.seq[0] = g.substr(p.a.size() - 80, 150);                  // 80 letters of a, all between, 40 of b
+        x.seq[1] = rc(g.substr(p.a.size() + 150, 150));
+        if (wrong == 1) x.seq[0][149] = x.seq[0][149] == 'A' ? 'C' : 'A';
+        else x.seq[0].replace(110, 40, elsewhere);
+        for (int m = 0; m < 2; ++m) x.qual[m].assign(150, static_cast<char>(33 + 35));
+        p.pairs->push_back(x);
+        setenv("TESSERACT_LAYER_FOREIGN", "1", 1);
+        const ts::secondlayer::Proof is = p.weigh(30, mid);
+        unsetenv("TESSERACT_LAYER_FOREIGN");
+        const ts::secondlayer::Proof was = p.weigh(30, mid);
+        expect(was.foreign == 1, "a single wrong letter at the rim of a read was taken for a contradiction");
+        expect(is.foreign == (wrong > 1), wrong > 1 ? "a read that goes elsewhere behind the place still contradicts" : "it is an error");
+    }
+}
+// The two reads of a molecule differ in a letter: it is the one of the better read, when that is so much better, and unknown when both are good.
+void matesThatDiffer() {
+    std::mt19937 r(26);
+    const string mid = random(r, 30);
+    for (const int quality : {10, 35}) {
+        Place p(mid);
+        const string g = p.a + mid + p.b;
+        const size_t from = p.a.size() - 75;                        // a molecule of 200 letters: both reads know all of the place
+        Pair x;
+        x.seq[0] = g.substr(from, 150);
+        x.seq[1] = rc(g.substr(from + 50, 150));
+        for (int m = 0; m < 2; ++m) x.qual[m].assign(150, static_cast<char>(33 + 35));
+        const size_t at = 149 - (75 + 15 - 50);                     // letter 15 of the place in the second read
+        x.seq[1][at] = x.seq[1][at] == 'A' ? 'C' : 'A';
+        x.qual[1][at] = static_cast<char>(33 + quality);
+        p.pairs->push_back(x);
+        State s = makeState(p.raw.contigs, p.raw.closed, p.raw.graph, source(p.pairs), 2);
+        s.lib.seenQ[10] = 100000; s.lib.wrongQ[10] = 10000;
+        s.lib.seenQ[35] = 1000000; s.lib.wrongQ[35] = 500;
+        const vector<Join> asked{join(2 * p.first + 1, 2 * p.first + 2, 30, mid)};
+        const string was = ts::secondlayer::Witnesses(s, 2).weigh(asked)[0].text;
+        setenv("TESSERACT_LAYER_FOREIGN", "1", 1);
+        const string is = ts::secondlayer::Witnesses(s, 2).weigh(asked)[0].text;
+        unsetenv("TESSERACT_LAYER_FOREIGN");
+        string open = mid;
+        open[15] = 'N';
+        expect(was == open && is == (quality == 10 ? mid : open), quality == 10 ? "a poor letter does not hide the good one of its own molecule" : "two good ones that differ leave it open");
+    }
+}
+// So many runs of `length` this sample has seen, and none of them was miscounted: a read miscounts one in about as many.
+State knowing(State s, int length, uint64_t runs) {
+    s.lib.quietRuns.resize(std::max(s.lib.quietRuns.size(), static_cast<size_t>(length) + 1), 0);
+    s.lib.quietRuns[static_cast<size_t>(length)] += runs;
+    return s;
+}
+// A longer run is miscounted at least as often as a shorter one. A length with few runs takes the rate of the longer ones, never that of the shorter.
+void ratesOfRuns() {
+    std::mt19937 r(31);
+    Place p(random(r, 60));
+    const State s = knowing(knowing(makeState(p.raw.contigs, p.raw.closed, p.raw.graph, source(p.pairs), 2), 5, 1000000), 11, 400);
+    const vector<double> was = ts::secondlayer::miscountedRuns(s);
+    const Rules on({"TESSERACT_LAYER_ALL_READS"});
+    const vector<double> is = ts::secondlayer::miscountedRuns(s);
+    expect(std::is_sorted(is.begin(), is.end()) && std::is_sorted(was.begin(), was.end()), "a longer run is never easier");
+    expect(is[5] < 1e-5 && is[10] == is[11] && is[11] > 50 * is[5] && is[11] < 0.003, "ten, of which there are few, are as hard as eleven: " + std::to_string(is[10]) + ", eleven " + std::to_string(is[11]));
+    expect(is[12] >= 0.3 && is[40] >= 0.3, "what is longer than all that is known stays unknown: " + std::to_string(is[12]));
+}
+// A row of nine of the same letter in the gap. Where a read miscounts nine more often than one letter in a hundred may be wrong, one molecule alone
+// cannot prove that they are nine, and two can. Where it does so less often the row stands, and the table names the chance.
+void rowsThatOneMoleculeCounts() {
+    std::mt19937 r(27);
+    string mid = random(r, 40);
+    mid.replace(14, 11, "GTTTTTTTTTG");
+    const Rules on({"TESSERACT_LAYER_ALL_READS"});
+    for (const int molecules : {1, 2}) for (const uint64_t runs : {40, 150}) {
+        Place p(mid);
+        for (int i = 0; i < molecules; ++i) p.molecule(70 + 10 * i, 350);
+        const State s = knowing(makeState(p.raw.contigs, p.raw.closed, p.raw.graph, source(p.pairs), 2), 9, runs);
+        const ts::secondlayer::Proof is = ts::secondlayer::Witnesses(s, 2).weigh({join(2 * p.first + 1, 2 * p.first + 2, 40, mid)})[0];
+        const double once = ts::secondlayer::miscounts(ts::secondlayer::miscountedRuns(s), 9);
+        int open = 0, named = 0, outside = 0;
+        for (const auto& l : is.lone) { open += l.count; const bool in = l.at >= 15 && l.at <= 23; named += in && l.wrong >= once; outside += l.count && !in; }
+        const string which = std::to_string(molecules) + " molecules, a read miscounts nine with " + std::to_string(once) + ": ";
+        expect((once > 0.01) == (runs == 40), which + "the sample is as meant");
+        expect(is.text == mid && outside == 0 && open == (molecules == 1 && runs == 40), which + std::to_string(open) + " letters open");
+        expect(molecules == 2 || named == 1, which + "the table names the chance once");
+    }
+}
+// The same behind an end that grows (TESSERACT_LAYER_GROW): the row lies in the gap, or begins in the contig, or the text ends in it.
+void rowsBehindAnEnd() {
+    const Rules on({"TESSERACT_LAYER_ALL_READS"});
+    std::mt19937 r(29);
+    const string plain = random(r, 700);
+    const auto row = [&](size_t n) { string t = plain; return t.replace(40, n + 2, "G" + string(n, 'T') + "G"); };       // from letter 41 on
+    const string mid = row(11);
+    string starts = plain;
+    starts.replace(0, 9, "TTTTTTTTG");
+    const auto grownBy = [&](Place& p, uint64_t runs) { return ts::secondlayer::grow(knowing(makeState(p.raw.contigs, p.raw.closed, p.raw.graph, source(p.pairs), 2), 11, runs), 2)[static_cast<size_t>(2 * p.first + 1)]; };
+    const auto told = [](const ts::secondlayer::Grown& g) { string t = std::to_string(g.text.size()) + " letters, rows:"; for (const auto& i : g.counted) t += " " + std::to_string(i.at) + (i.count ? " open " : " ") + std::to_string(i.wrong); return t; };
+    const auto rows = [](const ts::secondlayer::Grown& g, int at, bool open) { return g.counted.size() == 1 && g.counted[0].at == at && g.counted[0].count == open; };
+    for (const int molecules : {1, 2}) {
+        Place p(mid);
+        for (int i = 0; i < molecules; ++i) p.molecule(300 + 20 * i, 400 + 30 * i);
+        const ts::secondlayer::Grown g = grownBy(p, 150);
+        expect(g.text.size() > 80 && g.text == mid.substr(0, g.text.size()), "the end grows over the row: " + told(g));
+        expect(molecules == 1 ? rows(g, 51, false) && g.counted[0].wrong > 0.002 : g.counted.empty(), molecules == 1 ? "a row that one molecule counted stands with its chance: " + told(g) : "one that two counted stands as it is");
+    }
+    {
+        Place p(mid);                                         // reads miscount eleven too often for one of them: nothing behind the row is sure
+        p.molecule(300, 400);
+        const ts::secondlayer::Grown g = grownBy(p, 40);
+        expect(g.text == mid.substr(0, 51) && g.counted.empty(), "the end stops in the row, without the letter in doubt: " + told(g));
+    }
+    {
+        Place p(mid);                                         // a second read ends in the row, so all its letters have two molecules, and its length has one
+        p.molecule(300, 400);
+        p.molecule(300, 352);
+        const ts::secondlayer::Grown g = grownBy(p, 40);
+        expect(g.text.size() > 80 && g.text == mid.substr(0, g.text.size()) && !g.counted.empty() && g.counted[0].at >= 41 && g.counted[0].at <= 51 && g.counted[0].count, "one letter of the row is open: " + told(g));
+    }
+    {
+        Place p(starts);
+        p.a.replace(2996, 4, "GTTT");
+        p.raw.contigs[static_cast<size_t>(p.first)] = p.a;
+        p.molecule(300, 400);
+        const ts::secondlayer::Grown g = grownBy(p, 150);
+        expect(g.text.size() > 80 && g.text == starts.substr(0, g.text.size()) && !g.counted.empty() && g.counted[0].at == 7, "of a row that begins in the contig a letter behind the end is named: " + told(g));
+    }
+}
 // Two contigs share their last letters and differ in one of them.
 void disputedLetter() {
     std::mt19937 r(19);
@@ -371,6 +796,216 @@ void thinGenome() {
     for (Pair& p : *swapped) { p.seq[0].swap(p.seq[1]); p.qual[0].swap(p.qual[1]); }
     expect(written(ask(s.raw, swapped)) == all, "the two read files the other way round, the same answer");
 }
+// The price of a wrong join as the owner of the sample sets it (TESSERACT_LAYER_BAR), agreement that counts (TESSERACT_LAYER_CONFIRM), and one doubt
+// that is not counted twice (TESSERACT_LAYER_DOUBT_ONCE): more joins where the genome is thin, none of them wrong; 100 is what holds without a word.
+void priceOfAJoin() {
+    const Sample s = thin(4);
+    const Pairs pairs = s.raw.sequence();
+    const Told plain = judge(s, ask(s.raw, pairs));
+    const string all = written(ask(s.raw, pairs));
+    setenv("TESSERACT_LAYER_BAR", "100", 1);
+    expect(written(ask(s.raw, pairs)) == all, "a price of 100 is the price without a word");
+    setenv("TESSERACT_LAYER_BAR", "5", 1);
+    const Told cheap = judge(s, ask(s.raw, pairs));
+    setenv("TESSERACT_LAYER_BAR", "10000", 1);
+    const Told dear = judge(s, ask(s.raw, pairs));
+    unsetenv("TESSERACT_LAYER_BAR");
+    expect(written(ask(s.raw, pairs)) == all, "and holds again when the word is gone");
+    Told more;
+    { const Rules on({"TESSERACT_LAYER_CONFIRM", "TESSERACT_LAYER_DOUBT_ONCE"}); more = judge(s, ask(s.raw, pairs)); }
+    std::printf("  price of a wrong join: 10000: %d joins, 100: %d, 5: %d; at 100 with agreement that counts: %d; wrong letters %d, %d, %d, %d\n", dear.joins, plain.joins, cheap.joins, more.joins, dear.letters, plain.letters, cheap.letters, more.letters);
+    expect(dear.joins < plain.joins && plain.joins < cheap.joins, "the dearer a wrong join, the fewer joins");
+    expect(more.joins > plain.joins, "agreement that counts joins more at the same price");
+    // Letters keep their own price, at every price of a join: of so thin a genome one of a hundred single ones may be wrong.
+    expect(plain.neighbour + plain.distance + more.neighbour + more.distance + cheap.neighbour + cheap.distance == 0, "and none of the joins is wrong");
+    expect(more.letters <= plain.letters + more.joins - plain.joins, "nor do more joins bring more wrong letters than one each");
+}
+// Gaps so wide that the reads over the two ends do not meet, but mates of reads that stand before the ends lie between them
+// (TESSERACT_LAYER_GAP_MATES). All rules of the thin places together: more joins, none of them wrong, and nothing but the letters counts.
+void matesInTheGap() {
+    Sample s;
+    std::mt19937 r(25);
+    s.raw.chromosome(12);
+    s.at.push_back({{0, 0, 60000}});
+    string g = random(r, 260000);
+    const string gene = random(r, 1800);
+    for (const int p : {60000, 130000, 200000}) g.replace(p, gene.size(), gene);
+    cut(s, g, 7, sizes(4, 200, 500, 6000), [](int i) { return 120 + (i * 37) % 160; });
+    s.raw.graph.overlap = 30;
+    const Pairs pairs = withFalsePairs(s.raw, 0.01);
+    const char *A = "TESSERACT_LAYER_ALL_READS", *B = "TESSERACT_LAYER_FOREIGN", *C = "TESSERACT_LAYER_GAP_MATES";
+    Told without, with;
+    string all;
+    { const Rules on({A, B}); without = judge(s, ask(s.raw, pairs)); }
+    const Rules on({A, B, C});
+    const Decided d = ask(s.raw, pairs);
+    with = judge(s, d);
+    all = written(d);
+    std::printf("  wide gaps: %zu contigs, %d joins without the mates between, %d with them; %d letters open\n", s.raw.contigs.size(), without.joins, with.joins, with.open);
+    expect(with.joins > without.joins && ts::fired::count(ts::fired::LayerGapMates) > 0, "mates that lie in the gap find the neighbour");
+    none(without, "wide gaps, without the mates");
+    none(with, "wide gaps, with the mates");
+    ts::secondlayer::Named n;                                  // a pair that stands in the list twice is its own rival: both stay open
+    ts::secondlayer::solve(s.raw.contigs, s.raw.closed, s.raw.graph, source(pairs), 4, Care(), &n);
+    std::set<string> places;
+    int pairsAsked = 0, twice = 0;
+    for (const string& l : n.by[ts::secondlayer::Odds].log) {
+        const size_t r0 = l.find("place round="), a = l.find(" a="), b = l.find(" b="), m = l.find(" molecules=");
+        if (r0 != 0 || a == string::npos || b == string::npos || m == string::npos) continue;
+        const string x = l.substr(a + 3, b - a - 3), y = l.substr(b + 3, m - b - 3);
+        ++pairsAsked;
+        twice += !places.insert(l.substr(0, a) + " " + std::min(x, y) + " " + std::max(x, y)).second;
+    }
+    std::printf("  wide gaps: %d pairs asked with the mates, %d of them twice in one round\n", pairsAsked, twice);
+    expect(pairsAsked > 20 && !twice, "no pair of ends is asked twice in one round");
+    expect(written(ask(s.raw, pairs, 1)) == all, "one thread or four, the same answer");
+    const Shuffled z = shuffled(s.raw, 3);
+    expect(written(ask(z.raw, pairs), &z.back) == all, "the contigs in another order and on the other strand, the same answer");
+}
+// Two contigs that share a few letters, and no molecule that says more (TESSERACT_LAYER_GAP_MATES): the many letters that the mates show behind other
+// ends are no more places where these few could match by chance, for they were found without them.
+void fewLettersAmongMates() {
+    Sample s;
+    std::mt19937 r(59);
+    s.raw.chromosome(12);
+    s.at.push_back({{0, 0, 60000}});
+    s.raw.graph.overlap = 30;
+    for (int i = 0; i < 30; ++i) {                             // the contigs share twelve to fourteen letters; the reads end five letters behind each of them
+        const string g = random(r, 5000);
+        const int genome = static_cast<int>(s.raw.genomes.size()), shared = 12 + i % 3;
+        s.raw.genomes.push_back(g);
+        s.raw.depth.push_back(0);
+        for (const string& x : {g.substr(0, 2505), g.substr(2495 - static_cast<size_t>(shared))}) { s.raw.genomes.push_back(x); s.raw.depth.push_back(12); }
+        s.raw.contig("a", g.substr(0, 2500));
+        s.at.push_back({{genome, 0, 2500}});
+        s.raw.contig("b", g.substr(2500 - static_cast<size_t>(shared)));
+        s.at.push_back({{genome, 2500 - shared, 5000}});
+    }
+    for (int i = 0; i < 60; ++i) {                             // and ends over which no read hangs, and behind which the mates know hundreds of letters
+        const string g = random(r, 2600);
+        const int genome = static_cast<int>(s.raw.genomes.size());
+        s.raw.genomes.push_back(g);
+        s.raw.depth.push_back(12);
+        s.raw.contig("c", g.substr(600, 1400));
+        s.at.push_back({{genome, 600, 2000}});
+        s.raw.holes.push_back({genome, 570, 601, 0});
+        s.raw.holes.push_back({genome, 1999, 2030, 0});
+    }
+    const Pairs pairs = s.raw.sequence();
+    const char *A = "TESSERACT_LAYER_ALL_READS", *B = "TESSERACT_LAYER_FOREIGN", *C = "TESSERACT_LAYER_GAP_MATES";
+    const auto odds = [&] {                                    // the solver that weighs letters by where they could match by chance
+        ts::secondlayer::Named n;
+        ts::secondlayer::solve(s.raw.contigs, s.raw.closed, s.raw.graph, source(pairs), 4, Care(), &n);
+        return n.by[ts::secondlayer::Odds];
+    };
+    Decided without, with;
+    { const Rules on({A, B}); without = odds(); }
+    { const Rules on({A, B, C}); with = odds(); }
+    std::set<std::pair<int, int>> have;
+    for (const Join& j : with.joins) have.insert(std::minmax(j.a, j.b));
+    size_t lost = 0;
+    for (const Join& j : without.joins) lost += !have.count(std::minmax(j.a, j.b));
+    std::printf("  a few shared letters: %zu joins without the mates of other ends, %zu with them, %zu lost\n", without.joins.size(), with.joins.size(), lost);
+    expect(without.joins.size() >= 10, "a few letters are enough where few are there to match");
+    expect(lost == 0, "and the mates behind other ends change nothing in that");
+    none(judge(s, without), "a few shared letters");
+    none(judge(s, with), "a few shared letters, with the mates");
+}
+// Open ends grow by what the mates of their molecules show behind them (TESSERACT_LAYER_GROW): in gaps too wide for a join, among pairs that do
+// not belong together and reads that go on with letters from elsewhere, and not at all where the genome goes on with a contig that is there.
+void lettersBehindEnds() {
+    Sample s;
+    std::mt19937 r(31);
+    s.raw.chromosome(8);
+    s.at.push_back({{0, 0, 60000}});
+    cut(s, random(r, 300000), 5, sizes(6, 200, 600, 5000), [](int i) { return 500 + (i * 37) % 300; });
+    const string copy = random(r, 900), a = random(r, 6000), b = random(r, 6000), c = random(r, 6000);
+    s.raw.genomes.push_back(a + copy + b + copy + c);
+    s.raw.depth.push_back(8);
+    const size_t repeat = s.raw.contigs.size();
+    for (const string& x : {copy, a, b, c}) { s.raw.contig("r", x); s.at.push_back({{-1, 0, 0}}); }
+    s.raw.graph.overlap = 30;
+    const Pairs pairs = withFalsePairs(s.raw, 0.005);
+    const string other = random(r, 40000);
+    for (Pair& p : *pairs)                                    // every hundredth read breaks off
+        for (string& x : p.seq) {
+            const size_t from = 20 + r() % (x.size() - 20);
+            if (r() % 200 == 0) x.replace(from, string::npos, other, r() % 30000, x.size() - from);
+            else if (r() % 200 == 0) x.replace(from, string::npos, (ts::endstate::rc(x.substr(0, from)) + other.substr(r() % 30000, x.size())).substr(0, x.size() - from));    // or turns back on itself
+        }
+    expect(ask(s.raw, pairs).grown.empty(), "without the switch no end grows");
+    const Rules on({"TESSERACT_LAYER_ALL_READS", "TESSERACT_LAYER_FOREIGN", "TESSERACT_LAYER_GROW"});
+    const Decided d = ask(s.raw, pairs);
+    const auto told = [](const Decided& x, const vector<int>* back) {
+        std::set<string> lines;
+        for (const auto& g : x.grown) {
+            char b[60];
+            snprintf(b, sizeof b, " %.6g", g.wrong);
+            string l = std::to_string(back ? (*back)[static_cast<size_t>(g.end)] : g.end) + " " + g.text + b;
+            for (const auto& q : g.lone) l += " " + std::to_string(q.at) + (q.count ? "?" : "");
+            lines.insert(l);
+        }
+        string t;
+        for (const string& l : lines) t += l + "\n";
+        return t;
+    };
+    size_t letters = 0, wrong = 0, lone = 0, ends = 0, atRepeat = 0, rows = 0;
+    for (const auto& g : d.grown) {
+        const size_t k = static_cast<size_t>(g.end >> 1);
+        if (k >= repeat) { ++atRepeat; continue; }
+        const string& w = s.raw.genomes[static_cast<size_t>(s.at[k][0])];
+        const auto at = static_cast<size_t>(s.at[k][1]), to = static_cast<size_t>(s.at[k][2]);
+        const string truth = (g.end & 1) ? w.substr(to, g.text.size()) : ts::endstate::rc(w.substr(at < g.text.size() ? 0 : at - g.text.size(), std::min(at, g.text.size())));
+        ++ends;
+        lone += g.lone.size();
+        letters += g.text.size();
+        for (const auto& q : g.lone) rows += q.count;
+        for (size_t i = 0; i < g.text.size(); ++i) wrong += i >= truth.size() || truth[i] != g.text[i];
+        expect(g.wrong <= 1 / 101.0 + 1e-6, "no letter is less sure than one in a hundred");
+    }
+    std::printf("  letters behind ends: %zu ends, %zu letters, %zu of one molecule, %zu wrong, %zu open in rows\n", ends, letters, lone, wrong, rows);
+    expect(ends > 40 && letters > 2000 && lone > 200, "ends in wide gaps grow");
+    expect(wrong * 100 <= letters, "less than one letter in a hundred is wrong: " + std::to_string(wrong) + " of " + std::to_string(letters));
+    expect(atRepeat == 0, "an end behind which another contig comes does not grow");
+    const string four = told(d, nullptr);
+    const auto same = [&](const string& x, const string& what) {
+        size_t i = 0;
+        while (i < x.size() && i < four.size() && x[i] == four[i]) ++i;
+        i = i ? x.rfind('\n', i - 1) + 1 : 0;                  // the first line that differs
+        expect(x == four, what + (x == four ? "" : "\n    " + x.substr(i, 700) + "\n    " + four.substr(i, 700)));
+    };
+    same(told(ask(s.raw, pairs, 1), nullptr), "one thread or four, the same letters");
+    const Shuffled z = shuffled(s.raw, 3);
+    same(told(ask(z.raw, pairs), &z.back), "the contigs in another order and on the other strand, the same letters");
+}
+// Ends that go on in two ways, in a sample of which some molecules go the one and some the other (TESSERACT_LAYER_SECOND). With few molecules
+// only one way is seen at some of them, and that is no reason to join. Where many molecules go one way and none the other, nothing changes.
+void secondNeighbour() {
+    for (const bool deep : {false, true}) {
+        Sample s = thin(deep ? 24 : 3);
+        std::mt19937 r(43);
+        vector<char> twoWays(2 * s.raw.contigs.size(), 0);
+        for (int i = 0; i < 40; ++i) {
+            const string a = random(r, 2000), same = random(r, 98), b = random(r, 2000), c = random(r, 2000), other = random(r, 2000);
+            if (deep) { s.raw.genomes.push_back(a + same + b); s.raw.depth.push_back(24); s.raw.genomes.push_back(other + same + c); s.raw.depth.push_back(24); }
+            else for (const string& x : {b, c}) { s.raw.genomes.push_back(a + same + x); s.raw.depth.push_back(1.5); }
+            for (const string& x : {a + same, same + b, same + c}) { s.raw.contig("w", x); s.at.push_back({{-2 - 3 * i, 0, 0}}); twoWays.insert(twoWays.end(), {0, 0}); }
+            const size_t k = twoWays.size() - 6;
+            twoWays[k + 1] = twoWays[k + 2] = twoWays[k + 4] = 1;
+        }
+        const Pairs pairs = s.raw.sequence();
+        const auto there = [&](const Decided& d, bool two) { int n = 0; for (const auto* list : {&d.joins, &d.links}) for (const Join& j : *list) n += (twoWays[static_cast<size_t>(j.a)] || twoWays[static_cast<size_t>(j.b)]) == two; return n; };
+        const Decided without = ask(s.raw, pairs);
+        const Rules on({"TESSERACT_LAYER_SECOND"});
+        const auto before = ts::fired::count(ts::fired::LayerSecond);
+        const Decided with = ask(s.raw, pairs);
+        const auto left = ts::fired::count(ts::fired::LayerSecond) - before;
+        std::printf("  two ways, %s: %d records there and %d elsewhere without the rule, %d and %d with it\n", deep ? "many molecules" : "few", there(without, true), there(without, false), there(with, true), there(with, false));
+        expect(there(with, false) == there(without, false), "where no other end goes on with the same letters the rule says nothing");
+        if (deep) expect(there(without, true) > 0 && written(with) == written(without) && left == 0, "with many molecules nothing changes");
+        else expect(there(without, true) > 0 && there(with, true) == 0 && left > 0, "one molecule that shows one of two ways joins nothing");
+    }
+}
 // Short pieces of the graph between the contigs: one record leads from contig to contig, and it is proven as a whole.
 void waysThroughPieces() {
     Sample all;
@@ -403,6 +1038,51 @@ void waysThroughPieces() {
     expect(through >= 12 && outside == 0 && asked >= through && d.through >= through, "ways through short pieces are records between contigs, asked as a whole");
     expect(lone == 0, "letters of single molecules are letters of the text");
     none(judge(s, d), "ways through pieces");
+}
+// A short piece behind which the assembler has nothing: the end before it takes it along (TESSERACT_LAYER_END_PIECES), and grows on from there.
+void piecesAtTheEnd() {
+    Sample s;
+    std::mt19937 r(47);
+    s.raw.chromosome(12);
+    s.at.push_back({{0, 0, 60000}});
+    const int n = 50;
+    vector<string> pieces;
+    for (int i = 0; i < n; ++i) {
+        const string g = random(r, 3400);                      // contig 2500, 15 letters, piece 120, and 765 letters of which no contig is
+        s.raw.genomes.push_back(g);
+        s.raw.depth.push_back(12);
+        s.raw.contig("c", i % 2 ? g.substr(0, 2500) : rc(g.substr(0, 2500)));
+        pieces.push_back(i % 3 ? g.substr(2515, 120) : rc(g.substr(2515, 120)));
+    }
+    const size_t own = s.raw.contigs.size();
+    for (const string& x : pieces) s.raw.contig("p", x);
+    s.raw.graph.overlap = 30;
+    const Pairs pairs = s.raw.sequence();
+    const auto ask = [&] { return ts::secondlayer::solve(s.raw.contigs, s.raw.closed, s.raw.graph, source(pairs), 4, Care(), nullptr, false, own); };
+    const Decided without = ask();
+    expect(without.grown.empty() && without.stopped > 10, "without the switch the way that ends in a piece is left out");
+    size_t took[2] = {0, 0}, letters[2] = {0, 0};
+    for (const bool grow : {false, true}) {
+        const Rules on(grow ? vector<const char*>{"TESSERACT_LAYER_END_PIECES", "TESSERACT_LAYER_GROW"} : vector<const char*>{"TESSERACT_LAYER_END_PIECES"});
+        const Decided d = ask();
+        size_t wrong = 0, inside = 0, open = 0;
+        for (const auto& g : d.grown) {
+            if (!g.known) continue;
+            const int k = (g.end >> 1) - 1;
+            const bool right = k >= 0 && k < n && (g.end & 1) == (k % 2 ? 1 : 0);
+            const string truth = right ? s.raw.genomes[static_cast<size_t>(k) + 1].substr(2500 - static_cast<size_t>(g.trim), g.text.size()) : "";
+            ++took[grow];
+            letters[grow] += g.text.size();
+            inside += g.known - g.trim == 135 && g.text.size() >= static_cast<size_t>(g.known);
+            for (size_t i = 0; i < g.text.size(); ++i) { open += g.text[i] == 'N'; wrong += i >= truth.size() || (g.text[i] != 'N' && g.text[i] != truth[i]); }
+            for (const auto& q : g.lone) wrong += q.at < 0 || q.at >= static_cast<int>(g.text.size());
+        }
+        std::printf("  pieces at the end%s: %zu of %d taken, %zu letters, %zu wrong, %zu open\n", grow ? ", and mates behind them" : "", took[grow], n, letters[grow], wrong, open);
+        expect(took[grow] == without.stopped && inside == took[grow], "every way that ends in a piece takes it along, whole");
+        expect(wrong <= (grow ? letters[1] / 200 : 0), "with the letters of the genome");
+        expect(written(d) == written(without), "and no join and no link changes");
+    }
+    expect(letters[1] > letters[0] + 20 * took[0], "behind the piece the end grows on");
 }
 // A contig that ends in letters the genome does not have: the reads of the neighbour put them right, and the letters round them stay.
 void wrongTip() {
@@ -513,21 +1193,42 @@ void closedContigs() {
 int main() {
     testenv::clearTesseractEnv();
     agreement();
+    confirmed();
+    outvoted();
     letters();
     copiesOfOneMolecule();
     wordThatStandsTwice();
     row();
     folded();
+    lawOfDistances();
+    overlapForms();
     loneReadThatContradicts();
     readThatJumps();
     copyWithTwoNeighbours();
     slippedLetter();
+    ratesOverAllReads();
+    poorReadsOverAll();
+    adapterBehindTheMolecule();
+    errorAtTheRim();
+    matesThatDiffer();
+    ratesOfRuns();
+    rowsThatOneMoleculeCounts();
+    rowsBehindAnEnd();
     disputedLetter();
     waysTurned();
     nothingToDo();
     closedContigs();
     thinGenome();
+    matesInTheGap();
+    fewLettersAmongMates();
+    lettersBehindEnds();
+    priceOfAJoin();
+    { const Rules on({"TESSERACT_LAYER_ALL_READS", "TESSERACT_LAYER_FOREIGN", "TESSERACT_LAYER_GAP_MATES", "TESSERACT_LAYER_GROW"}); traps(); }
+    { const Rules on({"TESSERACT_LAYER_CONFIRM", "TESSERACT_LAYER_DOUBT_ONCE"}); traps(); }
+    { const Rules on({"TESSERACT_LAYER_CONFIRM", "TESSERACT_LAYER_DOUBT_ONCE", "TESSERACT_LAYER_OUTVOTED"}); traps(); }
+    secondNeighbour();
     waysThroughPieces();
+    piecesAtTheEnd();
     wrongTip();
     shortContigs();
     traps();

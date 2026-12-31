@@ -12,8 +12,12 @@
 
 namespace ts {
 
-constexpr const char* kVersion = "1.9.2";
+constexpr const char* kVersion = "1.9.3a1";
 constexpr const char* kAuthor = "Giovanni Lorenzin";
 constexpr const char* kOrg = "IOWA-BioTech";
+
+// The program that assembles this kind of sample, and its engine: for files and messages.
+constexpr const char* commandFor(bool metagenome) { return metagenome ? "metatesseract" : "tesseract"; }
+constexpr const char* engineFor(bool metagenome) { return metagenome ? "metatesseract-asm" : "tesseract-asm"; }
 
 }  // namespace ts

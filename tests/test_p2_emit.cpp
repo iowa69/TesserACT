@@ -16,6 +16,7 @@
 #include <vector>
 #include <unistd.h>
 
+#include "rule_count.h"
 #include "emit_post.h"
 #include "graph.h"
 #include "p2_emit.h"
@@ -266,6 +267,15 @@ void testTurns() {
                                rec.rows[1].verdict == "linear_length_open" && rec.st.writtenCircular == 1 && rec.st.writtenLinear == 1,
                            "turns: the circle of open length is written linear, with the reason" + strand);
             else check(back == 0 && pieces[1].tag == "_plas_1_circular" && rec.rows[1].topology == "circular", "turns: log only changes nothing" + strand);
+            // TESSERACT_RING_TIED: the circle of proven length has a place that no molecule ties.
+            rec.rows[2].untied = 1200;
+            rec.rows[2].untiedOdds = 2.9;
+            const size_t told = ts::fired::count(ts::fired::RingTied);
+            ts::p2::takeBackCircles(pieces, t, rec, act);
+            check(ts::fired::count(ts::fired::RingTied) == told + act, "rings: the log counts the claims taken back" + strand);
+            if (act) check(pieces[2].tag == "_plas_2" && pieces[2].seq == pair.seq && rec.rows[2].verdict == "linear_place_not_tied" && rec.st.writtenCircular == 0,
+                           "rings: a place inside that nobody ties takes the claim back, the letters stay" + strand);
+            else check(pieces[2].tag == "_plas_2_circular", "rings: log only changes nothing there either" + strand);
         }
     }
 }

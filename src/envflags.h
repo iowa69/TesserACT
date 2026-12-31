@@ -101,4 +101,9 @@ struct SetVariable {
 };
 std::vector<SetVariable> setVariables();
 
+// The switches that a reader above has been asked for since forgetAsked(), set or not. What a stretch of the program did can have been changed by
+// these alone; a save point (save_point.h) keeps them with their values.
+void forgetAsked();
+std::vector<std::string> asked();
+
 }}  // namespace ts::env

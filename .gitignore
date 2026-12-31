@@ -1,5 +1,12 @@
 /build/
 /tesseract-asm
+/metatesseract-asm
+/tesseract-trial
 /tesseract-model
 /second-layer
 /late-steps
+/own-copy
+/shared-flow
+/evidence-stage
+/evidence-check
+__pycache__/

@@ -1,11 +1,13 @@
 #include "p2_selfqa.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 
 #include "p2_json.h"
+#include "second_layer_parallel.h"
 #include "steady_sort.h"
 
 namespace ts {
@@ -14,7 +16,7 @@ namespace p2 {
 const char* const kSqaBinName[kSqaBins] = {"lt0.1x", "0.1-0.5x", "0.5-1.5x", "1.5-3x", "3-10x", "gt10x"};
 
 namespace {
-constexpr uint32_t kHistMax = 100000;
+constexpr uint32_t kHistMax = 2000;     // the valley and the peak are looked for below
 const double kEdges[kSqaBins + 1] = {0, 0.1, 0.5, 1.5, 3, 10, 1e18};
 }  // namespace
 
@@ -35,7 +37,7 @@ double sqaQv(uint64_t bad, uint64_t positions) {
 }
 
 void SelfQa::prepare(const std::vector<std::string>& records, const std::vector<std::string>& names,
-                     const std::vector<std::string>& spike) {
+                     const std::vector<std::string>& spike, int threads) {
     recs_.clear();
     names_.clear();
     short_.clear();
@@ -45,12 +47,21 @@ void SelfQa::prepare(const std::vector<std::string>& records, const std::vector<
         recs_.push_back(&records[i]);
         names_.push_back(i < names.size() ? names[i] : std::string("record_") + std::to_string(i + 1));
         asmBases_ += records[i].size();
-        forEachCanon31(records[i].data(), records[i].size(), [&](size_t, uint64_t c) {
-            if (!sqaSampled(c, kSqaSample)) return;
-            table_.addAssembly(c);
-            ++asmPos_;
-        });
     }
+    constexpr size_t kPart = 64;             // records at a time; the counts are sums, whoever adds first
+    std::atomic<uint64_t> positions{0};
+    secondlayer::parallel((recs_.size() + kPart - 1) / kPart, threads, [&](size_t part) {
+        std::vector<std::vector<uint64_t>> of(ShardedCountTable::kShards);
+        for (size_t i = part * kPart; i < std::min(recs_.size(), (part + 1) * kPart); ++i)
+            forEachCanon31(recs_[i]->data(), recs_[i]->size(), [&](size_t, uint64_t c) {
+                if (sqaSampled(c, kSqaSample)) of[ShardedCountTable::shardOf(c)].push_back(c);
+            });
+        for (size_t s = 0; s < of.size(); ++s) {
+            table_.addAssemblyBatch(s, of[s].data(), of[s].size());
+            positions += of[s].size();
+        }
+    });
+    asmPos_ = positions;
     spike_.clear();
     for (const std::string& s : spike)
         forEachCanon31(s.data(), s.size(), [&](size_t, uint64_t c) {
@@ -70,24 +81,42 @@ void SelfQa::alsoWritten(const std::vector<std::string>& pieces) {
     short_.erase(std::unique(short_.begin(), short_.end()), short_.end());
 }
 
-SelfQaResult SelfQa::finish(uint64_t reads, uint64_t readBases) const {
+SelfQaResult SelfQa::finish(uint64_t reads, uint64_t readBases, int threads) const {
     const auto t0 = std::chrono::steady_clock::now();
     SelfQaResult r;
+    if (table_.gaveUp()) { r.error = "not enough memory"; return r; }
     r.ran = true;
     r.asmRecords = recs_.size();
     r.asmBases = asmBases_;
     r.reads = reads;
     r.readBases = readBases;
+    r.sample = std::max(kSqaSample, table_.sample());
     r.asmPos = asmPos_;
+    r.spikeRef = spike_.size();
+    if (r.sample > kSqaSample) {                      // of the words that were counted
+        std::atomic<uint64_t> positions{0};
+        secondlayer::parallel(recs_.size(), threads, [&](size_t i) {
+            uint64_t n = 0;
+            forEachCanon31(recs_[i]->data(), recs_[i]->size(), [&](size_t, uint64_t c) { n += sqaSampled(c, r.sample); });
+            positions += n;
+        });
+        r.asmPos = positions;
+        r.spikeRef = static_cast<uint64_t>(std::count_if(spike_.begin(), spike_.end(), [&](uint64_t c) { return sqaSampled(c, r.sample); }));
+    }
     r.tableDistinct = table_.distinct();
     r.tableBytes = table_.memoryBytes();
 
     // histogram of read counts (sampled distinct k-mers seen in the reads), first local minimum from 2,
     // and the peak above it (kqa.cpp, unchanged)
-    std::vector<uint64_t> h(kHistMax + 1, 0);
-    table_.forEach([&](uint64_t, uint32_t rc, uint16_t) {
-        if (rc) ++h[std::min(rc, kHistMax)];
+    constexpr size_t kShards = ShardedCountTable::kShards;
+    std::vector<std::vector<uint64_t>> hs(kShards, std::vector<uint64_t>(kHistMax + 1, 0));
+    secondlayer::parallel(kShards, threads, [&](size_t s) {
+        table_.forEach(s, [&](uint64_t, uint32_t rc, uint16_t) {
+            if (rc) ++hs[s][std::min(rc, kHistMax)];
+        });
     });
+    std::vector<uint64_t> h(kHistMax + 1, 0);
+    for (const auto& x : hs) for (size_t c = 0; c < h.size(); ++c) h[c] += x[c];
     uint32_t valley = 2;
     while (valley + 1 < 1000 && h[valley] >= h[valley + 1]) ++valley;
     uint32_t peak = valley;
@@ -97,14 +126,17 @@ SelfQaResult SelfQa::finish(uint64_t reads, uint64_t readBases) const {
 
     auto isSpike = [&](uint64_t k) { return std::binary_search(spike_.begin(), spike_.end(), k); };
     std::vector<uint32_t> spikeCounts;
-    table_.forEach([&](uint64_t key, uint32_t c, uint16_t a) {
+    struct Part { SelfQaResult sum; std::vector<uint32_t> spikeCounts; };
+    std::vector<Part> parts(kShards);
+    secondlayer::parallel(kShards, threads, [&](size_t s) { table_.forEach(s, [&](uint64_t key, uint32_t c, uint16_t a) {
+        SelfQaResult& r = parts[s].sum;
         if (a) {
             if (c == 0) r.asmRead0 += a;
             if (c < valley) r.asmBelowValley += a;
         }
         if (c >= valley && !spike_.empty() && isSpike(key)) {
             ++r.spikeSolid;
-            spikeCounts.push_back(c);
+            parts[s].spikeCounts.push_back(c);
             if (a) ++r.spikeInAsm;
             return;
         }
@@ -119,11 +151,19 @@ SelfQaResult SelfQa::finish(uint64_t reads, uint64_t readBases) const {
             if (held) ++r.solidFound; else ++r.missBin[b];
             if (held && !a && b == kSqaBins - 1) ++r.shortHi;
         }
-    });
+    }); });
+    for (const Part& p : parts) {
+        const SelfQaResult& x = p.sum;
+        r.asmRead0 += x.asmRead0; r.asmBelowValley += x.asmBelowValley;
+        r.spikeSolid += x.spikeSolid; r.spikeInAsm += x.spikeInAsm;
+        r.solid += x.solid; r.solidFound += x.solidFound; r.shortHi += x.shortHi;
+        for (int b = 0; b < kSqaBins; ++b) { r.solidBin[b] += x.solidBin[b]; r.missBin[b] += x.missBin[b]; }
+        r.missingHi.insert(r.missingHi.end(), x.missingHi.begin(), x.missingHi.end());
+        spikeCounts.insert(spikeCounts.end(), p.spikeCounts.begin(), p.spikeCounts.end());
+    }
     r.completeness = r.solid ? static_cast<double>(r.solidFound) / static_cast<double>(r.solid) : 0;
     r.qvRead0 = sqaQv(r.asmRead0, r.asmPos);
     r.qvSolid = sqaQv(r.asmBelowValley, r.asmPos);
-    r.spikeRef = spike_.size();
     ::steady::sort(spikeCounts.begin(), spikeCounts.end());
     r.spikeMedianCn = spikeCounts.empty() ? 0 : static_cast<double>(spikeCounts[spikeCounts.size() / 2]) / peak;
     r.alarm = r.missingBpEst(kSqaBins - 1) >= kSqaAlarmBp;
@@ -133,15 +173,17 @@ SelfQaResult SelfQa::finish(uint64_t reads, uint64_t readBases) const {
     });
 
     // per record (kqa .contigs.tsv) and read-absent windows (kqa .absent.bed)
-    for (size_t ci = 0; ci < recs_.size(); ++ci) {
+    r.contigs.resize(recs_.size());
+    std::vector<std::vector<std::pair<std::pair<long, long>, long>>> windows(recs_.size());
+    secondlayer::parallel(recs_.size(), threads, [&](size_t ci) {
         const std::string& s = *recs_[ci];
-        SqaContig q;
+        SqaContig& q = r.contigs[ci];
         q.name = names_[ci];
         q.len = s.size();
         std::vector<uint32_t> cs;
         long ws = -1, we = -1, cnt = 0;
         forEachCanon31(s.data(), s.size(), [&](size_t p, uint64_t k) {
-            if (!sqaSampled(k, kSqaSample)) return;
+            if (!sqaSampled(k, r.sample)) return;
             const uint32_t rc = table_.readCount(k);
             ++q.sampled;
             if (rc == 0) ++q.read0;
@@ -150,18 +192,19 @@ SelfQaResult SelfQa::finish(uint64_t reads, uint64_t readBases) const {
             if (rc == 0) {
                 if (ws >= 0 && static_cast<long>(p) <= we + 200) { we = static_cast<long>(p) + kK; ++cnt; }
                 else {
-                    if (ws >= 0) { r.absentWindows.push_back({q.name, {ws, we}}); r.absentCounts.push_back(cnt); }
+                    if (ws >= 0) windows[ci].push_back({{ws, we}, cnt});
                     ws = static_cast<long>(p); we = ws + kK; cnt = 1;
                 }
             }
         });
-        if (ws >= 0) { r.absentWindows.push_back({q.name, {ws, we}}); r.absentCounts.push_back(cnt); }
+        if (ws >= 0) windows[ci].push_back({{ws, we}, cnt});
         if (!cs.empty()) {
             std::nth_element(cs.begin(), cs.begin() + static_cast<long>(cs.size() / 2), cs.end());
             q.medianCn = static_cast<double>(cs[cs.size() / 2]) / peak;
         }
-        r.contigs.push_back(q);
-    }
+    });
+    for (size_t ci = 0; ci < windows.size(); ++ci)
+        for (const auto& w : windows[ci]) { r.absentWindows.push_back({names_[ci], w.first}); r.absentCounts.push_back(w.second); }
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return r;
 }
@@ -173,7 +216,7 @@ std::string selfQaSummaryTsv(const SelfQaResult& r) {
     auto u = [&](uint64_t x) { return std::to_string(x); };
     auto f = [&](double x, int p) { std::snprintf(b, sizeof b, "%.*f", p, x); return std::string(b); };
     kv("k", u(kK));
-    kv("sample", u(kSqaSample));
+    kv("sample", u(r.sample));
     kv("asm_records", u(r.asmRecords));
     kv("asm_bases", u(r.asmBases));
     kv("read_bases", u(r.readBases));
@@ -227,10 +270,10 @@ std::string selfQaJson(const SelfQaResult& r) {
         o.str("error", r.error);
         return o.done();
     }
-    o.str("method", "kqa port: canonical 31-mers hash-sampled 1 in 8; contigs.fasta records >= 500 bp; "
+    o.str("method", "kqa port: canonical 31-mers hash-sampled 1 in " + std::to_string(r.sample) + "; contigs.fasta records >= 500 bp; "
                     "every base of the raw input reads; spike-in reference PhiX174 NC_001422.1");
     o.u("k", kK);
-    o.u("sample", kSqaSample);
+    o.u("sample", r.sample);
     o.u("min_record_length", kSqaMinRecord);
     o.u("asm_records", r.asmRecords);
     o.u("asm_bases", r.asmBases);

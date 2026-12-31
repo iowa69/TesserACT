@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "envflags.h"
+#include "memory_plan.h"
 #include "p2_json.h"
 #include "p2_phix.h"
 #include "util.h"
@@ -63,6 +64,14 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
     const EmitBOptions& o = st.opt;
     if (!o.needsReadPass() || !in.seqs) return false;
 
+    const bool lean = memplan::lean();
+    // The self-check only reports: no run ends for it.
+    const auto withoutSelfQa = [&st] {
+        st.sqa = SelfQaResult();
+        st.sqa.error = "not enough memory";
+        util::leftOut("self-check", st.sqa.error);
+    };
+
     // ---- consumers of the raw read pass --------------------------------------------------------
     std::unique_ptr<EndsAudit> audit;
     FixedCountTable endKmers;
@@ -76,10 +85,16 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
         ei.insert = in.insert;
         ei.threads = in.threads;
         audit.reset(new EndsAudit(ei));
+        if (in.room) in.room(audit->bytes(), "the check of the contig ends");
         audit->computeStructure();
-        audit->addRawKeys(endKmers);
+        if (lean) {
+            size_t most = audit->mostRawKeys();
+            for (const std::string& s : in.stretches) most += s.size();
+            endKmers.expect(most);
+        }
+        audit->addRawKeys(endKmers, lean ? in.threads : 1);
         for (const std::string& s : in.stretches) forEachCanon31(s.data(), s.size(), [&](size_t, uint64_t c) { endKmers.addKey(c); });
-        endKmers.freeze();
+        endKmers.freeze(true, in.threads);
         sinks.exact = &endKmers;
         // the locus pools' raw reads, fetched by their store index while the files stream past
         sinks.wantBits = &audit->poolBits();
@@ -90,11 +105,24 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
     readFileLayout(in.libraries, readFiles, sinks.layout);
     std::unique_ptr<SelfQa> sqa;
     if (o.selfQa) {
-        sqa.reset(new SelfQa);
-        sqa->prepare(*in.seqs, *in.names, {std::string(kPhiX174)});
-        sqa->alsoWritten(in.shortPieces);
-        sinks.sampled = &sqa->table();
-        sinks.sampleS = kSqaSample;
+        try {
+            sqa.reset(new SelfQa);
+            if (lean) {                               // what the reading of the reads and the texts with their small letters leave, and a reserve
+                double letters = 0;
+                for (const std::string& s : *in.seqs) letters += static_cast<double>(s.size());
+                const double free = static_cast<double>(util::freeMemoryBytes()), room = 0.9 * free - memplan::reading(in.threads) - letters;
+                sqa->keepSmall(free > 0 ? static_cast<size_t>(std::max(1.0, room / ShardedCountTable::kMostBytes)) : 0);
+                if (free > 0) std::fprintf(stderr, "[memory] self-check: room for %.0f MB, in use %.0f MB, free %.0f MB\n", std::max(0.0, room) / 1048576, static_cast<double>(util::currentMemoryBytes()) / 1048576, free / 1048576);
+            }
+            sqa->prepare(*in.seqs, *in.names, {std::string(kPhiX174)}, in.threads);
+            sqa->alsoWritten(in.shortPieces);
+            sinks.sampled = &sqa->table();
+            sinks.sampleS = kSqaSample;
+        } catch (const std::bad_alloc&) {
+            if (!lean) throw;
+            sqa.reset();
+            withoutSelfQa();
+        }
     }
     om2::DetectSketch sketch;
     std::unordered_map<uint64_t, uint32_t> slot;
@@ -133,7 +161,7 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
     if (!passOk) {
         const std::string why = st.rp.error.empty() ? std::string("read pass did not run") : st.rp.error;
         if (o.endsAudit()) st.endsError = why;
-        if (o.selfQa) { st.sqa.ran = false; st.sqa.error = why; }
+        if (o.selfQa && st.sqa.error.empty()) { st.sqa.ran = false; st.sqa.error = why; }
         if (o.detect && st.det.error.empty()) st.det.error = why;
         return false;
     }
@@ -165,7 +193,9 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
             replaced = true;
         }
         std::string err;
-        if (putFile(in.outDir + "/ends.tsv", endsTsv(rows, *in.names, *in.seqs), err)) {
+        if (in.tipsOnly) {
+            st.endsRan = true;
+        } else if (putFile(in.outDir + "/ends.tsv", endsTsv(rows, *in.names, *in.seqs), err)) {
             st.endsRan = true;
         } else {
             st.endsError = err;
@@ -173,9 +203,19 @@ bool runEmitBRecords(const EmitBRecords& in, EmitBState& st, std::vector<std::st
         }
     }
     if (sqa) {
-        st.sqa = sqa->finish(st.rp.reads, st.rp.bases);
+        try {
+            st.sqa = sqa->finish(st.rp.reads, st.rp.bases, in.threads);
+        } catch (const std::bad_alloc&) {
+            if (!lean) throw;
+            st.sqa = SelfQaResult();
+        }
+        sqa.reset();
         std::string err;
-        if (!writeSelfQaFiles(in.outDir, st.sqa, err) && st.fileError.empty()) st.fileError = err;
+        if (!st.sqa.ran) withoutSelfQa();
+        else if (!writeSelfQaFiles(in.outDir, st.sqa, err) && st.fileError.empty()) st.fileError = err;
+        if (st.sqa.sample > kSqaSample)
+            std::fprintf(stderr, "[p2-sqa] there was no memory for one word in %llu: the self-check has counted one in %llu, and its estimates are rougher\n",
+                         static_cast<unsigned long long>(kSqaSample), static_cast<unsigned long long>(st.sqa.sample));
     }
     if (o.detect && st.det.error.empty()) {
         std::vector<om2::DetectModelScore> sc;

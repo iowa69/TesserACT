@@ -1,4 +1,5 @@
 #include "weak_kmer.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,10 +10,14 @@
 #include <thread>
 
 #include "counter.h"
+#include "mate_words.h"
+#include "envflags.h"
 #include "steady_sort.h"
 
 namespace ts {
 namespace weakk {
+
+bool localFloor() { return env::integer("TESSERACT_LOCAL_FLOOR", 0) == 1; }
 
 double poissonUpper(double n, double confidence) {
     if (n < 0) n = 0;
@@ -97,7 +102,7 @@ ErrorRates measureErrorRates(const KmerCounter& counter, const SequenceStore& re
         }
         for (int c = 0; c < 2; ++c) { wrong[c] += w[c]; seen[c] += n[c]; }
     };
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 1; t < threads; ++t) pool.emplace_back(worker);
     worker();
     for (auto& th : pool) th.join();
@@ -146,7 +151,7 @@ double wrongBaseProbability(const JoinEvidence& e) {
     return 1.0 - std::pow(1.0 - perBase, e.uncovered) * (1.0 - flank);
 }
 
-Verdict decide(const JoinEvidence& e, double share) {
+Verdict decide(const JoinEvidence& e, double share, bool lettersApart) {
     if (e.sameEnd) return Verdict::Hairpin;
     if (e.partners > 1) return Verdict::SeveralPartners;
     if (!(share <= maxFalse())) return share >= 1.0 ? Verdict::NoCalibration : Verdict::FalseShare;
@@ -157,12 +162,12 @@ Verdict decide(const JoinEvidence& e, double share) {
         if (own <= rival) return false;
         return std::pow(std::max(e.errorRate, 1e-12) / 3.0, own - rival) <= maxFalse();
     };
-    if (!beaten(e.fragments, e.rivalFragments)) return Verdict::SeveralSequences;
-    if (e.uncovered > 0 && !beaten(e.fragments, e.weakRival)) return Verdict::WeakRival;
+    if (!beaten(e.fragments, e.rivalFragments) && !(lettersApart && e.rivalSameLength)) return Verdict::SeveralSequences;
+    if (e.uncovered > 0 && !beaten(e.fragments, e.weakRival) && !(lettersApart && e.weakRival <= e.fragments)) return Verdict::WeakRival;
     // A molecule that disagrees with its own flanks is damaged, or comes from another copy. Longer
     // words would tie the join to its version of the flank.
     if (e.minorityRead) return Verdict::MinorityRead;
-    if (wrongBaseProbability(e) > maxFalse()) return Verdict::UnsureBases;
+    if (!lettersApart && wrongBaseProbability(e) > maxFalse()) return Verdict::UnsureBases;
     return Verdict::Admit;
 }
 
@@ -188,7 +193,7 @@ struct Holder {
 
 template <typename Fn>
 void parallel(int threads, Fn&& fn) {
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 1; t < threads; ++t) pool.emplace_back(fn, t);
     fn(0);
     for (auto& th : pool) th.join();
@@ -203,7 +208,7 @@ std::string revcomp(const std::string& s) {
 }  // namespace
 
 std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceStore& reads, int k,
-                                    uint32_t cutoff, int threads, int mode, Stats& stats) {
+                                    uint32_t cutoff, int threads, int mode, Stats& stats, const MateWords* molecules) {
     std::vector<Admitted> out;
     stats.k = k;
     stats.cutoff = cutoff;
@@ -223,10 +228,55 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
         return n;
     };
 
+    // TESSERACT_LOCAL_FLOOR: is this vacant end real sequence that the reads stop showing, or the tip of a damaged copy?
+    // `back` is the end's reverse complement; the walk leaves the end for as many steps as one read has words (k at least).
+    //   * Every error is a damaged copy of what others show. A path that leaves a deeper one is taken for its copy, however
+    //     many reads show it: some motifs make the same error in one read of five, so no mean error rate tells the two apart.
+    //   * Two ways in within k steps: the end belongs to two places, and nothing says which of them goes on.
+    //   * The path may end on the way: an island of words between two thin places, or debris. One read can spell all of it, so
+    //     it may be a copy with several errors that never meets the deep path again; some word of it then has only one of
+    //     them, and a deeper variant of one letter. `far` receives the other end of an island.
+    const bool local = localFloor();
+    const int reach = std::max(k, static_cast<int>(reads.maxReadLength()) - k + 1);
+    auto damagedCopy = [&](const Kmer& x) {
+        const uint32_t own = count(x);
+        for (int p = 0; p < k; ++p) for (uint64_t d = 1; d < 4; ++d) {
+            Kmer y = x;
+            y.w[p >> 5] ^= d << ((p & 31) * 2);
+            if (count(y) > own) return true;
+        }
+        return false;
+    };
+    auto credibleEnd = [&](const Kmer& back, Kmer& far, char& island) {
+        Kmer cur = back;
+        for (int step = 0; step < reach; ++step) {
+            Kmer next;
+            const int ways = successors(cur, &next);
+            if (ways > 1) return step >= k;
+            if (ways == 0) {
+                far = cur;
+                island = 1;
+                cur = back;
+                for (int i = 0; ; ++i) {
+                    if (damagedCopy(cur)) return false;
+                    if (i == step) return true;
+                    successors(cur, &next);
+                    cur = next;
+                }
+            }
+            const Kmer fwd = reverseComplement(next, k);
+            const uint32_t own = count(cur);
+            for (int b = 0; b < 4; ++b) if (count(pushBack(fwd, b, k)) > own) return false;
+            cur = next;
+        }
+        return true;
+    };
+
     // 1. Vacant ends, oriented so that the end is on the right. "Clean": the k steps behind the
     //    end are one unbranched path, so the end is not the tip of a damaged copy of something
     //    deeper and the word at the end belongs to one place.
     std::vector<Kmer> clean, tips;
+    std::vector<std::pair<Kmer, Kmer>> islands;   // TESSERACT_LOCAL_FLOOR: an end and the other end of its island
     std::atomic<size_t> nextShard{0}, solidCount{0};
     std::mutex mu;
     parallel(threads, [&](int) {
@@ -242,6 +292,7 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                 for (int o = 0; o < (rc == key ? 1 : 2); ++o) {
                     const Kmer end = o ? rc : key;
                     if (successors(end, nullptr) != 0) continue;
+                    if (local) { lt.push_back(end); continue; }   // judged below
                     // Walk back = walk forward on the other strand.
                     Kmer cur = o ? key : rc;
                     bool ok = true;
@@ -259,6 +310,20 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
         clean.insert(clean.end(), lc.begin(), lc.end());
         tips.insert(tips.end(), lt.begin(), lt.end());
     });
+    if (local) {
+        std::vector<Kmer> all;
+        all.swap(tips);
+        std::vector<char> good(all.size(), 0), isle(all.size(), 0);
+        std::vector<Kmer> far(all.size());
+        std::atomic<size_t> next{0};
+        parallel(threads, [&](int) {
+            for (size_t i; (i = next.fetch_add(1)) < all.size();) good[i] = credibleEnd(reverseComplement(all[i], k), far[i], isle[i]);
+        });
+        for (size_t i = 0; i < all.size(); ++i) {
+            (good[i] ? clean : tips).push_back(all[i]);
+            if (good[i] && isle[i]) islands.push_back({all[i], far[i]});
+        }
+    }
     ::steady::sort(clean.begin(), clean.end());   // independent of thread and shard order
     KmerTable endIndex;                      // oriented k-mer -> 1 + index, tips after the clean ones
     endIndex.reserve(clean.size() + tips.size());
@@ -280,7 +345,7 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
     std::vector<Holder> holders;
     std::vector<Witness> wit;
     std::vector<std::pair<uint32_t, Kmer>> occ;
-    std::atomic<size_t> nextRead{0}, landTip{0};
+    std::atomic<size_t> nextRead{0}, nextPair{0}, landTip{0};
     parallel(threads, [&](int) {
         std::vector<Witness> lw;
         std::vector<std::pair<uint32_t, Kmer>> lo;
@@ -289,13 +354,12 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
         std::vector<char> valid;
         size_t lt = 0;
         constexpr size_t kBlock = 1024;   // work hand-out only
-        for (;;) {
-            const size_t from = nextRead.fetch_add(kBlock);
-            if (from >= reads.size()) break;
-            for (size_t rd = from; rd < std::min(reads.size(), from + kBlock); ++rd) {
-                const int len = static_cast<int>(reads.length(rd));
+        // `rd`: the read, or the first read of the pair that `whole` shows as one text (mate_words.h).
+        auto look = [&](size_t rd, const MateWords::Whole* whole) {
+                const int len = whole ? static_cast<int>(whole->text.size()) : static_cast<int>(reads.length(rd));
                 const int m = len - k + 1;
-                if (m < 3) continue;
+                if (m < 3) return;
+                auto baseAt = [&](int p) { return whole ? static_cast<int>(whole->text[static_cast<size_t>(p)]) : reads.baseAt(rd, static_cast<uint32_t>(p)); };
                 f.assign(static_cast<size_t>(m), Kmer());
                 r.assign(static_cast<size_t>(m), Kmer());
                 valid.assign(static_cast<size_t>(m), 0);
@@ -303,7 +367,7 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                 int run = 0;
                 bool any = false;
                 for (int p = 0; p < len; ++p) {
-                    const int c = reads.baseAt(rd, static_cast<uint32_t>(p));
+                    const int c = baseAt(p);
                     if (c < 0) { run = 0; x = 0; y = 0; continue; }
                     x = pushBack(x, c, k);
                     y = pushFrontRc(y, c, k);
@@ -312,14 +376,14 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                     f[i] = x; r[i] = y; valid[i] = 1;
                     any = any || maybe(x) || maybe(y);
                 }
-                if (!any) continue;
+                if (!any) return;
                 bool atEnd = false;
                 for (int p = 0; p < m && !atEnd; ++p) {
                     const size_t i = static_cast<size_t>(p);
                     if (!valid[i]) continue;
                     for (const Kmer& x : {f[i], r[i]}) { const uint32_t e = endOf(x); atEnd = atEnd || (e != 0 && e != tipMark); }
                 }
-                if (!atEnd) continue;
+                if (!atEnd) return;
                 // Does this read leave the majority anywhere? Along the whole read, both ways: the
                 // base it adds against the base most others add.
                 bool minority = false;
@@ -332,7 +396,9 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                         for (int b = 0; b < 4; ++b) {
                             Kmer y = x;
                             y.w[0] = (y.w[0] & ~uint64_t{3}) | static_cast<uint64_t>(b);
-                            if (y != x && count(y) > own) minority = true;
+                            if (y == x) continue;
+                            const uint32_t n = count(y);
+                            if (n > own) minority = true;
                         }
                     }
                 }
@@ -341,7 +407,7 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                     if (!valid[i]) continue;
                     for (const Kmer& x : {f[i], r[i]}) {
                         const uint32_t e = endOf(x);
-                        if (e != 0 && e != tipMark) lh.push_back({e - 1, fragmentOf(rd), minority});
+                        if (e != 0 && e != tipMark && !whole) lh.push_back({e - 1, fragmentOf(rd), minority});
                     }
                 }
                 // How many fragments besides this one show a k-mer. Both mates of a fragment count
@@ -349,8 +415,12 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                 own.clear();
                 auto others = [&](Kmer z) {
                     if (own.empty()) {
-                        for (int p = 0; p < m; ++p) if (valid[static_cast<size_t>(p)]) own.push_back(canonical(f[static_cast<size_t>(p)], k));
-                        if (reads.hasMate(rd)) {
+                        for (int p = 0; p < m; ++p) {
+                            if (!valid[static_cast<size_t>(p)]) continue;
+                            own.push_back(canonical(f[static_cast<size_t>(p)], k));
+                            if (whole && p >= whole->second && p + k <= whole->first) own.push_back(own.back());   // both reads show it
+                        }
+                        if (!whole && reads.hasMate(rd)) {
                             const size_t mt = reads.mateOf(rd);
                             Kmer w = 0;
                             int good = 0;
@@ -389,7 +459,7 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                         w.a = a - 1; w.b = b - 1; w.read = static_cast<uint32_t>(rd);
                         for (int p = i; p < j + k; ++p) {
                             const int q = dir ? len - 1 - p : p;
-                            const int c = reads.baseAt(rd, static_cast<uint32_t>(q));
+                            const int c = baseAt(q);
                             w.seq.push_back(codeBase(dir ? 3 - c : c));
                         }
                         w.minority = minority;
@@ -397,8 +467,11 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                         const ErrorRates& er = counter.weakErrorRates();
                         auto right = [&](int p) {   // P(base p of the walk is right)
                             const int q = dir ? len - 1 - p : p;
-                            return 1.0 - (!er.byQuality ? er.all
-                                : reads.confidentAt(rd, static_cast<uint32_t>(q)) ? er.confident : er.other);
+                            if (!er.byQuality) return 1.0 - er.all;
+                            const bool good = !whole ? reads.confidentAt(rd, static_cast<uint32_t>(q))
+                                : (q < whole->first && reads.confidentAt(rd, static_cast<uint32_t>(q))) ||
+                                  (q >= whole->second && reads.confidentAt(rd + 1, static_cast<uint32_t>(len - 1 - q)));
+                            return 1.0 - (good ? er.confident : er.other);
                         };
                         for (int p = i + k; p < j; ++p) w.survival *= right(p);   // bases neither flank covers
                         // Outwards from both ends to the first k-mer another fragment shows; the bases
@@ -415,7 +488,18 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                         i = j - 1;
                     }
                 }
-            }
+        };
+        for (;;) {
+            const size_t from = nextRead.fetch_add(kBlock);
+            if (from >= reads.size()) break;
+            for (size_t rd = from; rd < std::min(reads.size(), from + kBlock); ++rd) look(rd, nullptr);
+        }
+        MateWords::Whole whole;
+        while (molecules) {
+            const size_t from = nextPair.fetch_add(kBlock);
+            if (from >= reads.pairCount()) break;
+            for (size_t i = from; i < std::min(reads.pairCount(), from + kBlock); ++i)
+                if (molecules->whole(reads, i, k, whole)) look(2 * i, &whole);
         }
         landTip += lt;
         std::lock_guard<std::mutex> lock(mu);
@@ -449,6 +533,14 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
         ::steady::sort(id.begin(), id.end());
         return static_cast<int>(std::unique(id.begin(), id.end()) - id.begin());
     };
+    auto surest = [](const std::vector<const Witness*>& v) { double p = 0; for (const Witness* w : v) p = std::max(p, w->survival * w->flankSurvival); return p; };
+    // TESSERACT_LOCAL_FLOOR: ends that hang together, over an island or over an admitted join.
+    std::vector<uint32_t> group(local ? clean.size() : 0);
+    for (size_t i = 0; i < group.size(); ++i) group[i] = static_cast<uint32_t>(i);
+    auto groupOf = [&](uint32_t e) { while (group[e] != e) e = group[e] = group[group[e]]; return e; };
+    auto unite = [&](uint32_t a, uint32_t b) { a = groupOf(a); b = groupOf(b); group[std::max(a, b)] = std::min(a, b); };
+    struct Pending { uint32_t end; std::vector<Admitted> words; };
+    std::vector<Pending> pending;
     for (const auto& j : joins) {
         // The best-supported sequence; the map order breaks ties the same way on every run (a tie
         // is refused anyway).
@@ -458,9 +550,10 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
         e.fragments = 0;
         for (const auto& s : j.second) {
             const int n = fragmentsOf(s.second);
-            if (n > e.fragments) { e.rivalFragments = e.fragments; e.fragments = n; seq = &s.first; who = &s.second; }
+            if (n > e.fragments || (local && n == e.fragments && surest(s.second) > surest(*who))) { e.rivalFragments = e.fragments; e.fragments = n; seq = &s.first; who = &s.second; }
             else e.rivalFragments = std::max(e.rivalFragments, n);
         }
+        for (const auto& s : j.second) e.rivalSameLength = e.rivalSameLength && s.first.size() == seq->size();
         e.sameEnd = j.first.first == j.first.second;
         e.partners = std::max(degree[j.first.first], degree[j.first.second]);
         e.uncovered = std::max(0, static_cast<int>(seq->size()) - 2 * k);
@@ -500,7 +593,7 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
                 }
             }
         }
-        const Verdict v = decide(e, stats.falseShare);
+        const Verdict v = decide(e, stats.falseShare, local);
         ++stats.verdicts[static_cast<int>(v)];
         if (mode == 2) {
             std::fprintf(stderr, "  [weak_kmer_join] k=%d verdict=%s run=%d uncovered=%d fragments=%d rival=%d "
@@ -510,11 +603,97 @@ std::vector<Admitted> findWitnessed(const KmerCounter& counter, const SequenceSt
         }
         if (v != Verdict::Admit) continue;
         if (e.flankRisk > 0) ++stats.ownFlank;
+        if (local) { unite(j.first.first, j.first.second); pending.push_back({j.first.first, {}}); }
+        std::vector<Admitted>& into = local ? pending.back().words : out;
         for (size_t p = 1; p + static_cast<size_t>(k) < seq->size(); ++p) {
             const Kmer x = canonical(stringToKmer(seq->substr(p, static_cast<size_t>(k)), k, okk), k);
             const uint32_t c = counter.countOf(x);
-            if (c > 0 && c < cutoff) out.push_back({x, c});
+            if (c > 0 && c < cutoff) into.push_back({x, c});
         }
+    }
+    // 4. TESSERACT_LOCAL_FLOOR: ends that no single read answers. The lone words of two reads that overlap by just under k + 1
+    //    bases stand in a row without a solid word between them. From such an end every way over lone words is followed to the
+    //    first solid word: when all of them come to one and the same open end, at one distance, and the ways back from there
+    //    come to this end only, the two are neighbours by the rule of step 3. Arms of equal length differ in letters only.
+    //    The chance joins of step 3 are spread over all proposals, the chains among them.
+    if (local) {
+        struct Way { uint32_t to = 0; std::string seq; };          // to: 1 + index of the end reached, 0 = none or several
+        std::vector<Way> way(clean.size());
+        const size_t most = 4 * static_cast<size_t>(reads.maxReadLength());   // work limit: what a few reads can spell
+        std::atomic<size_t> nextEnd{0};
+        parallel(threads, [&](int) {
+            struct Node { Kmer x; uint32_t from, dist; };
+            std::vector<Node> node;
+            std::map<Kmer, uint32_t> at;
+            for (;;) {
+                const size_t i = nextEnd.fetch_add(1);
+                if (i >= clean.size()) break;
+                if (degree[i] != 0) continue;
+                node.assign(1, {clean[i], 0, 0});
+                at.clear();
+                bool sound = true;
+                uint32_t last = 0, lastDist = 0;
+                Kmer landing;
+                for (size_t q = 0; q < node.size() && sound; ++q) {
+                    for (int b = 0; b < 4 && sound; ++b) {
+                        const Kmer y = pushBack(node[q].x, b, k);
+                        const uint32_t c = count(y), d = node[q].dist + 1;
+                        if (c == 0) continue;
+                        if (c >= cutoff) {
+                            if (last == 0 && lastDist == 0) { landing = y; last = static_cast<uint32_t>(q); lastDist = d; }
+                            else sound = landing == y && lastDist == d;
+                            continue;
+                        }
+                        const auto it = at.find(y);
+                        if (it != at.end()) { sound = node[it->second].dist == d; continue; }
+                        at.emplace(y, static_cast<uint32_t>(node.size()));
+                        node.push_back({y, static_cast<uint32_t>(q), d});
+                        sound = node.size() <= most;
+                    }
+                }
+                if (!sound || lastDist == 0) continue;
+                const uint32_t e = endIndex.get(reverseComplement(landing, k));
+                if (e == 0 || e == tipMark || e == i + 1) continue;
+                std::string tail(1, codeBase(static_cast<int>(landing.w[0] & 3)));
+                for (uint32_t q = last; q != 0; q = node[q].from) tail.push_back(codeBase(static_cast<int>(node[q].x.w[0] & 3)));
+                way[i].seq = kmerToString(clean[i], k) + std::string(tail.rbegin(), tail.rend());
+                way[i].to = e;
+            }
+        });
+        for (size_t i = 0; i < way.size(); ++i) stats.chains += way[i].to > i + 1;
+        cal.proposed += static_cast<double>(stats.chains);
+        const bool sure = std::max(falseShare(cal), counter.weakErrorRates().rawFalseShare) <= maxFalse();
+        for (size_t i = 0; i < way.size(); ++i) {
+            if (way[i].to <= i + 1) continue;                      // each pair once, from its smaller end
+            const Way& other = way[way[i].to - 1];
+            const bool both = other.to == i + 1 && other.seq.size() == way[i].seq.size();
+            if (mode == 2) std::fprintf(stderr, "  [weak_kmer_chain] k=%d verdict=%s seq=%s\n", k, !sure ? "false_share" : both ? "admit" : "one_sided", way[i].seq.c_str());
+            if (!both || !sure) continue;
+            ++stats.chainsAdmitted;
+            unite(static_cast<uint32_t>(i), way[i].to - 1);
+            pending.push_back({static_cast<uint32_t>(i), {}});
+            bool okk = true;
+            for (size_t p = 1; p + static_cast<size_t>(k) < way[i].seq.size(); ++p) {
+                const Kmer x = canonical(stringToKmer(way[i].seq.substr(p, static_cast<size_t>(k)), k, okk), k);
+                const uint32_t c = counter.countOf(x);
+                if (c > 0 && c < cutoff) pending.back().words.push_back({x, c});
+            }
+        }
+        // An island is a stepping stone. Islands that only hang on each other hold no thin place of anything: what a deep
+        // sample has of them is debris that two reads share. The ends that hang together need one flank of k steps.
+        std::vector<char> stone(clean.size(), 0), held(clean.size(), 0);
+        for (const auto& s : islands) {
+            const uint32_t a = endIndex.get(s.first), b = endIndex.get(s.second);
+            stone[a - 1] = 1;
+            if (b != 0 && b != tipMark) unite(a - 1, b - 1);
+        }
+        for (uint32_t i = 0; i < clean.size(); ++i) if (!stone[i]) held[groupOf(i)] = 1;
+        for (const Pending& p : pending) {
+            if (held[groupOf(p.end)]) out.insert(out.end(), p.words.begin(), p.words.end());
+            else ++stats.adrift;
+        }
+        std::fprintf(stderr, "  k=%-3d [weak_kmer_chain] ends_without_a_read=%zu chains=%zu admit=%zu islands=%zu adrift=%zu\n", k,
+                     static_cast<size_t>(std::count(degree.begin(), degree.end(), 0)), stats.chains, stats.chainsAdmitted, islands.size(), stats.adrift);
     }
     ::steady::sort(out.begin(), out.end(), [](const Admitted& a, const Admitted& b) { return a.key < b.key; });
     out.erase(std::unique(out.begin(), out.end(), [](const Admitted& a, const Admitted& b) { return a.key == b.key; }), out.end());

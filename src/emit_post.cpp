@@ -1,4 +1,5 @@
 #include "emit_post.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -6,14 +7,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 
+#include "base_certainty.h"
 #include "envflags.h"
 #include "kmer.h"
+#include "second_layer_parallel.h"
 #include "steady_sort.h"
 
 namespace ts {
@@ -22,57 +26,65 @@ namespace ts {
 // Moved unchanged from assembler.cpp (release 1.3.0 lines 391-452), so the trim can be tested.
 // NOTE for flag-table (fix 16): the TESSERACT_RC_DOVETAIL function-local static moved with it.
 std::vector<Dovetail> findTerminalDovetails(const std::vector<std::string>& seqs,
-                                            size_t minOverlap, size_t window) {
+                                            size_t minOverlap, size_t window, int threads) {
     constexpr size_t kProbe = 32;
+    constexpr uint64_t kBase = 1099511628211ULL;
     std::vector<Dovetail> out;
     if (seqs.size() < 2 || minOverlap < kProbe) return out;
-    auto hash = [](const char* p) {
-        uint64_t h = 1469598103934665603ULL;
-        for (size_t i = 0; i < kProbe; ++i) { h ^= static_cast<unsigned char>(p[i]); h *= 1099511628211ULL; }
-        return h;
-    };
-    // index: hash of a 32-mer inside the PREFIX window of each oriented contig
-    struct Ent { uint32_t idx; uint32_t pos; bool rc; };
-    std::unordered_map<uint64_t, std::vector<Ent>> index;
-    std::vector<std::string> rcs(seqs.size());
-    for (size_t j = 0; j < seqs.size(); ++j) {
-        if (seqs[j].size() < minOverlap) continue;
-        rcs[j] = reverseComplement(seqs[j]);
-        for (int o = 0; o < 2; ++o) {
-            const std::string& t = o ? rcs[j] : seqs[j];
-            const size_t lim = std::min(window, t.size()) - kProbe + 1;
-            for (size_t p = 0; p < lim; ++p)
-                index[hash(t.data() + p)].push_back({static_cast<uint32_t>(j),
-                                                     static_cast<uint32_t>(p), o != 0});
-        }
-    }
-    // The index holds both orientations of every contig's PREFIX window, but the query
-    // below probed only the forward 3' end, so a head-to-head overlap (a's 5' end meeting
-    // b's 5' end) was structurally invisible. Probing rc(a)'s 3' end as well closes that
-    // class.
+    // The index holds the last 32-mer of every contig, the PREFIX windows of all contigs in both orientations go by once and
+    // are looked up: two words per contig are kept, not the windows.
+    // Probing rc(a)'s 3' end as well as a's finds the head-to-head overlaps (a's 5' end meeting b's 5' end).
     // ON by default since 1.3.0 (duplication LOSS -> tie on 146 isolates).
     // TESSERACT_RC_DOVETAIL=0 restores the forward-only probe.
     // 1.4-dev (fix 16): read per call through the envflags table, as flag-table's retrofit did at
     // the function's old home in assembler.cpp.
     const bool rcQuery = env::on("TESSERACT_RC_DOVETAIL", true);
+    uint64_t top = 1;                              // kBase ^ kProbe
+    for (size_t i = 0; i < kProbe; ++i) top *= kBase;
+    auto hash = [](const char* p) {
+        uint64_t h = 0;
+        for (size_t i = 0; i < kProbe; ++i) h = h * kBase + static_cast<unsigned char>(p[i]);
+        return h;
+    };
+    struct Ask { uint64_t word; uint32_t contig; bool rc; };
+    std::vector<std::string> rcs(seqs.size());
+    secondlayer::parallel(seqs.size(), threads, [&](size_t j) { if (seqs[j].size() >= minOverlap) rcs[j] = reverseComplement(seqs[j]); });
+    std::vector<Ask> asks;
     for (size_t i = 0; i < seqs.size(); ++i) {
         if (seqs[i].size() < minOverlap) continue;
         for (int qo = 0; qo < (rcQuery ? 2 : 1); ++qo) {
             const std::string& a = qo ? rcs[i] : seqs[i];
-            if (a.size() < minOverlap) continue;
-            auto it = index.find(hash(a.data() + a.size() - kProbe));
-            if (it == index.end()) continue;
-            for (const Ent& e : it->second) {
-                if (e.idx == i) continue;
-                const size_t L = static_cast<size_t>(e.pos) + kProbe;
-                if (L <= minOverlap) continue;
-                const std::string& b = e.rc ? rcs[e.idx] : seqs[e.idx];
-                if (L > a.size() || L > b.size()) continue;
-                if (std::memcmp(a.data() + a.size() - L, b.data(), L) != 0) continue;
-                out.push_back({i, e.idx, L, e.rc, qo != 0});
-            }
+            asks.push_back({hash(a.data() + a.size() - kProbe), static_cast<uint32_t>(i), qo != 0});
         }
     }
+    ::steady::sort(asks.begin(), asks.end(), [](const Ask& x, const Ask& y) {
+        return x.word != y.word ? x.word < y.word : x.contig != y.contig ? x.contig < y.contig : x.rc < y.rc; });
+    constexpr int kSlots = 22;                     // most windows end at this table
+    std::vector<uint64_t> known((size_t{1} << kSlots) / 64, 0);
+    auto slot = [](uint64_t word) { return (word * 0x9E3779B97F4A7C15ULL) >> (64 - kSlots); };
+    for (const Ask& q : asks) known[slot(q.word) >> 6] |= uint64_t{1} << (slot(q.word) & 63);
+    std::vector<std::vector<Dovetail>> found(seqs.size());
+    secondlayer::parallel(seqs.size(), threads, [&](size_t j) {
+        if (seqs[j].size() < minOverlap) return;
+        for (int o = 0; o < 2; ++o) {
+            const std::string& b = o ? rcs[j] : seqs[j];
+            const size_t lim = std::min(window, b.size()) - kProbe + 1;
+            uint64_t h = hash(b.data());
+            for (size_t p = 0; p < lim; ++p) {
+                if (p) h = h * kBase + static_cast<unsigned char>(b[p + kProbe - 1]) - top * static_cast<unsigned char>(b[p - 1]);
+                if (!(known[slot(h) >> 6] >> (slot(h) & 63) & 1)) continue;
+                const size_t L = p + kProbe;
+                if (L <= minOverlap) continue;
+                for (auto q = std::lower_bound(asks.begin(), asks.end(), h, [](const Ask& x, uint64_t w) { return x.word < w; }); q != asks.end() && q->word == h; ++q) {
+                    if (q->contig == j) continue;
+                    const std::string& a = q->rc ? rcs[q->contig] : seqs[q->contig];
+                    if (L > a.size() || std::memcmp(a.data() + a.size() - L, b.data(), L) != 0) continue;
+                    found[j].push_back({q->contig, j, L, o != 0, q->rc});
+                }
+            }
+        }
+    });
+    for (const auto& f : found) out.insert(out.end(), f.begin(), f.end());
     ::steady::sort(out.begin(), out.end(), [](const Dovetail& x, const Dovetail& y) {
         if (x.len != y.len) return x.len > y.len;      // longest first: it decides the end
         if (x.a != y.a) return x.a < y.a;
@@ -134,9 +146,38 @@ struct WindowFilter {
 
 }  // namespace
 
+// Where each of `wants` stands first in `text` (npos: nowhere), found in one pass over the text.
+static std::vector<size_t> firstPlaces(const std::string& text, const std::vector<std::string>& wants, int threads) {
+    constexpr size_t kWord = 8, none = std::string::npos;
+    const auto word = [](const char* p) { uint64_t w; std::memcpy(&w, p, kWord); return w * 0x9E3779B97F4A7C15ULL; };
+    std::vector<size_t> out(wants.size(), none);
+    std::vector<std::pair<uint64_t, size_t>> byWord;        // the first word of a want, the want
+    std::vector<char> known(1u << 16, 0);
+    for (size_t i = 0; i < wants.size(); ++i) {
+        if (wants[i].size() < kWord) { if (!wants[i].empty()) out[i] = text.find(wants[i]); continue; }
+        byWord.push_back({word(wants[i].data()), i});
+        known[byWord.back().first >> 48] = 1;
+    }
+    if (byWord.empty() || text.size() < kWord) return out;
+    ::steady::sort(byWord.begin(), byWord.end());
+    const size_t parts = static_cast<size_t>(std::max(1, threads)), starts = text.size() - kWord + 1;
+    std::vector<std::vector<size_t>> found(parts, std::vector<size_t>(wants.size(), none));
+    secondlayer::parallel(parts, threads, [&](size_t part) {
+        for (size_t p = starts * part / parts; p < starts * (part + 1) / parts; ++p) {
+            const uint64_t h = word(text.data() + p);
+            if (!known[h >> 48]) continue;
+            for (auto it = std::lower_bound(byWord.begin(), byWord.end(), std::make_pair(h, size_t(0))); it != byWord.end() && it->first == h; ++it)
+                if (size_t& at = found[part][it->second]; at == none && text.compare(p, wants[it->second].size(), wants[it->second]) == 0) at = p;
+        }
+    });
+    for (const auto& x : byWord)
+        for (size_t part = 0; part < parts && out[x.second] == none; ++part) out[x.second] = found[part][x.second];
+    return out;
+}
+
 std::vector<char> markContained(const std::vector<std::string>& seqs,
                                 const std::vector<char>& protectedSeq,
-                                const std::vector<char>* candidate, DedupStats* stats) {
+                                const std::vector<char>* candidate, DedupStats* stats, int threads) {
     std::vector<char> contained(seqs.size(), 0);
     DedupStats local;
     DedupStats& st = stats ? *stats : local;
@@ -152,17 +193,36 @@ std::vector<char> markContained(const std::vector<std::string>& seqs,
     std::string text;                       // the sequences kept so far, longest first
     text.reserve(total + seqs.size() + 1);
     WindowFilter filter(total);
+    auto droppable = [&](size_t idx) { return (idx >= protectedSeq.size() || !protectedSeq[idx]) && (!candidate || (*candidate)[idx]); };
+    // The strings without a window come last, and the filter says nothing about them. When the first one is asked for, the text holds all long
+    // strings: every one of them, and its reverse complement, is looked for there in one pass. What follows in the text is short.
+    size_t longText = std::string::npos;
+    std::vector<size_t> number(seqs.size(), 0), place;           // of a short string among them; where it stands, and where its reverse does
+    auto occurs = [&](const std::string& s, size_t idx, size_t reversed) {
+        if (s.size() >= WindowFilter::kWin) return text.find(s) != std::string::npos;
+        if (longText == std::string::npos) {
+            longText = text.size();
+            std::vector<std::string> wants;
+            for (size_t i : byLen) {
+                if (seqs[i].size() >= WindowFilter::kWin || seqs[i].empty() || !droppable(i)) continue;
+                number[i] = wants.size();
+                wants.push_back(seqs[i]);
+                wants.push_back(reverseComplement(seqs[i]));
+            }
+            place = firstPlaces(text, wants, threads);
+        }
+        return place[number[idx] + reversed] != std::string::npos || text.find(s, longText) != std::string::npos;
+    };
     for (size_t idx : byLen) {
         const std::string& s = seqs[idx];
-        const bool mayDrop = (idx >= protectedSeq.size() || !protectedSeq[idx]) &&
-                             (!candidate || (*candidate)[idx]);
+        const bool mayDrop = droppable(idx);
         bool hit = false;
         if (!s.empty() && !text.empty() && mayDrop) {
             ++st.queried;
-            if (filter.mayOccur(s)) { ++st.exactSearches; hit = text.find(s) != std::string::npos; }
+            if (filter.mayOccur(s)) { ++st.exactSearches; hit = occurs(s, idx, 0); }
             if (!hit) {
                 const std::string r = reverseComplement(s);
-                if (filter.mayOccur(r)) { ++st.exactSearches; hit = text.find(r) != std::string::npos; }
+                if (filter.mayOccur(r)) { ++st.exactSearches; hit = occurs(r, idx, 1); }
             }
         }
         if (hit) {
@@ -181,7 +241,8 @@ std::vector<char> markContained(const std::vector<std::string>& seqs,
 // ---- the split at every N ------------------------------------------------------------------
 std::vector<EmitPiece> splitAtGaps(const std::vector<std::string>& scaffolds,
                                    const std::vector<std::string>& tags,
-                                   const std::vector<double>& covs) {
+                                   const std::vector<double>& covs,
+                                   const std::vector<GapNotes>& gaps) {
     std::vector<EmitPiece> out;
     out.reserve(scaffolds.size());
     for (size_t i = 0; i < scaffolds.size(); ++i) {
@@ -203,6 +264,10 @@ std::vector<EmitPiece> splitAtGaps(const std::vector<std::string>& scaffolds,
             p.seq = sq.substr(pos, e - pos);
             p.tag = tag;
             p.cov = cov;
+            if (i < gaps.size() && out.size() > first) {
+                p.gap = notesWithin(gaps[i], out.back().objEnd, pos);
+                for (GapNote& n : p.gap) n.at = pos - out.back().objEnd - n.at;
+            }
             out.push_back(std::move(p));
             pos = e;
         }
@@ -301,7 +366,7 @@ std::vector<size_t> mapSegmentsToPieces(const std::string& scaffold,
 void splitPostprocess(std::vector<EmitPiece>& pieces, const std::vector<std::string>& scaffolds,
                       const std::vector<GfaPath>& paths, const UnitigGraph* graph,
                       const std::vector<char>& protectedScaffold, size_t minLen,
-                      SplitPostStats& st) {
+                      SplitPostStats& st, int threads) {
     st.pieces = pieces.size();
     std::vector<std::vector<size_t>> byScaffold(scaffolds.size());
     for (size_t i = 0; i < pieces.size(); ++i) byScaffold[pieces[i].scaffold].push_back(i);
@@ -342,7 +407,7 @@ void splitPostprocess(std::vector<EmitPiece>& pieces, const std::vector<std::str
                 ++st.circularTagsDropped;
             }
         }
-        // (c) The same length floor every whole record met before the split (--min-contig / 2k).
+        // (c) The shortest contig the user asked for.
         for (size_t idx : mine) {
             if (pieces[idx].seq.size() < minLen) {
                 pieces[idx].drop = 1;
@@ -366,7 +431,7 @@ void splitPostprocess(std::vector<EmitPiece>& pieces, const std::vector<std::str
         prot.push_back(s < protectedScaffold.size() && protectedScaffold[s] ? 1 : 0);
         cand.push_back(pieces[i].piecesInScaffold > 1 ? 1 : 0);
     }
-    const std::vector<char> dup = markContained(seqs, prot, &cand, nullptr);
+    const std::vector<char> dup = markContained(seqs, prot, &cand, nullptr, threads);
     for (size_t j = 0; j < live.size(); ++j) {
         if (!dup[j]) continue;
         pieces[live[j]].drop = 2;
@@ -425,7 +490,7 @@ TrimStats trimTerminalOverlaps(std::vector<std::string>& seqs, const TrimConfig&
     TrimStats st;
     cutFront.assign(seqs.size(), 0);
     cutBack.assign(seqs.size(), 0);
-    const std::vector<Dovetail> dv = findTerminalDovetails(seqs, cfg.minOverlap, 8000);
+    const std::vector<Dovetail> dv = findTerminalDovetails(seqs, cfg.minOverlap, 8000, cfg.threads);
     const bool oneVictim = cfg.boundarySafe;
 
     // ---- fix 22: which ends each overlap component keeps ------------------------------------
@@ -556,14 +621,14 @@ TrimStats trimTerminalOverlaps(std::vector<std::string>& seqs, const TrimConfig&
                 if (kv.first % 2 == 0) maskFront[kv.first / 2] = std::max(maskFront[kv.first / 2], kv.second);
                 else maskBack[kv.first / 2] = std::max(maskBack[kv.first / 2], kv.second);
             }
-            for (size_t i = 0; i < seqs.size(); ++i) {
+            secondlayer::parallel(seqs.size(), cfg.threads, [&](size_t i) {
                 const size_t n = seqs[i].size();
-                if (maskFront[i] + maskBack[i] >= n) continue;
+                if (maskFront[i] + maskBack[i] >= n) return;
                 forEachCanonicalKmer(seqs[i], maskFront[i], n - maskBack[i], kc, [&](const Kmer& km, size_t) {
                     auto it = count.find(km);
-                    if (it != count.end()) ++it->second;
+                    if (it != count.end()) __atomic_fetch_add(&it->second, 1u, __ATOMIC_RELAXED);
                 });
-            }
+            });
             for (const auto& kv : segKm) {
                 double sum = 0;
                 for (const Kmer& km : kv.second) sum += count[km];
@@ -773,12 +838,12 @@ std::vector<EndEvidence> gatherEndEvidence(const std::vector<std::string>& seqs,
     }
     if (keys.empty()) return out;
     // Uniqueness in the assembly: count every occurrence of every key over all sequences.
-    for (const std::string& s : seqs) {
-        forKmers(s, 0, s.size(), [&](const Kmer& km, int32_t, int) {
+    secondlayer::parallel(seqs.size(), threads, [&](size_t i) {
+        forKmers(seqs[i], 0, seqs[i].size(), [&](const Kmer& km, int32_t, int) {
             auto it = keyId.find(km);
-            if (it != keyId.end()) ++keys[it->second].occ;
+            if (it != keyId.end()) __atomic_fetch_add(&keys[it->second].occ, 1u, __ATOMIC_RELAXED);
         });
-    }
+    });
     // Per query: forward-strand position index of the segment region.
     std::vector<std::unordered_multimap<Kmer, int32_t, KmerHasher>> segIndex(qs.size());
     for (size_t i = 0; i < qs.size(); ++i)
@@ -884,7 +949,7 @@ std::vector<EndEvidence> gatherEndEvidence(const std::vector<std::string>& seqs,
             else if (winEnd <= static_cast<long>(q.n)) ++a.inconsistent[qi];
         }
     };
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     for (int t = 0; t < threads; ++t) pool.emplace_back(worker, t);
     for (auto& th : pool) th.join();
 
@@ -921,10 +986,173 @@ std::vector<EndEvidence> gatherEndEvidence(const std::vector<std::string>& seqs,
     return out;
 }
 
+std::vector<char> circlesOf(const std::vector<EmitPiece>& pieces, const std::vector<size_t>& order) {
+    std::vector<char> ring;
+    for (const size_t i : order) ring.push_back(pieces[i].tag.find("_circular") != std::string::npos);
+    return ring;
+}
+
 // ---- fix 26: AGP and GFA paths that describe contigs.fasta ------------------------------------
+// ---- what contigs.fasta gave up, in the scaffolds -------------------------------------------
+namespace {
+// The record that held such a piece was parted by a later step (mosaic_open.h): then its letters stand at the ends of the parts. Which of `texts` are covered by that, letter by
+// letter: by records that begin or end in them. What no record shows is the place between the parts alone, and there the reads spoke against it.
+std::vector<char> heldInParts(const std::vector<EmitPiece>& pieces, const std::vector<std::string>& texts) {
+    constexpr size_t kWord = 31;
+    std::vector<char> held(texts.size(), 0);
+    std::unordered_map<std::string, std::vector<std::pair<size_t, size_t>>> places;      // word -> text and place
+    for (size_t j = 0; j < texts.size(); ++j)
+        for (size_t i = 0; i + kWord <= texts[j].size(); ++i) places[texts[j].substr(i, kWord)].push_back({j, i});
+    if (places.empty()) return held;
+    std::vector<std::vector<std::pair<size_t, size_t>>> covered(texts.size());
+    for (const EmitPiece& p : pieces) {
+        if (p.drop || p.seq.size() < kWord) continue;
+        for (const std::string& t : {p.seq, reverseComplement(p.seq)}) {
+            if (const auto at = places.find(t.substr(0, kWord)); at != places.end())     // it begins there
+                for (const auto& [j, i] : at->second) {
+                    const size_t n = std::min(t.size(), texts[j].size() - i);
+                    if (texts[j].compare(i, n, t, 0, n) == 0) covered[j].push_back({i, i + n});
+                }
+            if (const auto at = places.find(t.substr(t.size() - kWord)); at != places.end())     // it ends there
+                for (const auto& [j, i] : at->second) {
+                    const size_t n = std::min(t.size(), i + kWord);
+                    if (texts[j].compare(i + kWord - n, n, t, t.size() - n, n) == 0) covered[j].push_back({i + kWord - n, i + kWord});
+                }
+        }
+    }
+    for (size_t j = 0; j < texts.size(); ++j) {
+        ::steady::sort(covered[j].begin(), covered[j].end());
+        size_t to = 0;
+        for (const auto& [a, b] : covered[j]) if (a <= to) to = std::max(to, b);
+        held[j] = to == texts[j].size();
+    }
+    return held;
+}
+}  // namespace
+
+size_t giveUpHeldTwice(std::vector<EmitPiece>& pieces, std::vector<std::string>& scaffolds, std::vector<std::string>& judged,
+                       std::vector<certainty::Site>& sites, int threads, bool shared) {
+    // The pieces that a record as written holds, on either strand.
+    std::vector<size_t> twice;
+    for (size_t i = 0; i < pieces.size(); ++i) if ((pieces[i].drop == 2 || (shared && pieces[i].drop == 4)) && !pieces[i].seq.empty()) twice.push_back(i);
+    std::vector<char> held(pieces.size(), 0);
+    if (!twice.empty()) {
+        std::string text;
+        for (const EmitPiece& p : pieces) if (!p.drop) { text.push_back('\x01'); text += p.seq; }
+        std::vector<std::string> wants, turned;
+        for (const size_t i : twice) { wants.push_back(pieces[i].seq); turned.push_back(reverseComplement(pieces[i].seq)); }
+        const std::vector<size_t> one = firstPlaces(text, wants, threads), two = firstPlaces(text, turned, threads);
+        std::vector<std::string> open;
+        std::vector<size_t> openOf;
+        for (size_t j = 0; j < twice.size(); ++j) {
+            held[twice[j]] = one[j] != std::string::npos || two[j] != std::string::npos;
+            if (!held[twice[j]] && pieces[twice[j]].drop == 2) { open.push_back(wants[j]); openOf.push_back(twice[j]); }
+        }
+        const std::vector<char> parts = heldInParts(pieces, open);
+        for (size_t j = 0; j < open.size(); ++j) held[openOf[j]] = parts[j];
+    }
+    std::vector<char> any(scaffolds.size(), 0);
+    size_t changed = 0;
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        EmitPiece& p = pieces[i];
+        const size_t s = p.scaffold, size = p.objEnd - p.objBegin, f = held[i] ? size : p.cutFrontSeq.size(), b = held[i] ? 0 : p.cutBackSeq.size();
+        if ((p.drop && p.drop != 4 && !held[i]) || f + b == 0 || (s < judged.size() && judged[s].size() != scaffolds[s].size())) continue;   // judged as another text: as it was
+        changed += !any[s];
+        any[s] = 1;
+        for (std::vector<std::string>* texts : {&scaffolds, &judged}) {
+            if (s >= texts->size()) continue;
+            (*texts)[s].replace(p.objBegin, f, f, 'N');
+            (*texts)[s].replace(p.objEnd - b, b, b, 'N');
+        }
+        p.objBegin += f;
+        p.objEnd -= b;
+        for (GapNote& n : p.gap) n.at += f;
+        p.cutFrontSeq.clear();
+        p.cutBackSeq.clear();
+    }
+    if (changed == 0) return 0;
+    // No scaffold begins or ends with a gap.
+    std::vector<size_t> front(scaffolds.size(), 0), size(scaffolds.size(), 0);
+    for (size_t s = 0; s < scaffolds.size(); ++s) {
+        size[s] = scaffolds[s].size();
+        if (!any[s]) continue;
+        const size_t first = scaffolds[s].find_first_not_of('N');
+        front[s] = first == std::string::npos ? size[s] : first;
+        size[s] = first == std::string::npos ? 0 : scaffolds[s].find_last_not_of('N') + 1 - first;
+    }
+    size_t kept = 0;
+    for (certainty::Site y : sites) {
+        if (y.record < any.size() && any[y.record]) {
+            if (scaffolds[y.record][y.position] == 'N') continue;
+            y.position -= front[y.record];
+        }
+        sites[kept++] = y;
+    }
+    sites.resize(kept);
+    for (EmitPiece& p : pieces)
+        for (size_t* at : {&p.objBegin, &p.objEnd}) *at = std::min(size[p.scaffold], *at - std::min(*at, front[p.scaffold]));
+    // A piece that became part of a gap: what is known of the gap before it goes with the next piece.
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        EmitPiece& p = pieces[i];
+        if (p.objBegin == 0) p.gap.clear();
+        if (!held[i] || p.gap.empty() || i + 1 == pieces.size() || pieces[i + 1].scaffold != p.scaffold) continue;
+        EmitPiece& q = pieces[i + 1];
+        for (GapNote& n : p.gap) n.at += q.objBegin - p.objBegin;
+        q.gap.insert(q.gap.begin(), p.gap.begin(), p.gap.end());
+        p.gap.clear();
+    }
+    for (std::vector<std::string>* texts : {&scaffolds, &judged})
+        for (size_t s = 0; s < std::min(any.size(), texts->size()); ++s)
+            if (any[s]) (*texts)[s] = (*texts)[s].substr(front[s], size[s]);
+    return changed;
+}
+
+std::vector<size_t> dropEmptyScaffolds(std::vector<EmitPiece>& pieces, const std::vector<std::string>& scaffolds, std::vector<certainty::Site>& sites) {
+    std::vector<size_t> kept, number(scaffolds.size(), 0);
+    for (size_t s = 0; s < scaffolds.size(); ++s) if (!scaffolds[s].empty()) { number[s] = kept.size(); kept.push_back(s); }
+    if (kept.size() == scaffolds.size()) return kept;
+    for (EmitPiece& p : pieces) {
+        if (scaffolds[p.scaffold].empty()) p.drop = 3;       // no letter of it is left; it stands under number 0 and is asked by nobody
+        p.scaffold = number[p.scaffold];
+    }
+    for (certainty::Site& y : sites) if (y.record < number.size()) y.record = static_cast<decltype(y.record)>(number[y.record]);
+    return kept;
+}
+
+std::vector<GapRow> gapRows(size_t scaffold, size_t from, size_t to, const GapNotes& notes) {
+    std::vector<GapRow> rows;
+    const auto fits = [&](const GapNote& n) { return n.at <= to - from && n.length <= n.at; };
+    const bool allFit = std::all_of(notes.begin(), notes.end(), fits);
+    GapNotes open;                                            // of the row that is being gathered
+    size_t begin = from;
+    const auto close = [&](size_t at) {
+        if (at <= begin) return;
+        GapRow r;
+        r.scaffold = scaffold;
+        r.from = begin;
+        r.to = at;
+        r.counted = open.empty() && allFit;                   // of a gap whose note is lost nothing is certain
+        r.note = notesTogether(open, at - begin);
+        rows.push_back(r);
+        open.clear();
+        begin = at;
+    };
+    for (GapNote n : notes) {
+        if (!fits(n)) continue;
+        const size_t at = to - n.at;
+        if (n.kind != GapNote::Length::Unknown || n.length != static_cast<size_t>(kUnknownGapN)) { open.push_back(n); continue; }
+        close(at);
+        open.push_back(n);
+        close(at + n.length);
+    }
+    close(to);
+    return rows;
+}
+
 bool writeAgpV2(const std::string& path, const std::vector<std::string>& scaffolds,
                 const std::vector<std::string>& scaffoldNames, const std::vector<EmitPiece>& pieces,
-                const std::string& gapEvidence, AgpGfaStats& st, std::string& error) {
+                const std::string& modelEvidence, AgpGfaStats& st, std::string& error, int threads, std::vector<GapRow>* rows,
+                const std::vector<std::string>& madeNames) {
     // Every written record, so bases a piece lost to the trim or the dedup can be pointed at
     // in the record that still holds them.
     std::string text;
@@ -934,49 +1162,58 @@ bool writeAgpV2(const std::string& path, const std::vector<std::string>& scaffol
         text.push_back('\x01');
         recStart.push_back(text.size());
         recPiece.push_back(i);
-        text += pieces[i].seq;
+        text += pieces[i].ownFront + pieces[i].seq + pieces[i].ownBack;
     }
-    struct Hit { bool found = false; size_t piece = 0, off = 0; bool minus = false; };
-    auto locate = [&](const std::string& x) {
-        Hit h;
-        if (x.empty() || text.empty()) return h;
-        size_t q = text.find(x);
-        if (q == std::string::npos) {
-            q = text.find(reverseComplement(x));
-            if (q == std::string::npos) return h;
-            h.minus = true;
+    std::vector<std::vector<size_t>> byScaffold(scaffolds.size());
+    for (size_t i = 0; i < pieces.size(); ++i)
+        if (!pieces[i].drop || pieces[i].objEnd > pieces[i].objBegin) byScaffold[pieces[i].scaffold].push_back(i);   // the others are part of a gap now
+    // The bases that no written record holds as-is, in the order of their rows, and the first record that holds them.
+    std::vector<std::string> lost;
+    for (size_t s = 0; s < scaffolds.size(); ++s) {
+        auto add = [&](size_t b, size_t e) { if (e > b) lost.push_back(scaffolds[s].substr(b, e - b)); };
+        for (size_t idx : byScaffold[s]) {
+            const EmitPiece& p = pieces[idx];
+            if (p.drop) { if (p.heldIn == SIZE_MAX) add(p.objBegin, p.objEnd); continue; }
+            add(p.objBegin, p.objBegin + p.cutFrontSeq.size());
+            add(p.objEnd - p.cutBackSeq.size(), p.objEnd);
         }
-        const size_t r = static_cast<size_t>(std::upper_bound(recStart.begin(), recStart.end(), q) -
-                                             recStart.begin()) - 1;
-        h.found = true;
-        h.piece = recPiece[r];
-        h.off = q - recStart[r];
-        return h;
-    };
+    }
+    const std::vector<size_t> asIs = firstPlaces(text, lost, threads);
+    for (size_t i = 0; i < lost.size(); ++i) lost[i] = asIs[i] == std::string::npos ? reverseComplement(lost[i]) : std::string();
+    const std::vector<size_t> turned = firstPlaces(text, lost, threads);
+    size_t row = 0;
     std::FILE* agp = std::fopen(path.c_str(), "w");
     if (!agp) { error = "cannot write " + path; return false; }
+    const std::string kPairs = "paired-ends";
     std::fprintf(agp, "##agp-version\t2.1\n");
     std::fprintf(agp, "# TesserACT -- order and orientation of contigs.fasta records within scaffolds.fasta.\n");
-    std::fprintf(agp, "# An N row is an adjacency the assembly asserts without\n"
-                      "# sequence; it is not evidence of the intervening bases.\n");
-    std::vector<std::vector<size_t>> byScaffold(scaffolds.size());
-    for (size_t i = 0; i < pieces.size(); ++i) byScaffold[pieces[i].scaffold].push_back(i);
+    std::fprintf(agp, "# An N or U row is an adjacency the assembly asserts without\n"
+                      "# sequence; it is not evidence of the intervening bases. U: how many there are is not known.\n");
     for (size_t s = 0; s < scaffolds.size(); ++s) {
-        const std::string& sq = scaffolds[s];
         const char* obj = scaffoldNames[s].c_str();
         size_t part = 0, pos = 0, unlisted = 0;
-        auto nRow = [&](size_t b, size_t e) {
-            std::fprintf(agp, "%s\t%zu\t%zu\t%zu\tN\t%zu\tscaffold\tyes\t%s\n", obj, b + 1, e, ++part,
-                         e - b, gapEvidence.c_str());
-            if (gapEvidence == "paired-ends") ++st.nPaired;
-            else ++st.nUnspecified;
+        auto nRow = [&](size_t b, size_t e, const GapNotes& notes) {
+            for (const GapRow& r : gapRows(s, b, e, notes)) {
+                const std::string& evidence = r.counted || r.note.kind != GapNote::Length::Unrecorded ? kPairs : modelEvidence;
+                std::fprintf(agp, "%s\t%zu\t%zu\t%zu\t%c\t%zu\t%s\tyes\t%s\n", obj, r.from + 1, r.to, ++part, r.typeU() ? 'U' : 'N', r.to - r.from,
+                             r.note.repeat >= 0 ? "repeat" : "scaffold", evidence.c_str());
+                ++(evidence == kPairs ? st.nPaired : st.nUnspecified);
+                st.u += r.typeU();
+                st.unknownOther += !r.counted && r.note.kind == GapNote::Length::Unknown && !r.typeU();
+                st.repeats += r.note.repeat >= 0;
+                if (rows) rows->push_back(r);
+            }
         };
         auto wRegion = [&](size_t b, size_t e) {   // bases no written record holds as-is here
             if (e <= b) return;
-            const Hit h = locate(sq.substr(b, e - b));
-            if (h.found) {
+            const bool minus = asIs[row] == std::string::npos;
+            const size_t q = minus ? turned[row] : asIs[row];
+            ++row;
+            if (q != std::string::npos) {
+                const size_t r = static_cast<size_t>(std::upper_bound(recStart.begin(), recStart.end(), q) - recStart.begin()) - 1;
+                const size_t off = q - recStart[r];
                 std::fprintf(agp, "%s\t%zu\t%zu\t%zu\tW\t%s\t%zu\t%zu\t%c\n", obj, b + 1, e, ++part,
-                             pieces[h.piece].name.c_str(), h.off + 1, h.off + (e - b), h.minus ? '-' : '+');
+                             pieces[recPiece[r]].name.c_str(), off + 1, off + (e - b), minus ? '-' : '+');
                 ++st.w;
                 ++st.wPartner;
             } else {
@@ -988,20 +1225,24 @@ bool writeAgpV2(const std::string& path, const std::vector<std::string>& scaffol
         };
         for (size_t idx : byScaffold[s]) {
             const EmitPiece& p = pieces[idx];
-            if (p.objBegin > pos) nRow(pos, p.objBegin);
-            if (p.drop) {
+            if (p.objBegin > pos) nRow(pos, p.objBegin, p.gap);
+            if (p.drop && p.heldIn != SIZE_MAX) {
+                std::fprintf(agp, "%s\t%zu\t%zu\t%zu\tW\t%s\t%zu\t%zu\t%c\n", obj, p.objBegin + 1, p.objEnd, ++part, (p.heldIn < pieces.size() ? pieces[p.heldIn].name : madeNames.at(p.heldIn - pieces.size())).c_str(), p.heldAt + 1, p.heldAt + (p.objEnd - p.objBegin), p.heldTurned ? '-' : '+');
+                ++st.w;
+                ++st.wPartner;
+            } else if (p.drop) {
                 wRegion(p.objBegin, p.objEnd);
             } else {
                 const size_t f = p.cutFrontSeq.size(), b = p.cutBackSeq.size();
                 wRegion(p.objBegin, p.objBegin + f);
-                std::fprintf(agp, "%s\t%zu\t%zu\t%zu\tW\t%s\t1\t%zu\t+\n", obj, p.objBegin + f + 1,
-                             p.objEnd - b, ++part, p.name.c_str(), p.seq.size());
+                std::fprintf(agp, "%s\t%zu\t%zu\t%zu\tW\t%s\t%zu\t%zu\t+\n", obj, p.objBegin + f + 1,
+                             p.objEnd - b, ++part, p.name.c_str(), p.ownFront.size() + 1, p.ownFront.size() + p.seq.size());
                 ++st.w;
                 wRegion(p.objEnd - b, p.objEnd);
             }
             pos = p.objEnd;
         }
-        if (!byScaffold[s].empty() && pos < sq.size()) nRow(pos, sq.size());
+        if (!byScaffold[s].empty() && pos < scaffolds[s].size()) nRow(pos, scaffolds[s].size(), {});
     }
     const bool ok = std::ferror(agp) == 0;
     const bool closed = std::fclose(agp) == 0;
@@ -1009,18 +1250,75 @@ bool writeAgpV2(const std::string& path, const std::vector<std::string>& scaffol
     return true;
 }
 
+bool writeGapTable(const std::string& path, const std::vector<GapRow>& rows, const std::vector<std::string>& scaffoldNames,
+                   const std::vector<EmitPiece>& pieces, const UnitigGraph& graph,
+                   const std::function<std::string(const std::string&, size_t, size_t)>& called, std::string& error, int threads) {
+    // The contig that shows each repeat: the first that holds all its letters.
+    std::vector<int> repeats;
+    for (const GapRow& r : rows) if (r.note.repeat >= 0) repeats.push_back(r.note.repeat);
+    ::steady::sort(repeats.begin(), repeats.end());
+    repeats.erase(std::unique(repeats.begin(), repeats.end()), repeats.end());
+    std::vector<std::string> shown(repeats.size(), "-");
+    if (!repeats.empty()) {
+        std::string text;
+        std::vector<size_t> start, piece;
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            if (pieces[i].drop) continue;
+            text.push_back('\x01');
+            start.push_back(text.size());
+            piece.push_back(i);
+            text += pieces[i].ownFront + pieces[i].seq + pieces[i].ownBack;
+        }
+        std::vector<std::string> wants, turned;
+        for (const int u : repeats) { wants.push_back(graph.nodes[static_cast<size_t>(u)].seq); turned.push_back(reverseComplement(wants.back())); }
+        const std::vector<size_t> one = firstPlaces(text, wants, threads), two = firstPlaces(text, turned, threads);
+        for (size_t i = 0; i < repeats.size(); ++i)
+            if (const size_t at = std::min(one[i], two[i]); at != std::string::npos) {
+                const size_t p = static_cast<size_t>(std::upper_bound(start.begin(), start.end(), at) - start.begin()) - 1;
+                shown[i] = called(pieces[piece[p]].name, at - start[p], at - start[p] + wants[i].size());
+            }
+    }
+    std::ofstream o(path);
+    o << "scaffold\tstart\tend\tcomponent_type\tgap_type\tlength_is\testimate\tstandard_deviation\trepeat_contig\trepeat_segment\trepeat_length\trepeat_copies\n";
+    for (const GapRow& r : rows) {
+        const char* is = r.counted ? "counted" : r.note.kind == GapNote::Length::Estimated ? "estimated" : r.note.kind == GapNote::Length::Unknown ? "unknown"
+                       : r.note.kind == GapNote::Length::Overlap ? "overlap" : "not_recorded";
+        const bool measured = !r.counted && r.note.measured && r.note.kind != GapNote::Length::Overlap;
+        char spread[32] = "-", copies[32] = "-";
+        if (measured && r.note.spread > 0) std::snprintf(spread, sizeof(spread), "%.1f", r.note.spread);
+        if (r.note.repeat >= 0) std::snprintf(copies, sizeof(copies), "%.1f", r.note.copies);
+        const size_t which = static_cast<size_t>(std::lower_bound(repeats.begin(), repeats.end(), r.note.repeat) - repeats.begin());
+        o << scaffoldNames[r.scaffold] << '\t' << r.from + 1 << '\t' << r.to << '\t' << (r.typeU() ? 'U' : 'N') << '\t' << (r.note.repeat >= 0 ? "repeat" : "scaffold") << '\t'
+          << is << '\t' << (measured ? std::to_string(r.note.estimate) : "-") << '\t' << spread << '\t';
+        if (r.note.repeat < 0) o << "-\t-\t-\t-\n";
+        else o << shown[which] << '\t' << r.note.repeat << '\t' << graph.nodes[static_cast<size_t>(r.note.repeat)].seq.size() << '\t' << copies << '\n';
+    }
+    if (!o.flush()) { error = "cannot write " + path; return false; }
+    return true;
+}
+
+namespace {
+std::vector<uint64_t> withOwnCopies(const EmitPiece& p, const std::vector<uint64_t>& walk) {
+    std::vector<uint64_t> all = p.ownFrontWalk;
+    all.insert(all.end(), walk.begin(), walk.end());
+    all.insert(all.end(), p.ownBackWalk.begin(), p.ownBackWalk.end());
+    return all;
+}
+}  // namespace
+
 std::vector<GfaPath> contigPathsV2(const std::vector<std::string>& scaffolds,
                                    const std::vector<GfaPath>& paths, const UnitigGraph& g,
                                    const std::vector<EmitPiece>& pieces, AgpGfaStats& st) {
     std::vector<GfaPath> out;
     std::vector<std::vector<size_t>> byScaffold(scaffolds.size());
-    for (size_t i = 0; i < pieces.size(); ++i) byScaffold[pieces[i].scaffold].push_back(i);
+    for (size_t i = 0; i < pieces.size(); ++i) if (pieces[i].drop != 3) byScaffold[pieces[i].scaffold].push_back(i);
     for (size_t s = 0; s < scaffolds.size(); ++s) {
         if (s >= paths.size() || paths[s].oriented.empty()) {
             for (size_t idx : byScaffold[s]) {
                 const EmitPiece& p = pieces[idx];
-                if (p.drop || p.walk.empty() || spellWalk(p.walk, g) != p.seq) continue;
-                out.push_back(GfaPath{p.name, p.walk, std::vector<int>(p.walk.size(), 0)});
+                if (p.drop || p.walk.empty() || !p.ownExact || spellWalk(p.walk, g) != p.seq) continue;
+                std::vector<uint64_t> all = withOwnCopies(p, p.walk);
+                out.push_back(GfaPath{p.name, all, std::vector<int>(all.size(), 0)});
                 ++st.pEmitted;
             }
             continue;
@@ -1042,10 +1340,10 @@ std::vector<GfaPath> contigPathsV2(const std::vector<std::string>& scaffolds,
             size_t nSeg = 0, seg = 0;
             for (size_t x = 0; x < pieceOf.size(); ++x)
                 if (pieceOf[x] == j) { ++nSeg; seg = x; }
-            if (nSeg != 1 || spellWalk(segs[seg].oriented, g) != p.seq) { ++st.pDropped; continue; }
+            if (nSeg != 1 || !p.ownExact || spellWalk(segs[seg].oriented, g) != p.seq) { ++st.pDropped; continue; }
             GfaPath gp;
             gp.name = p.name;
-            gp.oriented = segs[seg].oriented;
+            gp.oriented = withOwnCopies(p, segs[seg].oriented);
             gp.gaps.assign(gp.oriented.size(), 0);
             out.push_back(std::move(gp));
             ++st.pEmitted;
@@ -1057,14 +1355,14 @@ std::vector<GfaPath> contigPathsV2(const std::vector<std::string>& scaffolds,
 void logAgpGfa(const AgpGfaStats& st) {
     std::fprintf(stderr,
                  "[agpgfa] enabled=%d W=%zu W_partner=%zu W_unlisted=%zu N_paired=%zu N_unspecified=%zu "
-                 "P_emitted=%zu P_dropped=%zu\n",
+                 "P_emitted=%zu P_dropped=%zu U=%zu unknown_not_100=%zu repeats=%zu\n",
                  st.enabled ? 1 : 0, st.w, st.wPartner, st.wUnlisted, st.nPaired, st.nUnspecified,
-                 st.pEmitted, st.pDropped);
+                 st.pEmitted, st.pDropped, st.u, st.unknownOther, st.repeats);
 }
 
 // Contig-level statistics (fix 17): the records contigs.fasta holds -- split at every N, after the
 // terminal-overlap trim and any split post-processing -- and the number of N-runs, of any
-// length, in the scaffolds (= the N rows of scaffolds.agp). The release counted runs of 10+ N
+// length, in the scaffolds (= the gaps of scaffolds.agp). The release counted runs of 10+ N
 // in the scaffolds before the trim, which described no file the run wrote.
 void computeContigStats(const std::vector<std::string>& records,
                                const std::vector<std::string>& scaffolds, AssemblyReport& rep) {

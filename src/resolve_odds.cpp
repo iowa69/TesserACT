@@ -8,6 +8,8 @@
 // chain is joined on both sides only when its depth against both neighbours excludes a collapsed repeat.
 // Unitigs the deep pass placed with the majority of their copies (`shared`) have other copies elsewhere: a
 // chain that ends in one stays open there, and a neighbour's depth is measured without them.
+// With TESSERACT_SCAFFOLD_CLASSES (1 with --meta) the rate of false links is that of the depths of the two chains, and
+// how well the reads of a link fit the text they lie on counts too (ClassOdds in join_odds.h).
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -16,9 +18,13 @@
 #include <unordered_map>
 
 #include "copy_test.h"
+#include "envflags.h"
 #include "join_odds.h"
 #include "resolve.h"
+#include "rule_count.h"
 #include "steady_sort.h"
+#include "word_tables.h"
+#include "program.h"
 
 namespace ts {
 
@@ -34,7 +40,7 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
     }
 
     // Where every unitig lies. One that occurs twice, or in no chain, places no read.
-    struct Place { uint32_t chain = UINT32_MAX; long start = 0; int orient = 0; int count = 0; };
+    struct Place { uint32_t chain = UINT32_MAX, at = 0; long start = 0; int orient = 0; int count = 0; };   // at: which unitig of the chain
     std::vector<Place> place(g_.nodes.size());
     std::vector<long> length(chains.size(), 0);
     std::vector<double> chainFragments(chains.size(), 0.0), chainBases(chains.size(), 0.0);   // where reads have one place
@@ -45,7 +51,7 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
             const uint32_t u = unitigOf(chains[c][i]);
             const long start = i ? length[c] - ov : 0;
             Place& p = place[u];
-            if (++p.count == 1) { p.chain = c; p.start = start; p.orient = orientOf(chains[c][i]); }
+            if (++p.count == 1) { p.chain = c; p.at = static_cast<uint32_t>(i); p.start = start; p.orient = orientOf(chains[c][i]); }
             length[c] = start + static_cast<long>(g_.nodes[u].seq.size());
         }
         if (!chains[c].empty()) liveEnds += 2;
@@ -86,15 +92,30 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
     const long maxF = std::min<long>(insert_.maxPlausible, static_cast<long>(insertHistogram_.size()) - 1);
     if (maxF <= 0) return out;
     const long farthest = maxF + ov;   // beyond this no gap >= -(k-1) lets a fragment leave the chain
+    const bool byClass = kMeta && env::on("TESSERACT_SCAFFOLD_CLASSES", false);
+    const double price = env::real("TESSERACT_SCAFFOLD_PRICE", joinodds::kPrice);
+    std::vector<double> letters(byClass ? chains.size() : 0, 0.0);      // of the reads that lie on a chain
+    // Pairs that lie in one chain as they should: every homeStep-th, so that there are never more than kHome.
+    constexpr size_t kHome = size_t(1) << 20;
+    std::vector<size_t> home;
+    size_t homeStep = 1;
+    const auto atHome = [&](size_t pair) {
+        if (pair % homeStep) return;
+        home.push_back(pair);
+        if (home.size() <= kHome) return;
+        homeStep *= 2;
+        home.erase(std::remove_if(home.begin(), home.end(), [&](size_t p) { return p % homeStep != 0; }), home.end());
+    };
     std::vector<std::vector<int>> nearReads(nPorts);
     double mapped = 0, nearCount = 0;
-    struct PairLink { uint32_t a, b; long x, y; long atA, atB; };   // a <= b
+    struct PairLink { uint32_t a, b; long x, y; long atA, atB; size_t pair; };   // a <= b
     std::vector<PairLink> links;
     const size_t pairs = reads_.pairCount();
     for (size_t r = 0; r < 2 * pairs; ++r) {
         const Seen s = see(r);
         if (s.port == UINT32_MAX) continue;
         ++mapped;
+        if (byClass) letters[s.port / 2] += static_cast<double>(reads_.length(r));
         // the mates of a fragment are not two observations of the depth
         if (r % 2 == 0 || see(r - 1).port == UINT32_MAX) countFragment(s.port / 2, s.at, s.shared);
         if (s.bases <= farthest) { ++nearCount; nearReads[s.port].push_back(static_cast<int>(s.bases)); }
@@ -105,16 +126,76 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
             // Mates that face each other within a fragment are where they belong; so is a dovetail of a short one.
             const long fragment = (s.port % 2 ? t.at - s.at : s.at - t.at) + 1;
             const long shortest = -static_cast<long>(std::max(reads_.length(r), reads_.length(r + 1)));
-            if (s.port != t.port && fragment >= shortest && fragment <= maxF) continue;
+            if (s.port != t.port && fragment >= shortest && fragment <= maxF) { if (byClass) atHome(r / 2); continue; }
         }
-        PairLink l{s.port, t.port, s.bases, t.bases, s.at, t.at};
-        if (l.b < l.a) l = PairLink{t.port, s.port, t.bases, s.bases, t.at, s.at};
+        PairLink l{s.port, t.port, s.bases, t.bases, s.at, t.at, r / 2};
+        if (l.b < l.a) l = PairLink{t.port, s.port, t.bases, s.bases, t.at, s.at, r / 2};
         links.push_back(l);
     }
     // Copies of one fragment (same two starts) are one observation.
     const auto key = [](const PairLink& l) { return std::make_tuple(l.a, l.b, l.x, l.y); };
     ::steady::sort(links.begin(), links.end(), [&](const PairLink& p, const PairLink& q) { return key(p) < key(q); });
     links.erase(std::unique(links.begin(), links.end(), [&](const PairLink& p, const PairLink& q) { return key(p) == key(q); }), links.end());
+
+    // The letters in which the reads of a pair differ from the chains they lie on; what hangs over a chain is not compared.
+    // A letter that the correction gave up is compared as it was read.
+    const auto differs = [&](size_t read) {
+        const Anchor& a = readAnchors_[read];
+        const Place& p = place[a.unitig];
+        const std::vector<uint64_t>& ch = chains[p.chain];
+        const auto sizeOf = [&](size_t i) { return static_cast<long>(g_.nodes[unitigOf(ch[i])].seq.size()); };
+        const long len = static_cast<long>(reads_.length(read));
+        const bool along = (a.orient == 0) == (p.orient == 0);
+        size_t i = p.at;
+        long x = p.orient == 0 ? a.pos : sizeOf(i) - a.pos - len;      // where the read begins on unitig i, as the chain runs
+        while (x < 0 && i > 0) x += sizeOf(--i) - ov;
+        int n = 0;
+        for (long j = 0; j < len; ++j, ++x) {
+            while (i + 1 < ch.size() && x >= sizeOf(i)) x -= sizeOf(i++) - ov;
+            if (x < 0) continue;
+            if (x >= sizeOf(i)) break;
+            const std::string& text = g_.nodes[unitigOf(ch[i])].seq;
+            const bool forward = orientOf(ch[i]) == 0;
+            const char c = text[static_cast<size_t>(forward ? x : sizeOf(i) - 1 - x)];
+            const int written = c == 'A' ? 0 : c == 'C' ? 1 : c == 'G' ? 2 : 3;
+            const int seen = reads_.rawBaseAt(read, static_cast<uint32_t>(along ? j : len - 1 - j));
+            n += (forward ? written : 3 - written) != (along ? seen : 3 - seen);
+        }
+        return n;
+    };
+    const auto fitOf = [&](size_t pair) { return static_cast<uint8_t>(joinodds::fitClass(differs(2 * pair) + differs(2 * pair + 1))); };
+    std::vector<uint8_t> chainClass(letters.size(), 0), linkFit(byClass ? links.size() : 0, 0);
+    joinodds::ClassCounts counts;
+    std::vector<double> readsOf(joinodds::kDepthClasses, 0.0), nearOf(joinodds::kDepthClasses, 0.0);
+    const auto classOf = [&](uint32_t port) { return static_cast<int>(chainClass[port / 2]); };
+    if (byClass) {
+        for (size_t c = 0; c < letters.size(); ++c)
+            chainClass[c] = static_cast<uint8_t>(joinodds::depthClass(length[c] > 0 ? letters[c] / static_cast<double>(length[c]) : 0.0));
+        for (size_t r = 0; r < 2 * pairs; ++r) { const Seen s = see(r); if (s.port != UINT32_MAX) ++readsOf[static_cast<size_t>(classOf(s.port))]; }
+        std::vector<std::vector<double>> nearAt(joinodds::kDepthClasses, std::vector<double>(static_cast<size_t>(farthest) + 1, 0.0));
+        for (uint32_t p = 0; p < nPorts; ++p)
+            for (const int x : nearReads[p]) { ++nearOf[static_cast<size_t>(classOf(p))]; ++nearAt[static_cast<size_t>(classOf(p))][static_cast<size_t>(x)]; }
+        for (int a = 0; a < joinodds::kDepthClasses; ++a)
+            for (int b = a; b < joinodds::kDepthClasses; ++b) {
+                const size_t i = static_cast<size_t>(a), j = static_cast<size_t>(b);
+                counts.deepPairs.add(a, b, (a == b ? 0.5 : 1.0) * (readsOf[i] * readsOf[j] - nearOf[i] * nearOf[j]));
+            }
+        joinodds::addEndPairs(counts.endPairs, nearAt, maxF + ov + 1);
+        shareOut(links.size(), threads_, [&](size_t i) { linkFit[i] = fitOf(links[i].pair); });
+        std::vector<uint8_t> homeFit(home.size(), 0);
+        shareOut(home.size(), threads_, [&](size_t i) { homeFit[i] = fitOf(home[i]); });
+        for (size_t i = 0; i < home.size(); ++i) ++counts.home[static_cast<size_t>(classOf(see(2 * home[i]).port))][homeFit[i]];
+        const PairLink* before = nullptr;
+        for (size_t i = 0; i < links.size(); ++i) {
+            const PairLink& l = links[i];
+            const bool deep = l.x > farthest || l.y > farthest;
+            if (!deep && (l.a / 2 == l.b / 2 || l.x + l.y - ov <= maxF)) continue;
+            ++counts.strange[static_cast<size_t>(std::min(classOf(l.a), classOf(l.b)))][linkFit[i]];
+            if (deep) continue;
+            if (!before || before->a != l.a || before->b != l.b) counts.endPlaces.add(classOf(l.a), classOf(l.b), 1);
+            before = &l;
+        }
+    }
 
     // Decoys: at least one read lies too deep in its own chain for any join of the two ends to explain it.
     const auto tile = [&](uint32_t port, long at) { return (static_cast<uint64_t>(port) << 32) | static_cast<uint64_t>(at / maxF); };
@@ -137,6 +218,7 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
     while (!open.empty()) {
         ++places;
         std::vector<std::pair<uint64_t, uint64_t>> todo{*open.begin()};
+        if (byClass) counts.deepPlaces.add(classOf(static_cast<uint32_t>(todo[0].first >> 32)), classOf(static_cast<uint32_t>(todo[0].second >> 32)), 1);
         open.erase(open.begin());
         while (!todo.empty()) {
             const auto t = todo.back();
@@ -153,6 +235,8 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
     const double deepPairs = 0.5 * (mapped * mapped - nearCount * nearCount);
     const joinodds::Calibration cal = joinodds::calibrate(insertHistogram_, insert_.minPlausible, static_cast<int>(maxF),
                                                           places, decoys, crowded, deepPairs);
+    joinodds::ClassOdds classes;
+    if constexpr (kMeta) if (byClass) classes = joinodds::ClassOdds(counts, cal);
 
     // The links of every end, by the place they lead to: another end, or a stretch inside a chain.
     std::map<std::pair<uint32_t, uint32_t>, std::vector<const PairLink*>> between;
@@ -176,38 +260,94 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
     std::set<std::pair<size_t, size_t>> linked;
     for (const auto& kv : between) if (kv.first.first != kv.first.second) linked.insert(kv.first);
     const double accident = joinodds::overlapRate(tails, linked);
-    struct Rated { uint32_t a, b; double ratio; int gap, n; double posterior; int overlap; };
-    std::vector<Rated> rated;
-    std::vector<double> total(nPorts, 0.0);   // summed ratios of all places an end is linked to
-    for (const auto& kv : between) {
+    struct Rated { uint32_t a, b; double ratio; int gap, n; double posterior; int overlap; size_t atA = 0, atB = 0; double oneRate = 0; int fit = 0; };   // oneRate, fit: with byClass
+    std::vector<std::vector<double>> ratiosAt(nPorts);   // the ratios of all places an end is linked to; atA, atB: which of them is the join's own
+    std::vector<std::vector<double>> oneRateAt(byClass ? nPorts : 0);   // the same with the one rate of the sample, for the log
+    std::vector<decltype(between)::const_iterator> ofEnds;
+    std::vector<decltype(inside)::const_iterator> ofStretches;
+    for (auto it = between.cbegin(); it != between.cend(); ++it) ofEnds.push_back(it);
+    for (auto it = inside.cbegin(); it != inside.cend(); ++it) ofStretches.push_back(it);
+    std::vector<Rated> rated(ofEnds.size());
+    shareOut(ofEnds.size(), threads_, [&](size_t at) {
+        const auto& kv = *ofEnds[at];
         joinodds::Evidence e;
         for (const PairLink* l : kv.second) e.spans.push_back(static_cast<int>(l->x + l->y));
         e.reachI = nearReads[kv.first.first];
         e.reachJ = nearReads[kv.first.second];
         e.minGap = -static_cast<int>(ov);
         e.minAnchor = kMap_;
-        const double ratio = joinodds::likelihoodRatio(e, cal);
+        double ratio = 0, oneRate = 0;
+        int fit = 0;
+        if (byClass) {
+            // Of several links the middle one says how well their reads fit.
+            std::vector<uint8_t> fits;
+            for (const PairLink* l : kv.second) fits.push_back(linkFit[static_cast<size_t>(l - links.data())]);
+            ::steady::sort(fits.begin(), fits.end());
+            fit = fits[fits.size() / 2];
+            const int ca = classOf(kv.first.first), cb = classOf(kv.first.second);
+            ratio = joinodds::likelihoodRatio(e, cal, classes.rate(ca, cb), &oneRate) * classes.fit(ca, cb, fit);
+        } else {
+            ratio = joinodds::likelihoodRatio(e, cal);
+        }
         // The gap as the release estimates it: the mean fragment less the median of the bases seen.
         ::steady::sort(e.spans.begin(), e.spans.end());
         int gap = std::max(e.minGap, static_cast<int>(insert_.mean) - e.spans[e.spans.size() / 2]), overlap = 0;
-        if (joinodds::accept(ratio / static_cast<double>(liveEnds)))   // the rest is not joined whatever its rivals
+        if (joinodds::accept(ratio / static_cast<double>(liveEnds), price))   // the rest is not joined whatever its rivals
             overlap = joinodds::provenOverlap(e, cal, tails[kv.first.first], reverseComplement(tails[kv.first.second]), accident);
         if (overlap > 0) gap = -overlap;
-        rated.push_back({kv.first.first, kv.first.second, ratio, gap, static_cast<int>(kv.second.size()), 0, overlap});
-        total[kv.first.first] += ratio;
-        if (kv.first.second != kv.first.first) total[kv.first.second] += ratio;
+        rated[at] = {kv.first.first, kv.first.second, ratio, gap, static_cast<int>(kv.second.size()), 0, overlap, 0, 0, oneRate, fit};
+    });
+    for (Rated& r : rated) {
+        r.atA = r.atB = ratiosAt[r.a].size();
+        ratiosAt[r.a].push_back(r.ratio);
+        if (r.b != r.a) { r.atB = ratiosAt[r.b].size(); ratiosAt[r.b].push_back(r.ratio); }
+        if (!byClass) continue;
+        oneRateAt[r.a].push_back(r.oneRate);
+        if (r.b != r.a) oneRateAt[r.b].push_back(r.oneRate);
     }
-    for (const auto& kv : inside) {
+    std::vector<double> ratioInside(ofStretches.size(), 0.0), oneRateInside(byClass ? ofStretches.size() : 0, 0.0);
+    shareOut(ofStretches.size(), threads_, [&](size_t at) {
+        const auto& kv = *ofStretches[at];
         joinodds::Evidence e;
         for (const int x : kv.second) e.spans.push_back(x + kMap_);
         e.reachI = nearReads[kv.first.first];
         e.minGap = -static_cast<int>(ov);
         e.minAnchor = kMap_;
-        total[kv.first.first] += joinodds::likelihoodRatio(e, cal);
+        if (byClass) ratioInside[at] = joinodds::likelihoodRatio(e, cal, classes.rate(classOf(kv.first.first), classOf(static_cast<uint32_t>(kv.first.second >> 32))), &oneRateInside[at]);
+        else ratioInside[at] = joinodds::likelihoodRatio(e, cal);
+    });
+    for (size_t i = 0; i < ofStretches.size(); ++i) ratiosAt[ofStretches[i]->first.first].push_back(ratioInside[i]);
+    for (size_t i = 0; i < oneRateInside.size(); ++i) oneRateAt[ofStretches[i]->first.first].push_back(oneRateInside[i]);
+    // The sum less the own ratio is 0 as soon as that ratio is 1e16 times the others, however many they are against the ends: with
+    // TESSERACT_ODDS_RIVAL_SUM the others are added up.
+    const bool addUp = env::on("TESSERACT_ODDS_RIVAL_SUM", false);
+    const auto rivalsIn = [](const std::vector<double>& all, size_t own, bool addUp) {
+        double sum = 0;
+        for (size_t i = 0; i < all.size(); ++i) if (!addUp || i != own) sum += all[i];
+        return addUp ? sum : std::max(0.0, sum - all[own]);
+    };
+    const auto odds = [&](const Rated& r, bool addUp) {
+        return joinodds::posteriorOdds(r.ratio, rivalsIn(ratiosAt[r.a], r.atA, addUp), rivalsIn(ratiosAt[r.b], r.atB, addUp), static_cast<double>(liveEnds));
+    };
+    const auto oddsAtOneRate = [&](const Rated& r) {
+        return joinodds::posteriorOdds(r.oneRate, rivalsIn(oneRateAt[r.a], r.atA, addUp), rivalsIn(oneRateAt[r.b], r.atB, addUp), static_cast<double>(liveEnds));
+    };
+    size_t allowedBefore = 0, allowedNow = 0;
+    for (Rated& r : rated) {
+        r.posterior = odds(r, addUp);
+        if (byClass) {
+            const bool then = joinodds::accept(oddsAtOneRate(r), price), now = joinodds::accept(r.posterior, price);
+            allowedBefore += then;
+            allowedNow += now;
+            if (then != now) fired::add(fired::ScaffoldClasses);
+        }
+        if (!addUp) continue;
+        const double before = odds(r, false);
+        if (joinodds::accept(before, price) == joinodds::accept(r.posterior, price)) continue;
+        char where[160];
+        std::snprintf(where, sizeof where, "ends=%u,%u links=%d gap=%d odds_before=%.3g odds=%.3g", r.a, r.b, r.n, r.gap, before, r.posterior);
+        fired::add(fired::OddsRivalSum, 1, where);
     }
-    for (Rated& r : rated)
-        r.posterior = joinodds::posteriorOdds(r.ratio, std::max(0.0, total[r.a] - r.ratio), std::max(0.0, total[r.b] - r.ratio),
-                                              static_cast<double>(liveEnds));
     ::steady::sort(rated.begin(), rated.end(), [](const Rated& p, const Rated& q) {
         return p.posterior != q.posterior ? p.posterior > q.posterior : std::make_pair(p.a, p.b) < std::make_pair(q.a, q.b);
     });
@@ -252,7 +392,7 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
         const char* verdict = "join";
         const auto shortTaken = [&](uint32_t p) { return length[p / 2] < farthest && used[p ^ 1u]; };
         if (joinTo[r.a] == r.b) { verdict = "release"; ++confirmed; }
-        else if (!joinodds::accept(r.posterior)) verdict = "odds";
+        else if (!joinodds::accept(r.posterior, price)) verdict = "odds";
         else if (used[r.a] || used[r.b]) verdict = "end_taken";
         else if (!deadEnd(r.a) || !deadEnd(r.b)) verdict = "graph_continues";
         else if (endsShared(r.a) || endsShared(r.b)) verdict = "shared_end";
@@ -268,14 +408,38 @@ std::vector<PairedResolver::OddsJoin> PairedResolver::scaffoldOdds(const std::ve
             out.push_back({r.a, r.b, r.gap, r.n, r.posterior, r.overlap});
         }
         const auto tail = [&](uint32_t p) { return unitigOf(p % 2 ? chains[p / 2].back() : chains[p / 2].front()); };
-        std::fprintf(stderr, "[scaf-odds-pair] ends=%u,%u unitigs=%u,%u lengths=%ld,%ld links=%d gap=%d overlap=%d ratio=%.3g odds=%.3g verdict=%s\n",
-                     r.a, r.b, tail(r.a), tail(r.b), length[r.a / 2], length[r.b / 2], r.n, r.gap, r.overlap, r.ratio, r.posterior, verdict);
+        char more[160] = "";
+        if (byClass)
+            std::snprintf(more, sizeof more, " depths=%.2f,%.2f fit=%d fit_factor=%.3g rate=%.3g odds_one_rate=%.3g", letters[r.a / 2] / static_cast<double>(length[r.a / 2]),
+                          letters[r.b / 2] / static_cast<double>(length[r.b / 2]), r.fit, classes.fit(classOf(r.a), classOf(r.b), r.fit), classes.rate(classOf(r.a), classOf(r.b)), oddsAtOneRate(r));
+        std::fprintf(stderr, "[scaf-odds-pair] ends=%u,%u unitigs=%u,%u lengths=%ld,%ld links=%d gap=%d overlap=%d ratio=%.3g odds=%.3g verdict=%s%s\n",
+                     r.a, r.b, tail(r.a), tail(r.b), length[r.a / 2], length[r.b / 2], r.n, r.gap, r.overlap, r.ratio, r.posterior, verdict, more);
     }
     std::fprintf(stderr, "[scaf-odds] enabled=1 usable=%d ends=%zu mapped=%.0f near=%.0f links=%zu false_links=%lld crowded=%lld false_places=%lld "
                  "false_rate=%.3g pile_up=%.3g depth_scales=%zu depth_spread=%.3f max_fragment=%ld candidates=%zu release_joins_seen=%zu joins=%zu\n",
                  cal.usable ? 1 : 0, liveEnds, mapped, nearCount, links.size(), decoys, crowded, places, cal.falseRate, cal.pileUp, spread.variance.size(),
                  spread.usable() ? spread.variance.front() : 0.0, maxF,
                  rated.size(), confirmed, out.size());
+    if (byClass) {
+        double strange = 0, tooLong = 0;
+        for (int q = 0; q < joinodds::kDepthClasses; ++q) {
+            const size_t i = static_cast<size_t>(q);
+            const double atHomeHere = std::accumulate(counts.home[i].begin(), counts.home[i].end(), 0.0), strangeHere = std::accumulate(counts.strange[i].begin(), counts.strange[i].end(), 0.0);
+            strange += strangeHere;
+            for (int b = 0; b < joinodds::kDepthClasses; ++b) tooLong += counts.endPlaces(q, b);
+            if (!(readsOf[i] > 0)) continue;
+            std::string factors;
+            for (int d = 0; d < joinodds::kFits; ++d) {
+                char one[24];
+                std::snprintf(one, sizeof one, "%s%.3g", d ? "," : "", classes.fit(q, q, d));
+                factors += one;
+            }
+            std::fprintf(stderr, "[scaf-odds-class] depth_from=%.2f reads=%.0f near=%.0f rate=%.3g over_one_rate=%.3g home=%.0f impossible=%.0f fit_factors=%s\n", joinodds::depthOfClass(q), readsOf[i], nearOf[i],
+                         classes.rate(q, q), cal.falseRate > 0 ? classes.rate(q, q) / cal.falseRate : 0.0, atHomeHere, strangeHere, factors.c_str());
+        }
+        std::fprintf(stderr, "[scaf-odds-classes] enabled=1 price=%.4g impossible_links=%.0f too_long_places=%.0f home_pairs=%zu home_step=%zu allowed_one_rate=%zu allowed=%zu\n", price, strange, tooLong,
+                     home.size(), homeStep, allowedBefore, allowedNow);
+    }
     return out;
 }
 

@@ -28,10 +28,12 @@
 #include "counter.h"
 
 namespace ts {
+namespace save { struct Fields; }          // save_fields.h: writes the parts of a class to a save point and reads them back
 
 class SequenceStore;
 
 class LabelDepth {
+    friend struct save::Fields;
 public:
     // `ids` are the reads about to be left out, ascending and still readable; `all` counts every read at `k`
     // (the correction table). A long word is an error, and not kept, when a word of length k in it is below

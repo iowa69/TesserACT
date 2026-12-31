@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+#include "copy_test.h"
+
 namespace ts {
 class UnitigGraph;
 class SequenceStore;
@@ -56,7 +58,7 @@ double matchingLowerBound(double w, double rivalsA, double rivalsB, double other
 
 // Occurrences of every word (9 bases or more) in the sequences, on both strands, in one pass.
 constexpr size_t kFile = 9;
-std::vector<size_t> countCopies(const std::vector<std::string>& sequences, const std::vector<std::string>& words);
+std::vector<size_t> countCopies(const std::vector<std::string>& sequences, const std::vector<std::string>& words, int threads = 1);
 
 struct InsertModel {
     std::vector<double> pdf;                  // index = insert size
@@ -93,6 +95,27 @@ PairWeight weighPair(const PairInput& in, const InsertModel& inserts);
 // Shifts at which a word agrees with itself over so many bases that accident explains it at most once in
 // kJoinOdds words (q: chance that two bases agree). Such a word is an array, or a piece of one.
 std::vector<size_t> arrayShifts(const std::string& word, double q);
+
+// The broken arm of a minority sequence, of any length: both unitigs leave a path that goes on without them from
+// the one to the other, and that path is deeper all the way ("thin_arm"), or the arm is too short to tell
+// ("arm_unknown"). Joined, the arm competes with a path that is whole. Otherwise "".
+// (Unique sequence between two collapsed repeats also has deep neighbours, but no deep path from one to the other.)
+// The path may be of any length, so in the tangles of a mixture one search can pass ten thousands of unitigs. None is made
+// where no path can be: from an end without a link, or between unitigs that no chain of links connects.
+class ThinArms {
+public:
+    // Fragments, and bases where a fragment has one place, of every unitig. All of it must outlive this object.
+    ThinArms(const UnitigGraph& graph, const std::vector<double>& fragments, const std::vector<double>& placeBases,
+             const std::vector<double>& fragmentPdf, const copytest::Spread& spread);
+    // Ends as in closeGapsByPosterior(): unitig * 2 + side. For one thread at a time.
+    const char* verdict(uint64_t a, uint64_t b);
+private:
+    const UnitigGraph& graph_;
+    const std::vector<double>&fragments_, &placeBases_, &fragmentPdf_;
+    const copytest::Spread& spread_;
+    std::vector<uint32_t> group_;                 // unitigs that links connect have one number
+    copytest::CopyLimits limits_;
+};
 
 struct Stats {
     size_t ends = 0, interior = 0, falseLinks = 0, linkedPairs = 0, around = 0, copies = 0, candidates = 0, joined = 0;

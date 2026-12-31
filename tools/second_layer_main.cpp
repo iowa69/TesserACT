@@ -1,4 +1,4 @@
-// The second layer (src/second_layer.h) on a finished run, as a program of its own.
+// The second layer (src/isolate/second_layer.h) on a finished run, as a program of its own.
 //
 //   second-layer RUN READS_1 READS_2 OUT [THREADS] [--said FILE] [--without PART]...
 //
@@ -183,20 +183,28 @@ int main(int argc, char** argv) {
         for (string& s : contigs) for (char& c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
         secondlayer::Named named;
         const bool known = !saidFile.empty() && said(saidFile, named);
-        const secondlayer::Decided d = secondlayer::solve(contigs, run.closed, run.graph, open, threads, care, &named, known);
+        secondlayer::Decided d = secondlayer::solve(contigs, run.closed, run.graph, open, threads, care, &named, known);
+        for (secondlayer::Growth& g : d.grown) for (const secondlayer::Lone& q : g.lone) if (q.count) g.text[static_cast<size_t>(q.at)] = 'N';
+        for (Join& j : d.joins) for (const secondlayer::Lone& q : j.lone) if (q.count) j.text[static_cast<size_t>(q.at)] = 'N';   // as the engine writes them by default
         if (!saidFile.empty() && !known) keep(saidFile, named);
         const string& out = a[3];
-        if (d.joins.empty()) {
+        Run grown = run;                                      // the letters behind open ends belong to the contig that is written
+        for (const secondlayer::Growth& g : d.grown) {
+            string& t = grown.texts[static_cast<size_t>(g.end >> 1)];
+            t = (g.end & 1) ? t + g.text : turn(g.text) + t;
+        }
+        if (d.joins.empty() && d.grown.empty()) {
             std::ifstream from(a[0] + "/contigs.fasta", std::ios::binary);
             std::ofstream to(out + ".contigs.fasta", std::ios::binary);
             to << from.rdbuf();
-        } else writeContigs(out + ".contigs.fasta", run, d.joins);
+        } else writeContigs(out + ".contigs.fasta", grown, d.joins);
         std::ofstream t(out + ".joins.tsv");
         t << "kind\ta\tb\tgap\tspread\tcut_a\tcut_b\tp\ttext\treason\n";
         auto end = [&](int e) { return run.names[static_cast<size_t>(e >> 1)] + ((e & 1) ? ":R" : ":L"); };
         for (const auto* list : {&d.joins, &d.links})
             for (const Join& j : *list)
                 t << (j.exact ? "join" : "link") << '\t' << end(j.a) << '\t' << end(j.b) << '\t' << j.gap << '\t' << j.spread << '\t' << j.trimA << '\t' << j.trimB << '\t' << j.p << '\t' << (j.text.empty() ? "-" : j.text) << '\t' << j.reason << '\n';
+        for (const secondlayer::Growth& g : d.grown) t << "grown\t" << end(g.end) << "\t-\t" << g.text.size() << "\t0\t0\t0\t" << 1 - g.wrong << '\t' << g.text << "\tletters of one molecule " << g.lone.size() << '\n';
         std::ofstream log(out + ".log");
         if (!d.idle.empty()) log << "[second-layer] idle: " << d.idle << '\n';
         for (const string& l : d.log) log << "[second-layer] " << l << '\n';

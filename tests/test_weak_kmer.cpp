@@ -93,7 +93,7 @@ bool same(const KmerTable& a, const KmerTable& b) {
 
 int main() {
     testenv::clearTesseractEnv();
-    char tmpl[] = "/tmp/weakk.XXXXXX";
+    testenv::Scratch tmpl("weakk");
     dir = mkdtemp(tmpl);
 
     std::printf("pure decisions\n");
@@ -204,7 +204,7 @@ int main() {
     {
         std::vector<std::string> reads = base;
         for (int i = 0; i < 50; ++i)
-            reads.push_back(chrom.substr(rng() % 50000, 75) + chrom.substr(rng() % 50000, 75));
+            { const auto right = chrom.substr(rng() % 50000, 75); reads.push_back(chrom.substr(rng() % 50000, 75) + right); }
         unchanged(reads, "50 chimeric reads between covered places");
     }
     const std::string a = randomSeq(3000), b = randomSeq(3000), c = randomSeq(3000);

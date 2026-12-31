@@ -1,18 +1,19 @@
 #include "gapfill_copy.h"
 #include "kmer.h"
 #include "steady_sort.h"
+#include "word_places.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <thread>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace ts {
 namespace gapcopy {
+using secondlayer::parallel;
 namespace {
 
 __extension__ typedef unsigned __int128 Word;   // up to 63 bases
@@ -362,10 +363,11 @@ double Insert::at(double d) const {
 }
 
 Insert measureInsert(const std::vector<Site>& sites, size_t first, const std::vector<std::string>& known, size_t n, const Insert& prior,
-                     const Loader& load) {
+                     const Loader& load, int threads) {
     std::vector<double> seen(3000, 0);
     size_t used = 0;
-    for (size_t i = 0; i < n; ++i) {
+    std::vector<std::vector<std::pair<size_t, long>>> found(n);      // of every window: the lengths, and the places each could have had
+    parallel(n, threads, [&](size_t i) {
         const std::string& w = known[i];
         std::unordered_map<Word, long, Mix> at;
         words(w, kAnchor, false, [&](size_t p, Word x) { auto r = at.emplace(x, static_cast<long>(p)); if (!r.second) r.first->second = kNone; });
@@ -383,10 +385,10 @@ Insert measureInsert(const std::vector<Site>& sites, size_t first, const std::ve
             if (s == kNone || e == kNone) continue;
             const long d = e + len - s, room = static_cast<long>(w.size()) - d;
             if (d < len || d >= static_cast<long>(seen.size()) || room < 200) continue;
-            seen[static_cast<size_t>(d)] += 1.0 / static_cast<double>(room);
-            ++used;
+            found[i].push_back({static_cast<size_t>(d), room});
         }
-    }
+    });
+    for (const auto& window : found) for (const auto& [d, room] : window) { seen[d] += 1.0 / static_cast<double>(room); ++used; }
     if (used < 500) return prior;
     // A triangle of +-15 bases smooths the counts; one fragment in 10,000 may have any length.
     double all = 0, m1 = 0, m2 = 0, top = 0;
@@ -639,19 +641,16 @@ Verdict judge(const Site& site, const Model& model, const std::vector<Laid>& rea
 
 namespace {
 
-template <class Fn> void inParallel(size_t n, int threads, Fn&& fn) {
-    std::atomic<size_t> next{0};
-    auto worker = [&]() { for (size_t i; (i = next.fetch_add(1)) < n;) fn(i); };
-    std::vector<std::thread> pool;
-    for (int t = 0; t < std::max(1, threads); ++t) pool.emplace_back(worker);
-    for (std::thread& t : pool) t.join();
-}
-
-// The assembly's own words, one hash per place, sorted: how often a word occurs in it.
-class Census {
+// The assembly's own words, by their hashes: how often a word occurs in it.
+struct Seen { uint64_t word; bool operator<(const Seen&) const { return false; } };
+class Census : public WordTable<Seen> {
 public:
-    void add(const std::string& s) { each(s, [&](size_t, uint64_t h) { all_.push_back(h); }); }
-    void close() { ::steady::sort(all_.begin(), all_.end()); }
+    Census(const std::vector<std::string>& contigs, const std::vector<std::string>& more, int threads) {
+        size_t total = 0;
+        for (const auto* v : {&contigs, &more}) for (const std::string& s : *v) total += s.size();
+        make(contigs.size() + more.size(), total, threads, [&](size_t i, const auto& take) {
+            each(i < contigs.size() ? contigs[i] : more[i - contigs.size()], [&](size_t, uint64_t h) { take(Seen{h}); }); });
+    }
     template <class Fn> static void each(const std::string& s, Fn&& fn) {
         Kmer fwd = 0, back = 0;
         int valid = 0;
@@ -664,29 +663,29 @@ public:
         }
     }
     size_t count(uint64_t h) const {
-        const auto r = std::equal_range(all_.begin(), all_.end(), h);
+        const auto r = find(h);
         return static_cast<size_t>(r.second - r.first);
     }
-private:
-    std::vector<uint64_t> all_;
 };
 
 // Places inside the scaffolds where the sequence next to a gap would occur elsewhere too: the test on
 // single-copy sequence says nothing about these. Spread evenly, `n` at most.
-std::vector<std::pair<uint32_t, uint32_t>> repeatPlaces(const std::vector<std::string>& contigs, const Census& census, size_t n) {
+std::vector<std::pair<uint32_t, uint32_t>> repeatPlaces(const std::vector<std::string>& contigs, const Census& census, size_t n, int threads) {
     std::vector<std::pair<uint32_t, uint32_t>> all, out;
     const size_t room = kFlankMax + static_cast<size_t>(kControlGap);
-    for (uint32_t c = 0; c < contigs.size(); ++c) {
+    std::vector<std::vector<uint32_t>> found(contigs.size());
+    parallel(contigs.size(), threads, [&](size_t c) {
         const std::string& s = contigs[c];
-        if (s.size() < 2 * room) continue;
+        if (s.size() < 2 * room) return;
         std::vector<uint8_t> many(s.size(), 0);
         Census::each(s, [&](size_t p, uint64_t h) { many[p] = census.count(h) > 1; });
         std::vector<uint32_t> gap(s.size() + 1, 0);       // Ns so far
         for (size_t p = 0; p < s.size(); ++p) gap[p + 1] = gap[p] + (code(s[p]) < 0);
         for (size_t p = room; p + room < s.size(); ++p)
-            if (many[p] && !many[p - 1] && gap[p + room] == gap[p - room]) { all.emplace_back(c, static_cast<uint32_t>(p)); p += 200; }
-            else if (many[p - 1] && !many[p] && gap[p + room] == gap[p - room]) { all.emplace_back(c, static_cast<uint32_t>(p)); p += 200; }
-    }
+            if (many[p] && !many[p - 1] && gap[p + room] == gap[p - room]) { found[c].push_back(static_cast<uint32_t>(p)); p += 200; }
+            else if (many[p - 1] && !many[p] && gap[p + room] == gap[p - room]) { found[c].push_back(static_cast<uint32_t>(p)); p += 200; }
+    });
+    for (uint32_t c = 0; c < contigs.size(); ++c) for (const uint32_t p : found[c]) all.emplace_back(c, p);
     if (all.size() <= n) return all;
     for (size_t i = 0; i < n; ++i) out.push_back(all[i * all.size() / n]);
     return out;
@@ -717,14 +716,14 @@ bool atRepeat(const Site& site) {
 void learn(const std::vector<Site>& sites, size_t first, const std::vector<std::string>& known, size_t plain, const Insert& insert,
            int threads, Learned& learned, const Loader& load) {
     auto siteAt = [&](size_t i) { Site t = sites[first + i]; if (load) t.fragments = load(first + i); return t; };
-    learned.model.insert = measureInsert(sites, first, known, plain, insert, load);
+    learned.model.insert = measureInsert(sites, first, known, plain, insert, load, threads);
     learned.controls = static_cast<int>(known.size());
     // Errors and strays: every fragment of a single-copy window laid on the window itself. The priors
     // (the model's own values) weigh as much as 50 fragments and 5000 bases.
     struct Seen { long bases = 0, bad = 0; int fragments = 0, unfit = 0; };
     std::vector<Seen> seen(plain);
     const Model prior = learned.model;
-    inParallel(plain, threads, [&](size_t i) {
+    parallel(plain, threads, [&](size_t i) {
         const Site t = siteAt(i);
         const std::vector<Laid> reads = locusReads(t);
         const Scorer scorer(t, prior, reads);
@@ -751,7 +750,7 @@ void learn(const std::vector<Site>& sites, size_t first, const std::vector<std::
     // what lies there, so it must stay open.
     struct Try { bool tried = false, closed = false, wrong = false, bases = false, repeat = false; int carried = 0; };
     std::vector<Try> tries(known.size() * 3);
-    inParallel(tries.size(), threads, [&](size_t j) {
+    parallel(tries.size(), threads, [&](size_t j) {
         const size_t i = j / 3, kind = j % 3;
         const long gap = static_cast<long>(known[i].size()) - static_cast<long>(sites[first + i].left.size() + sites[first + i].right.size());
         if (kind == 2 && (i >= plain || gap <= 0)) return;
@@ -873,18 +872,17 @@ std::vector<Outcome> run(const std::vector<std::string>& contigs, const Sequence
         sites.push_back(std::move(t));
     }
     // ---- controls: gaps cut into sequence that is known, single-copy windows and places at repeats
-    Census census;
-    for (const std::string& s : contigs) census.add(s);
+    std::vector<std::string> aside;
     for (const Place& g : places) {        // the bases left out next to a gap are part of the assembly
         const std::string& s = contigs[g.contig];
         const size_t k1 = static_cast<size_t>(kAnchor) - 1, l = std::min<size_t>(g.start, k1);
-        if (!g.knownLeft.empty()) census.add(s.substr(g.start - l, l) + g.knownLeft);
-        if (!g.knownRight.empty()) census.add(g.knownRight + s.substr(static_cast<size_t>(g.start) + g.len, k1));
+        if (!g.knownLeft.empty()) aside.push_back(s.substr(g.start - l, l) + g.knownLeft);
+        if (!g.knownRight.empty()) aside.push_back(g.knownRight + s.substr(static_cast<size_t>(g.start) + g.len, k1));
     }
-    census.close();
+    auto census = std::make_unique<Census>(contigs, aside, threads);
     std::vector<std::string> known(controls);
     const size_t nPlain = known.size();
-    for (const auto& p : repeatPlaces(contigs, census, kControls)) {
+    for (const auto& p : repeatPlaces(contigs, *census, kControls, threads)) {
         const size_t room = kFlankMax + static_cast<size_t>(kControlGap) / 2;
         known.push_back(contigs[p.first].substr(p.second - room, 2 * room));
     }
@@ -900,43 +898,49 @@ std::vector<Outcome> run(const std::vector<std::string>& contigs, const Sequence
         sites.push_back(std::move(t));
     }
     // ---- which flank words occur once in the assembly
-    std::unordered_map<uint64_t, std::vector<uint32_t>> where;   // once-word -> sites
-    for (uint32_t i = 0; i < sites.size(); ++i) {
+    std::vector<std::vector<uint64_t>> onceWords(sites.size());
+    parallel(sites.size(), threads, [&](size_t i) {
         Site& t = sites[i];
-        t.leftOnce.assign(t.left.size(), 0);
-        t.rightOnce.assign(t.right.size(), 0);
         auto note = [&](const std::string& s, std::vector<uint8_t>& once) {
-            Census::each(s, [&](size_t p, uint64_t h) {
-                if (census.count(h) != 1) return;
-                once[p] = 1;
-                std::vector<uint32_t>& v = where[h];
-                if (v.empty() || v.back() != i) v.push_back(i);
-            });
+            once.assign(s.size(), 0);
+            Census::each(s, [&](size_t p, uint64_t h) { if (census->count(h) == 1) { once[p] = 1; onceWords[i].push_back(h); } });
         };
         note(t.left, t.leftOnce);
         note(t.right, t.rightOnce);
+    });
+    census.reset();
+    struct Here { uint64_t word; uint32_t site; bool operator<(const Here& o) const { return site < o.site; } };
+    WordTable<Here> where;
+    {
+        size_t total = 0;
+        for (const auto& v : onceWords) total += v.size();
+        where.make(sites.size(), total, threads, [&](size_t i, const auto& take) { for (const uint64_t h : onceWords[i]) take(Here{h, static_cast<uint32_t>(i)}); });
+        std::vector<std::vector<uint64_t>>().swap(onceWords);
     }
-    census = Census();
     // ---- the fragments of every site: their numbers only, the reads are written out where a site is worked on
-    std::vector<std::pair<uint32_t, uint32_t>> all;      // site, read (the first of a pair)
+    std::vector<std::vector<uint32_t>> fragmentsOf(sites.size());      // the first read of a pair
     {
         const size_t T = static_cast<size_t>(std::max(1, threads));
         std::vector<std::vector<std::pair<uint32_t, uint32_t>>> got(T);
-        inParallel(T, threads, [&](size_t t) {
+        parallel(T, threads, [&](size_t t) {
+            std::vector<uint64_t> words;
             for (size_t r = t; r < reads.size(); r += T) {
                 uint32_t last = UINT32_MAX;
-                forEachKmerRaw(reads, r, kAnchor, [&](const Kmer& w, uint32_t) {
-                    auto it = where.find(kmerHash(w));
-                    if (it == where.end()) return;
-                    for (uint32_t i : it->second)
-                        if (i != last) { got[t].emplace_back(i, static_cast<uint32_t>(reads.hasMate(r) ? r & ~static_cast<size_t>(1) : r)); last = i; }
-                });
+                words.clear();
+                forEachKmerRaw(reads, r, kAnchor, [&](const Kmer& w, uint32_t) { words.push_back(kmerHash(w)); });
+                for (int stage = 0; stage < 2; ++stage) for (const uint64_t w : words) where.ahead(w, stage);
+                for (const uint64_t w : words) {
+                    for (auto [x, end] = where.find(w); x != end; ++x)
+                        if (x->site != last) { last = x->site; got[t].emplace_back(last, static_cast<uint32_t>(reads.hasMate(r) ? r & ~static_cast<size_t>(1) : r)); }
+                }
             }
         });
-        for (auto& v : got) { all.insert(all.end(), v.begin(), v.end()); std::vector<std::pair<uint32_t, uint32_t>>().swap(v); }
-        ::steady::sort(all.begin(), all.end());
-        all.erase(std::unique(all.begin(), all.end()), all.end());
-        std::unordered_map<uint64_t, std::vector<uint32_t>>().swap(where);
+        for (auto& v : got) { for (const auto& [site, r] : v) fragmentsOf[site].push_back(r); std::vector<std::pair<uint32_t, uint32_t>>().swap(v); }
+        parallel(sites.size(), threads, [&](size_t i) {
+            std::vector<uint32_t>& v = fragmentsOf[i];
+            ::steady::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+        });
     }
     // Pair ids as in dropout_bridge.cpp. The known gaps are hidden places, not joins: nothing is spent there.
     std::set<uint64_t> ledger;
@@ -945,12 +949,11 @@ std::vector<Outcome> run(const std::vector<std::string>& contigs, const Sequence
     auto idOf = [&](uint32_t r) { return r < paired ? static_cast<uint64_t>(r >> 1) : static_cast<uint64_t>(paired / 2 + (r - paired)); };
     const Loader load = [&](size_t site) {
         std::vector<Fragment> v;
-        const uint32_t s = static_cast<uint32_t>(site);
-        for (auto it = std::lower_bound(all.begin(), all.end(), std::make_pair(s, 0u)); it != all.end() && it->first == s; ++it) {
+        for (const uint32_t r : fragmentsOf[site]) {
             Fragment f;
-            f.a = readText(reads, it->second);
-            if (reads.hasMate(it->second)) f.b = readText(reads, it->second + 1);
-            f.spent = site < places.size() && ledger.count(idOf(it->second)) != 0;
+            f.a = readText(reads, r);
+            if (reads.hasMate(r)) f.b = readText(reads, r + 1);
+            f.spent = site < places.size() && ledger.count(idOf(r)) != 0;
             v.push_back(std::move(f));
         }
         return v;
@@ -964,13 +967,12 @@ std::vector<Outcome> run(const std::vector<std::string>& contigs, const Sequence
         v = solve(t, learned.model);
         if (v.close && !learned.uses(v, t)) { v.close = false; v.why = "library_test_failed"; }
     };
-    inParallel(places.size(), threads, decide);
+    parallel(places.size(), threads, decide);
     // One fragment supports one join: in order, a closure whose fragments closed an earlier gap is judged again without them.
     for (size_t i = 0; spent && i < places.size(); ++i) {
         auto ids = [&]() {
             std::vector<uint64_t> v;
-            const auto at = std::lower_bound(all.begin(), all.end(), std::make_pair(static_cast<uint32_t>(i), 0u));
-            for (uint32_t x : out[i].v.support) v.push_back(idOf((at + x)->second));
+            for (uint32_t x : out[i].v.support) v.push_back(idOf(fragmentsOf[i][x]));
             return v;
         };
         if (!out[i].v.close) continue;

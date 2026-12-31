@@ -100,7 +100,7 @@ bool sameGraph(const ts::UnitigGraph& a, const ts::UnitigGraph& b) {
 
 int main() {
     testenv::clearTesseractEnv();
-    char templ[] = "/tmp/tesseract-dropout-bridge-XXXXXX";
+    testenv::Scratch templ("tesseract-dropout-bridge");
     const char* tmp = mkdtemp(templ);
     check(tmp != nullptr, "temporary directory");
     directory = tmp;

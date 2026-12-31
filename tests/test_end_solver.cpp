@@ -410,7 +410,7 @@ void twoDistances(Case& t, int inside, bool shortB, bool shortA) {
     int written = 0, differ = 0;
     for (unsigned seed = 11; seed < (shortB ? 21u : 17u); ++seed) {
         std::mt19937 rng(seed);
-        const string z = random(rng, 3000) + random(rng, 30), a = random(rng, shortA ? 190 : 3000), o = random(rng, 30), in = random(rng, inside),
+        const string z2 = random(rng, 30), z = random(rng, 3000) + z2, a = random(rng, shortA ? 190 : 3000), o = random(rng, 30), in = random(rng, inside),
                      b = random(rng, shortB ? 190 : 3000), p = random(rng, 30), c = random(rng, 3000);
         Raw r;
         r.graph.overlap = kOverlap;
@@ -442,6 +442,122 @@ void twoDistances(Case& t, int inside, bool shortB, bool shortA) {
     t.expect(written == 0, "two distances between the same two ends: no join is written");
     t.expect(differ == 0, "in every order of the contigs");
 }
+// Genomes in a mixture that share pieces: A leads to Y and to Z, B too, so that no end knows a single neighbour. At some places the
+// neighbour of A is not Y but a relative of it, which begins with the same 110 letters and which neither the graph nor a contig has: its
+// molecules fit the way to Y. Y is there too, but on a molecule that begins with it, and it is short: A looks through it and does not ask it.
+void relatives(Case& t) {
+    const int right = 60, planted = 20;
+    std::mt19937 rng(5);
+    Raw o;
+    o.seed = 11;
+    o.graph.overlap = kOverlap;
+    for (int i = 0; i < right + planted; ++i) {
+        const string word = random(rng, kOverlap), a = random(rng, 1500) + word, b = random(rng, 1500) + word, y = word + random(rng, 330), z = word + random(rng, 330),
+            k = std::to_string(i);
+        string w = y;
+        for (size_t x = 110; x < w.size(); ++x) if (rng() % 100 < 6) w[x] = "ACGT"[(code(w[x]) + 1 + rng() % 3) & 3];
+        const std::map<string, string> pieces{{"A", a}, {"B", b}, {"Y", y}, {"Z", z}};
+        for (const auto& c : pieces) { o.piece(c.first + k, c.second); o.contig(c.first + k, c.second); }
+        auto genome = [&](const string& head, const string& tail, double depth) {        // what lies behind, no piece and no contig has
+            o.genomes.push_back(head + tail.substr(head.empty() ? 0 : kOverlap) + random(rng, 1500));
+            o.depth.push_back(depth);
+        };
+        for (const string x : {"A", "B"})
+            for (const string n : {"Y", "Z"}) if (i < right || x + n != "BY") o.link(x + k + "+", n + k + "+");
+        genome(a, i < right ? y : w, 3);
+        genome(a, z, 2);
+        genome(b, z, 3);
+        genome(i < right ? b : string(), y, i < right ? 2 : 6);
+    }
+    o.chromosome(60);
+    const auto pairs = o.sequence();
+    const State s = state(o, pairs);
+    auto count = [&](const Answer& a, int& good, int& bad) {
+        good = bad = 0;
+        for (const Decision& d : a.d) {
+            if (d.kind != Decision::Join) continue;
+            const string x = o.names[d.a >> 1], y = o.names[d.b >> 1], both = string(1, std::min(x[0], y[0])) + std::max(x[0], y[0]);
+            const bool same = x.substr(1) == y.substr(1) && both != "AB" && both != "YZ";
+            ++(same && (both != "AY" || std::stoi(x.substr(1)) < right) ? good : bad);
+        }
+    };
+    Params asked;
+    asked.relatives = 50;
+    int good = 0, bad = 0, goodAsked = 0, badAsked = 0;
+    count(solve(s, 2), good, bad);
+    const Answer a = solve(s, 2, asked);
+    count(a, goodAsked, badAsked);
+    t.say("not asked: " + std::to_string(good) + " right, " + std::to_string(bad) + " into a relative; asked: " + std::to_string(goodAsked) + " right, " + std::to_string(badAsked));
+    t.expect(bad >= 3, "the molecules of a relative make the solver sure");
+    t.expect(badAsked * 3 <= bad, "asked for, most of them are not made");
+    t.expect(good >= 50 && goodAsked * 20 >= good * 19, "the right joins stay");
+    t.expect(said(a) == said(solve(s, 1, asked)), "the same answer with one thread");
+    const Shuffled z = shuffled(o, 3);
+    t.expect(said(a) == said(solve(state(z.raw, pairs), 3, asked), &z.back), "the same answer with the contigs shuffled and turned round");
+}
+
+// The question about relatives by itself: molecules as rows of other letters.
+void relativesAlone(Case& t) {
+    using namespace ts::endrelatives;
+    auto candidate = [](int molecules, vector<int> other, uint8_t base, int weaker) {
+        Candidate c;
+        c.gap = -98;
+        c.heardA = c.heardB = true;
+        for (int m = 0; m < molecules; ++m) {
+            Witness w;
+            w.molecule = static_cast<uint32_t>(m);
+            w.reads.push_back({-260, -110, {}, {}});
+            w.reads.push_back({-60, 90, {}, {}});
+            for (const int x : other) w.reads.back().other.push_back({x, 37, base});
+            c.a.push_back(w);
+            if (m < weaker) c.b.push_back(w);
+        }
+        return c;
+    };
+    vector<Candidate> all;
+    for (int i = 0; i < 60; ++i) all.push_back(candidate(2 + i % 5, {}, 0, 2 + i % 3));
+    for (int i = 0; i < 6; ++i) all.push_back(candidate(3, {10 + i, 40, 71}, 2, 0));    // three letters that all of them show
+    all.push_back(candidate(3, {}, 0, 0));                                              // no other letter, but the other end is silent
+    all.push_back(candidate(3, {-90, -50}, 2, 2));                                      // other letters where both ends have the same
+    Learned l;
+    const vector<double> p = judge(all, &l);
+    double clean = 0, relative = 1;
+    for (int i = 0; i < 60; ++i) clean = std::max(clean, p[i]);
+    for (int i = 60; i < 66; ++i) relative = std::min(relative, p[i]);
+    char b[200];
+    snprintf(b, sizeof b, "at most %.5f, relatives at least %.5f, silent %.5f, shared stretch %.5f", clean, relative, p[66], p[67]);
+    t.say(b);
+    t.expect(clean < 0.01, "molecules that show the text and both ends: no relative");
+    t.expect(relative > 0.5, "three letters that every molecule shows: a relative");
+    t.expect(p[66] > clean, "a join that the other end does not show is less sure, by what the sample shows of such joins");
+    t.expect(p[67] < 0.01, "a letter in the stretch that both ends share says nothing");
+    t.expect(l.relative[0] > l.relative[2], "learned: more relatives where the weaker side shows nothing");
+    vector<Candidate> open = all;                                                       // the text has no letters beside the seam: nothing to say there
+    for (Witness& w : open[60].a) { w.reads.back().other.clear(); for (int x = 0; x < 90; ++x) w.reads.back().open.push_back(x); }
+    vector<Candidate> without = all;
+    for (Witness& w : without[60].a) { w.reads.back().other.clear(); w.reads.back().hi = 0; }
+    t.expect(judge(open)[60] == judge(without)[60], "a place without a letter is as one that no molecule reaches");
+    vector<Candidate> back(all.rbegin(), all.rend());
+    vector<double> q = judge(back);
+    std::reverse(q.begin(), q.end());
+    t.expect(p == q, "the same in every order");
+    vector<Candidate> mirror;
+    for (const Candidate& c : all) {
+        Candidate m;
+        m.gap = c.gap;
+        m.heardA = c.heardB;
+        m.heardB = c.heardA;
+        for (const Witness& w : c.b) m.a.push_back(turned(w, c.gap));
+        for (const Witness& w : c.a) m.b.push_back(turned(w, c.gap));
+        mirror.push_back(m);
+    }
+    const vector<double> r = judge(mirror);
+    double off = 0;
+    for (size_t i = 0; i < p.size(); ++i) off = std::max(off, std::fabs(p[i] - r[i]));
+    t.expect(off < 1e-9, "the same from the other side");
+    t.expect(judge({}).empty(), "nothing asked, nothing said");
+}
+
 // 400 copies of one contig on a piece that loops on itself: the claims would grow with the square of their number.
 void copiesKnot(Case& t) {
     std::mt19937 rng(5);
@@ -590,7 +706,8 @@ int main(int argc, char** argv) {
                      {"tandem", tandem}, {"thin place", thinPlace}, {"strange input", strange}, {"tail 900", [](Case& t) { tail(t, 900); }},
                      {"tail 2500", [](Case& t) { tail(t, 2500); }}, {"wrong tip", wrongTip}, {"tiny pieces", tinyPieces},
                      {"two distances", [](Case& t) { twoDistances(t, 200, false, false); }}, {"two distances, short partner", [](Case& t) { twoDistances(t, 80, true, false); }},
-                     {"two distances, both short", [](Case& t) { twoDistances(t, 80, true, true); }}, {"knot of copies", copiesKnot}};
+                     {"two distances, both short", [](Case& t) { twoDistances(t, 80, true, true); }}, {"knot of copies", copiesKnot},
+                     {"relatives", relatives}, {"relatives, the question alone", relativesAlone}};
     for (const Constructed& c : constructed()) jobs.push_back({c.k.name, [c](Case& t) { check(t, c); }});
     if (argc > 1) jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [&](const Job& j) { return j.name.find(argv[1]) == string::npos; }), jobs.end());
     vector<Case> done(jobs.size());

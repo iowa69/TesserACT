@@ -112,7 +112,7 @@ ts::ReadCoverageResult compare(const ts::UnitigGraph& graph, const ts::SequenceS
 
 int main() {
     testenv::clearTesseractEnv();  // first: flags are cached in statics on first use
-    char pattern[] = "/tmp/tesseract-read-coverage-XXXXXX";
+    testenv::Scratch pattern("tesseract-read-coverage");
     const char* tmp = mkdtemp(pattern); check(tmp != nullptr, "temporary directory"); directory = tmp;
     for (int k : {21, 33, 127}) {
         for (int attempt = 0; attempt < 12; ++attempt) {

@@ -227,6 +227,7 @@ make -C "$here" -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" CXX="$cxx
 # sketch goes to share/tesseract. The same layout as `make install` and the conda package.
 mkdir -p "$prefix/bin" "$prefix/libexec/tesseract" "$prefix/share/tesseract"
 install -m 0755 "$here/tesseract"                     "$prefix/bin/tesseract"
+install -m 0644 "$here/scripts/tesseract-run"         "$prefix/libexec/tesseract/tesseract-run"
 install -m 0755 "$here/tesseract-asm"                 "$prefix/libexec/tesseract/tesseract-asm"
 install -m 0755 "$here/scripts/tesseract-get-models"  "$prefix/libexec/tesseract/tesseract-get-models"
 install -m 0755 "$here/scripts/tesseract-draw-graph"    "$prefix/libexec/tesseract/tesseract-draw-graph"
@@ -235,9 +236,9 @@ install -m 0644 "$here/models/om2detect.sketch"       "$prefix/share/tesseract/o
 say "installed tesseract into $prefix/bin"
 
 # ---- verify ----------------------------------------------------------------
-if ! "$prefix/bin/tesseract" --version >/dev/null 2>&1; then
-    die "the installed command does not run"
-fi
+for f in tesseract; do
+    "$prefix/bin/$f" --version >/dev/null 2>&1 || die "the installed command $f does not run"
+done
 say "$("$prefix/bin/tesseract" --version | head -1)"
 
 on_path=1

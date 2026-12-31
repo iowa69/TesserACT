@@ -1,15 +1,20 @@
 #include "correct.h"
+#include "worker_pool.h"
+#include "last_witness.h"
 #include "envflags.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <vector>
 
 #include "graph_fix_flags.h"
+#include "letter_rates.h"
 
 namespace ts {
 
@@ -48,8 +53,24 @@ struct Mask {
 
 }  // namespace
 
+double coverageFalls(uint32_t n, uint32_t floor, double reach, double wordsPerRead) {
+    if (n < floor || floor < 2) return 1;
+    const int others = static_cast<int>(n) - 1;
+    const int need = static_cast<int>(n - floor) + 1;          // so many of them must end here
+    const double p = std::min(1.0, reach / std::max(1.0, wordsPerRead));
+    if (p >= 1) return 1;
+    // Binomial tail, summed from its largest term down: need is near `others`, a few terms.
+    double term = std::exp(std::lgamma(others + 1.0) - std::lgamma(need + 1.0) - std::lgamma(others - need + 1.0) + need * std::log(p) + (others - need) * std::log1p(-p));
+    double sum = 0;
+    for (int e = need; e <= others; ++e) {
+        sum += term;
+        term *= static_cast<double>(others - e) / (e + 1.0) * p / (1 - p);
+    }
+    return std::min(1.0, sum);
+}
+
 CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k, int threads,
-                             uint32_t minMaskRun, std::vector<uint32_t>* maskedReadIds) {
+                             uint32_t minMaskRun, std::vector<uint32_t>* maskedReadIds, const JudgedMask& judged) {
     if (maskedReadIds) maskedReadIds->clear();
     // Fix and Mask hold the read index in 32 bits. Past 2^32 reads it would
     // wrap and rewrite a different, valid read -- in bounds, so silent. That
@@ -68,6 +89,17 @@ CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k
     // observed k-mers without substituting, and the first unsupported one is a stall.
     const bool capMask = fixflags::fixLevel("TESSERACT_FIX_EC_CAP_MASK") > 0;
 
+    double wordsPerRead = 1;
+    if (judged.on) {
+        double words = 0;
+        size_t asked = 0;
+        for (size_t r = 0; r < reads.size(); ++r)
+            if (const int len = static_cast<int>(reads.length(r)); len > k) { words += len - k + 1; ++asked; }
+        if (asked) wordsPerRead = words / static_cast<double>(asked);
+    }
+    LetterRates letters;
+    if (judged.on) letters = judged.letters ? *judged.letters : learnLetters(reads, solid, k, threads, judged.wrongBase);
+    std::atomic<size_t> judgedWrong{0}, judgedThin{0};
     std::vector<std::vector<Fix>> perThread(static_cast<size_t>(threads));
     std::vector<std::vector<Mask>> perThreadMask(static_cast<size_t>(threads));
     std::atomic<size_t> examined{0}, corrected{0}, uncorrectable{0}, maskedBases{0};
@@ -83,6 +115,82 @@ CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k
         size_t localExamined = 0, localCorrected = 0, localUncorrectable = 0, localMasked = 0;
         size_t localAmbiguous = 0, localAmbiguityMasked = 0;
         size_t localCapTruncated = 0, localCapStops = 0, localCapMasked = 0;
+
+        size_t localWrong = 0, localThin = 0;
+        std::vector<uint32_t> depth;
+        std::vector<Kmer> key;                        // the table is larger than any cache: the words of a read are fetched together
+        std::vector<double> wrongAt;
+        // The stretches of read r (codes, corrections written in) that hold no trusted word, each judged at both of its ends.
+        auto judge = [&](size_t r, int len, int m) {
+            depth.assign(static_cast<size_t>(m), 0);
+            Kmer f = 0;
+            key.resize(static_cast<size_t>(m));
+            for (int i = 0; i < len; ++i) {
+                f = pushBack(f, codes[static_cast<size_t>(i)], k);
+                if (i >= k - 1) solid.prefetch(key[static_cast<size_t>(i - k + 1)] = canonical(f, k));
+            }
+            for (const Kmer& x : key) solid.prefetchWord(x);
+            for (size_t p = 0; p < key.size(); ++p) depth[p] = solid.get(key[p]);
+            auto mask = [&](int from, int to) {
+                if (from >= to) return;
+                masks.push_back({static_cast<uint32_t>(r), static_cast<uint32_t>(from), static_cast<uint32_t>(to)});
+                localMasked += static_cast<size_t>(to - from);
+            };
+            // What says that the base ending the trusted words is wrong. Reads end one by one, so a true thin end is reached in small
+            // steps; a wrong base takes all reads away in one. Two steps can give it away: the last one, from the trusted word next
+            // door to the stretch, or one further back between trusted words, where a few reads that share a wrong base left the
+            // others: its words run up to k further and may hold this stretch. `n` is the depth before the step, `far` its distance.
+            struct Step { bool wrong = false; uint32_t n = 0; int far = 0; };
+            letters.of(reads, r, wrongAt);
+            double price = judged.lossRatio;
+            auto stepBefore = [&](int from, int step) {
+                Step s;
+                uint32_t here = depth[static_cast<size_t>(from)];
+                // The letter that the words from j on, outwards, do not hold and those before it do.
+                auto wrongBase = [&](int j) { return wrongAt[static_cast<size_t>(step < 0 ? j + k : j - 1)]; };
+                if (wrongBase(from) > price * coverageFalls(here, judged.floor, 1, wordsPerRead)) return Step{true, here, 0};
+                for (int j = from + step, d = 1; j >= 0 && j < m && d < k; j += step, ++d) {
+                    const uint32_t n = depth[static_cast<size_t>(j)];
+                    if (!n) break;                                     // another stretch: judged for itself
+                    const double e = wrongBase(j), shared = e * (1 - std::pow(1 - e / 3, n - 1.0));
+                    if (n > here && shared > price * coverageFalls(n, here + 1, 1, wordsPerRead)) return Step{true, n, d};
+                    here = n;
+                }
+                return s;
+            };
+            // And does what lies beyond it hold more wrong bases, or did the reads end there?
+            auto wrongBeyond = [&](const Step& s, int base, int step, int bases) {
+                bases = std::min(bases, k);
+                double right = 1;
+                for (int i = 1; i <= bases; ++i) right *= 1 - wrongAt[static_cast<size_t>(base + step * i)];
+                return 1 - right > price * coverageFalls(s.n, judged.floor, s.far + bases, wordsPerRead);
+            };
+            for (int a = 0; a < m; ++a) {
+                if (depth[static_cast<size_t>(a)]) continue;
+                int b = a;
+                while (b + 1 < m && !depth[static_cast<size_t>(b + 1)]) ++b;
+                const uint32_t left = a > 0 ? depth[static_cast<size_t>(a - 1)] : 0, right = b + 1 < m ? depth[static_cast<size_t>(b + 1)] : 0;
+                if (!left && !right) break;                    // the whole read: nothing beside it to judge by
+                const int first = a + k - 1, last = b;         // the bases that end the trusted words on the left and on the right
+                price = left && right ? judged.lossRatio : judged.tailRatio;
+                const Step sl = left ? stepBefore(a - 1, -1) : Step{}, sr = right ? stepBefore(b + 1, 1) : Step{};
+                const bool wl = sl.wrong, wr = sr.wrong;
+                if (wl) ++localWrong; else if (left) ++localThin;
+                if (wr) ++localWrong; else if (right) ++localThin;
+                if (wl && wr) {
+                    if (first >= last) mask(last, first + 1);  // one wrong base, or two whose words overlap
+                    else if (wrongBeyond(sl, first, 1, last - first) || wrongBeyond(sr, last, -1, last - first)) mask(first, last + 1);
+                    else { mask(first, first + 1); mask(last, last + 1); }
+                } else if (wl) {
+                    const int end = right ? last : len;
+                    if (first < end && wrongBeyond(sl, first, 1, end - 1 - first)) mask(first, end); else mask(first, first + 1);
+                } else if (wr) {
+                    const int begin = left ? first + 1 : 0;
+                    if (begin < last && wrongBeyond(sr, last, -1, last - begin)) mask(begin, last + 1); else mask(last, last + 1);
+                }
+                a = b;
+            }
+        };
 
         for (size_t r = static_cast<size_t>(tid); r < reads.size(); r += static_cast<size_t>(threads)) {
             const int len = static_cast<int>(reads.length(r));
@@ -103,14 +211,17 @@ CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k
             ok.assign(static_cast<size_t>(m), 0);
             {
                 Kmer f = 0;
+                key.resize(static_cast<size_t>(m));
                 for (int i = 0; i < len; ++i) {
                     f = pushBack(f, codes[static_cast<size_t>(i)], k);
                     if (i >= k - 1) {
-                        const int p = i - k + 1;
-                        fwd[static_cast<size_t>(p)] = f;
-                        ok[static_cast<size_t>(p)] = solid.contains(canonical(f, k)) ? 1 : 0;
+                        const size_t p = static_cast<size_t>(i - k + 1);
+                        fwd[p] = f;
+                        solid.prefetch(key[p] = canonical(f, k));
                     }
                 }
+                for (const Kmer& x : key) solid.prefetchWord(x);
+                for (size_t p = 0; p < key.size(); ++p) ok[p] = solid.contains(key[p]) ? 1 : 0;
             }
 
             // Longest trusted run anchors the correction; without one there is
@@ -126,7 +237,7 @@ CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k
                     curLen = 0;
                 }
             }
-            if (bestLo < 0 || bestLen < kMinAnchorRun) { ++localUncorrectable; continue; }
+            if (bestLo < 0 || bestLen < kMinAnchorRun) { ++localUncorrectable; if (judged.on && bestLo >= 0) judge(r, len, m); continue; }
 
             const int hi = bestLo + bestLen - 1;
             const int maxFixes = std::max(2, len / 10);
@@ -232,6 +343,11 @@ CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k
             }
             if (!capMask && posL > 0 && applied >= maxFixes) ++localCapTruncated;
 
+            if (judged.on) {
+                judge(r, len, m);
+                if (applied) ++localCorrected;
+                continue;
+            }
             // Whatever lies past the point where correction stalled is sequence
             // the k-mer spectrum does not support. Drop it rather than let it
             // seed spurious branches. Short stretches are left alone: they cost
@@ -261,9 +377,11 @@ CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k
         capTruncated += localCapTruncated;
         capStops += localCapStops;
         capMaskedBases += localCapMasked;
+        judgedWrong += localWrong;
+        judgedThin += localThin;
     };
 
-    std::vector<std::thread> pool;
+    WorkerPool pool;
     pool.reserve(static_cast<size_t>(threads));
     for (int t = 0; t < threads; ++t) pool.emplace_back(worker, t);
     for (auto& th : pool) th.join();
@@ -281,6 +399,16 @@ CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k
     // bit for the position it writes, so masking first would be undone.
     for (const auto& v : perThreadMask) {
         for (const Mask& mk : v) {
+            if (judged.hidden) {
+                const uint32_t end = std::min(mk.to, reads.length(mk.read));
+                for (uint32_t p = mk.from; p < end; ++p) {
+                    if (reads.baseAt(mk.read, p) < 0) continue;      // not read by the machine, or hidden already
+                    uint32_t q = p + 1;
+                    while (q < end && reads.baseAt(mk.read, q) >= 0) ++q;
+                    judged.hidden->push_back({mk.read, p, q});
+                    p = q;
+                }
+            }
             reads.maskRange(mk.read, mk.from, mk.to);
             // Reads with an original ambiguous base were skipped above. These
             // IDs therefore authorize looking at retained raw bases after masks.
@@ -299,6 +427,9 @@ CorrectionStats correctReads(SequenceStore& reads, const KmerTable& solid, int k
                              "%zu bases masked by those stops\n",
                      stats.ambiguousExtensions, stats.ambiguityMaskedBases);
     }
+    if (judged.on)
+        std::fprintf(stderr, "  [judged-mask] beside=%d best_letter=%.2e worst_letter=%.2e wrong_base=%.2e floor=%u loss_ratio=%g words_per_read=%.1f ends_wrong=%zu ends_thin=%zu bases_masked=%zu\n",
+                     letters.width, letters.least(), letters.most(), judged.wrongBase, judged.floor, judged.lossRatio, wordsPerRead, judgedWrong.load(), judgedThin.load(), stats.basesMasked);
     // fix 30 counter on every call, zeros included (OBJECTIVE amendment A2). capTruncatedWalks
     // counts, with the flag off, the walks the budget cut short.
     std::fprintf(stderr, "  [ec_cap_mask] enabled=%d capTruncatedWalks=%zu capStops=%zu "

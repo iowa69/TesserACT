@@ -29,7 +29,8 @@
 //     counted instead and pool_source says so.
 // With TESSERACT_P2_TIPS_LOWERCASE=1 the unsupported tip bases are written in lower case in contigs.fasta
 // (never trimmed; a run of exactly `unsupported_tip_bp` bases at that end), and every such edit is listed
-// in p2_edits.tsv.
+// in p2_edits.tsv. The letters are judged afterwards (base_certainty.h). One that is open there becomes N; one that is
+// corrected stays small (keepTipsSmall()), for a tip is a doubt about the whole stretch, whatever its single letters are.
 #pragma once
 
 #include <cstdint>
@@ -96,7 +97,10 @@ class EndsAudit {
 public:
     explicit EndsAudit(const EndsInput& in);
     // The k-mers whose raw read counts the tips need (every 31-mer of the last 300 bp of each end).
-    void addRawKeys(FixedCountTable& t) const;
+    void addRawKeys(FixedCountTable& t, int threads = 1) const;          // more than one thread: only after t.expect()
+    size_t mostRawKeys() const;                                          // no more than these
+    // What it takes at its largest, with a table of the raw k-mers after expect() and the tables of --meta: before computeStructure(), from the lengths.
+    double bytes() const;
     // Copy number, non-unique tails, pair partners and the locus pools (no raw counts needed).
     void computeStructure();
     // The locus-pool read indices (into in.reads) as a bitset, for the raw read pass.
@@ -112,6 +116,7 @@ public:
     const EndsStats& stats() const { return stats_; }
 
 private:
+    size_t window() const;              // letters on either side of a record in which a word can place a read; 0 without pairs
     const EndsInput in_;
     std::vector<EndRow> rows_;
     std::vector<size_t> rowRecords_;    // records with rows (>= 500 bp)
@@ -123,11 +128,16 @@ private:
     std::vector<char> audit_;                             // per row: audited
 };
 
-// contigs.fasta records with the tips of `rows` in lower case (records without rows unchanged), and the
+// contigs.fasta records with the tips of `rows` in lower case (N stays N; records without rows unchanged), and the
 // edit log rows "record\tfeature\toperation\tstart\tend\tbases" (0-based, half-open: the convention of
 // the integration build's single p2_edits.tsv, shared with emit-A's R3/F5 rows).
 std::vector<std::string> lowercaseTips(const std::vector<std::string>& seqs, const std::vector<std::string>& names,
                                        std::vector<EndRow>& rows, EndsStats& st, std::vector<std::string>& edits);
+
+// The last word on the tips: puts the letters of every tip that `rows` (of p2_edits.tsv, as they are written) name in lower case again, N apart, in the
+// texts as they are written. A letter that was judged since may stand there in capitals. Tips are those of the ends and those beside a bridge of one
+// fragment (weak_tip); the other small letters of a bridge are doubts about single letters, and a better judgement ends those. Returns the letters changed.
+size_t keepTipsSmall(std::vector<std::string>& texts, const std::vector<std::string>& names, const std::vector<std::string>& rows);
 
 std::string endsTsv(const std::vector<EndRow>& rows, const std::vector<std::string>& names,
                     const std::vector<std::string>& seqs);

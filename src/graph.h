@@ -18,6 +18,7 @@
 #include "kmer.h"
 
 namespace ts {
+namespace save { struct Fields; }          // save_fields.h: writes the parts of a class to a save point and reads them back
 
 namespace selfcal { class Rung; }   // v1.8 SC: src/selfcal.h
 
@@ -114,6 +115,7 @@ struct PathBulgeStats {
 };
 
 class UnitigGraph {
+    friend struct save::Fields;
 public:
     UnitigGraph() = default;
 
@@ -250,13 +252,15 @@ public:
     // (a coverage dropout typically leaves one of them ending in a 1-2 base error stub) and is
     // then bridged on an exact overlap of at least stubMinOverlap bases, provided each end has
     // exactly one such partner. Requires `nominated`; the shed bases leave the graph.
+    // openUpTo > 0: two ends that share no more letters than this are not joined; `leftOpen` counts the pairs that otherwise would be.
     size_t closeGapsByOverlap(size_t minIntersection,
                               const std::set<std::pair<uint64_t, uint64_t>>* nominated,
                               size_t* pairsTested = nullptr,
                               bool requireUniqueCompatible = false,
                               size_t maxStub = 0,
                               size_t stubMinOverlap = 25,
-                              size_t* stubJoins = nullptr);
+                              size_t* stubJoins = nullptr,
+                              size_t openUpTo = 0, size_t* leftOpen = nullptr);
     // Runs the full simplification schedule until it converges.
     // `bubbleCoverageLimit` is the fraction of mean coverage below which a
     // bubble side may be discarded; raising it collapses diverged repeat
@@ -435,6 +439,7 @@ private:
     selfcal::Rung* sc_ = nullptr;          // v1.8 SC
     double bubbleRelOverride_ = -1.0;      // v1.8 SC ladder
     int k_ = 0;
+    int threads_ = 1;                      // from build(); no result depends on it
     bool keepHairpins_ = fixflags::fixLevel("TESSERACT_FIX_HAIRPIN_KEEP") > 0;
     size_t hairpinsKept_ = 0;
     size_t hairpinsDropped_ = 0;

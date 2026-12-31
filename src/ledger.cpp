@@ -264,8 +264,9 @@ bool open(const std::string& outDir, std::string* error) {
     gDmRowsWritten = 0;
     gDmTruncated = false;
     gTruncated = false;
-    // an earlier run's compressed ledger must not be mistaken for this run's
+    // an earlier run's compressed ledger or summary must not be mistaken for this run's
     std::remove((outDir + "/decisions.tsv.gz").c_str());
+    std::remove((outDir + "/decisions.summary.tsv").c_str());
     gGzipBytes = v18::ledgerFlags().gzipBytes;
     {
         const char* m = env::text("TESSERACT_LEDGER_MODE");
@@ -450,24 +451,28 @@ std::size_t close() {
                      gRows + (gTruncated ? 2 : 1), gMaxDmRows);
     }
     if (std::fclose(gFile) != 0) gWriteFailed = true;
+    Closed c;
+    if (gWriteFailed) c.unwritten = gPath;
     {
         const std::string sp = gPath.substr(0, gPath.rfind('/') == std::string::npos ? 0 : gPath.rfind('/') + 1) +
                                "decisions.summary.tsv";
-        if (std::FILE* sf = std::fopen(sp.c_str(), "wb")) {
-            std::fprintf(sf, "k\tround\trule\tdecision\treason\tn_decisions\tn_rows_written\n");
+        std::FILE* sf = std::fopen(sp.c_str(), "wb");
+        bool fine = sf != nullptr;
+        if (sf) {
+            fine = std::fprintf(sf, "k\tround\trule\tdecision\treason\tn_decisions\tn_rows_written\n") > 0;
             for (const auto& kv : gGroups)
-                std::fprintf(sf, "%d\t%d\t%s\t%s\t%s\t%zu\t%zu\n", kv.first.k, kv.first.round,
-                             kv.first.rule.c_str(), kv.first.decision.c_str(), kv.first.reason.c_str(),
-                             kv.second.seen, kv.second.written);
-            std::fclose(sf);
+                fine = std::fprintf(sf, "%d\t%d\t%s\t%s\t%s\t%zu\t%zu\n", kv.first.k, kv.first.round,
+                                    kv.first.rule.c_str(), kv.first.decision.c_str(), kv.first.reason.c_str(),
+                                    kv.second.seen, kv.second.written) > 0 && fine;
+            fine = std::fclose(sf) == 0 && fine;
         }
+        if (!fine && c.unwritten.empty()) c.unwritten = sp;
     }
     gGroups.clear();
     if (gWriteFailed) {
         std::fprintf(stderr, "warning: write failed on %s: the decision ledger is incomplete\n",
                      gPath.c_str());
     }
-    Closed c;
     c.rows = n;
     c.path = gPath;
     c.bytes = fileSize(gPath);

@@ -12,6 +12,8 @@
 //     and a detached two-copy arm is subsumed; MUST REFUSE a pick that is not single copy, an
 //     arm linked to the source, an arm linked to the rival, an arm that holds no anchors (its
 //     zero is silence), a thin pick, no arm, few controls.
+// OL  (TESSERACT_OWN_LOOP) decideOwnCopy(): one stray molecule at a unitig of one copy's depth is none; MUST REFUSE a loop with its molecules, a
+//     place too thin to tell, few controls; virtualThreadCount(), relativeShape().
 // Shared: controlMoments(), the two likelihoods.
 #include <cmath>
 
@@ -490,6 +492,53 @@ void exposureAndNoiseTests() {
     }
 }
 
+void ownCopyTests() {
+    std::printf("OL: another copy of the same unitig\n");
+    // At one copy's depth the way from copy to copy shows 24 pairs and 12 reads; strays: one pair in twenty such places, one read in ten.
+    const auto ask = [](double depth, double pairs, double reads, double shape = 8, double lambda = 24, int controls = 256) {
+        rv::OwnCopyEvidence e;
+        e.depth = e.rate = depth;
+        e.depthShape = shape;
+        e.pairs = {pairs, lambda, 12.0, 0.05};
+        e.reads = {reads, lambda / 2, 12.0, 0.1};
+        e.controls = controls;
+        return rv::decideOwnCopy(e);
+    };
+    expect(ask(1, 1, 0).none && ask(1, 0, 1).none && ask(1, 1, 1).none, "one copy's depth and one stray: no other copy");
+    expect(!ask(2, 24, 12).none && ask(2, 24, 12).posterior < 1e-9, "MUST REFUSE two copies, with the molecules between them");
+    expect(!ask(1, 12, 6).none && !ask(0.4, 5, 2).none, "MUST REFUSE two copies at half the depth, and in a thin place");
+    expect(ask(2, 1, 0).none, "two copies' depth, but one pair where 24 are due: the second copy is elsewhere");
+    expect(!ask(0.1, 1, 0).none, "MUST REFUSE where so few molecules lie that a second copy would show no more than one");
+    expect(!ask(1, 1, 0, 8, 24, 63).none && !ask(1, 1, 0, 8, 0.002).none, "MUST REFUSE few controls, and a way that no molecule can show");
+    double last = 2;
+    bool falls = true;
+    for (int w = 0; w < 12; ++w) { const double p = ask(1, w, 0).posterior; falls = falls && p < last; last = p; }
+    expect(falls && last < 0.01, "the more pairs lead back, the less it is chance");
+    expect(ask(0.5, 1, 0, 8).posterior > ask(0.5, 1, 0, 0).posterior && ask(2, 3, 1, 8).posterior < ask(2, 3, 1, 0).posterior, "the depth speaks for one copy or for two");
+
+    expect(rv::relativeShape({1, 1, 1, 1}) == rv::kMaxShape && rv::relativeShape({3}) == 0 && rv::relativeShape({}) == 0, "relativeShape: no spread, too few");
+    expect(rv::relativeShape({0.5, 1.5, 0.5, 1.5, 0.5, 1.5}) == 4 && rv::relativeShape({5, 15, 5, 15, 5, 15}) == 4, "relativeShape: of the ratio, half as much again on both sides is 4");
+    expect(rv::relativeShape({1, 1, 1, 1, 1, 4}) < 1.2, "relativeShape: one far off counts on the wide side (1.8 by the mean alone)");
+
+    // Of three wraps in a unitig of 200 letters one has a read that runs over its end, and one a read from before its start.
+    expect(rv::wrapCount({frag(-20, 100), frag(20, -30, 100, 60), frag(80, 60)}, 150, 100, 500) == 3 &&
+           rv::insideWrapCount({frag(-20, 100), frag(20, -30, 100, 60), frag(80, 60)}, 200, 150, 100, 500) == 0 &&
+           rv::insideWrapCount({frag(90, 20, 100, 60), frag(80, 60, 130)}, 200, 150, 100, 500) == 1, "insideWrapCount: both reads inside, as the controls are counted");
+
+    // U has 201 letters and shares 86 with its neighbours at each end; the next copy begins 115 behind. Words of 31.
+    const int y = 1000, lenU = 201, shared = 86, P = 115, lo = 60, hi = 600;
+    std::vector<rv::SameFragment> reads = {
+        frag(y + 40, 300, 150, 120),    // the first read ends 19 letters behind the start of U's own words in the second copy: too soon for two
+        frag(y + 60, 300, 180, 120),    // from the first copy into the second
+        frag(y - 120, 380, 150, 170),   // its mate does: 1090 to 1260
+        frag(y - 20, 300, 230, 120),    // begins before the first copy
+        frag(y + 60, 900, 180, 120),    // no fragment of this library
+    };
+    std::sort(reads.begin(), reads.end());
+    expect(rv::virtualThreadCount(reads, y, lenU, shared, P, 31, lo, hi) == 2, "virtualThreadCount: reads that hold two words of U's own in both copies");
+    expect(rv::virtualThreadCount(reads, y, 140, shared, P, 31, lo, hi) == 0, "virtualThreadCount: a unitig without words of its own shows none");
+}
+
 }  // namespace
 
 int main() {
@@ -497,6 +546,7 @@ int main() {
     triggerTests();
     loopStatisticTests();
     loopDecisionTests();
+    ownCopyTests();
     chainTests();
     sharedTests();
     exposureAndNoiseTests();

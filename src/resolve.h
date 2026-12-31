@@ -11,15 +11,21 @@
 #include <string_view>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "gap_note.h"
+#include "arm_denied.h"
 #include "graph.h"
 #include "p2_libguard.h"
 #include "seqio.h"
 #include "resolve_route_density.h"
 #include "rival_cert.h"
+#include "word_tables.h"
 
 namespace ts {
 
@@ -58,7 +64,7 @@ struct ResolveStats {
     size_t pathsBuilt = 0;
     size_t unitigsJoined = 0;
     size_t scaffoldJoins = 0;
-    size_t gapBases = 0;
+    size_t gapBases = 0;       // N of these joins as the scaffolds are to hold them; later steps can change them
     InsertModel insert;
     // fix 35: the single-copy depth every repeat decision is taken against, the repeat
     // threshold derived from it, and how it was estimated. `legacyMedian` is the unweighted
@@ -88,13 +94,20 @@ struct GapFlankRecord {
     int nWritten = 0;
     int nOpen = 0;
     std::string restore;
+    GapNote note;              // of the `nOpen` N, but for their place
 };
 
 // Applies the records to the scaffolds after gap filling: an N-run of exactly `nWritten`
 // between `left` and `right` (either orientation) becomes `nOpen` Ns plus `restore`.
 // A gap the filler closed, or one whose flanks changed, is left alone. Prints
-// `[gapflank-restore]` on every call, zeros included.
-void restoreGapFlanks(std::vector<std::string>& seqs, const std::vector<GapFlankRecord>& records);
+// `[gapflank-restore]` on every call, zeros included. `notes`: what is known of every gap that is left, by sequence; Unrecorded where no record fits.
+void restoreGapFlanks(std::vector<std::string>& seqs, const std::vector<GapFlankRecord>& records, std::vector<GapNotes>* notes = nullptr);
+
+// The repeat that parts two contigs: the shortest way through the graph out of oriented unitig `from` and into `to` that has `least` to `most` letters
+// between them. Of the unitigs on it that are entered from more than one side and left to more than one, and that are deep enough for two copies
+// (depth over the mean of `from` and `to`, rounded), the longest. unitig -1: there is no such way, or no such unitig on it.
+struct RepeatBetween { int unitig = -1; double copies = 0; };
+RepeatBetween repeatBetween(const UnitigGraph& g, uint64_t from, uint64_t to, double least, double most);
 
 // Prints every always-on resolver counter line ([resolver], [resolveflags], [enumtrunc],
 // [revisit], [scafcycle], [gapest], [gapflank], [cov_contrib], [routeorder], [mirrorroute])
@@ -186,6 +199,9 @@ public:
     // unitig, that are settled before resolve() starts. They are laid into its first chains and stay as they are.
     void setWalks(std::vector<std::vector<uint64_t>> walks) { walks_ = std::move(walks); }
 
+    // TESSERACT_ARM_DENIED (arm_denied.h): 1 = only the log, 2 = act. The fragments are those as sequenced; `reading`: bytes that going through them takes.
+    void setArmDenied(int mode, ownfrag::Fragments fragments, double reading) { armDenied_ = mode; armFragments_ = std::move(fragments); armReading_ = reading; }
+
     const ResolveStats& stats() const { return stats_; }
 
     // How each emitted contig walks the graph, in output order.
@@ -228,6 +244,9 @@ private:
     const UnitigGraph& g_;
     const SequenceStore& reads_;
     std::vector<std::vector<uint64_t>> walks_;   // setWalks
+    int armDenied_ = 0;                          // setArmDenied
+    ownfrag::Fragments armFragments_;
+    double armReading_ = 0;
     int threads_;
     int k_;
     // Anchoring uses a shorter k than the graph: at k=63 a single sequencing
@@ -239,10 +258,9 @@ private:
     // branch, short). Filled by buildSupport() only when the rule is on; empty otherwise.
     std::vector<char> anchorCoreHint_;
 
-    // Anchor k-mer -> (unitig, position, strand flag), packed into 64 bits.
-    // A k-mer occurring in more than one place is stored as `kAmbiguous` and
-    // ignored, since it cannot identify a location.
-    std::unordered_map<Kmer, uint64_t, KmerHasher> index_;
+    // Anchor k-mer -> (unitig, position, strand flag). A k-mer occurring in more than one place
+    // cannot identify a location and is not found.
+    UniqueWords index_;
 
     // orientedUnitig -> orientedUnitig -> the fragment span each supporting
     // pair implies, excluding whatever sequence lies between the two unitigs.
@@ -313,6 +331,11 @@ private:
     size_t thinnedPairs_ = 0;    // setThinnedPairs
     int deepVisible_ = 0;
     bool libGuardFired_ = false;
+    bool ownLoop_ = false;       // TESSERACT_OWN_LOOP, set by buildSupport(): a unitig that is followed by its own next copy counts as such
+    mutable std::mutex ownLoopLock_;
+    mutable std::set<uint32_t> ownLoopHeard_;   // for the log: each once
+    // (unitig, letters between its copies): are the molecules that lead there strays? Set by resolve() while it runs, empty before it knows.
+    std::function<bool(uint32_t, int)> ownLoopStray_;
 };
 
 }  // namespace ts

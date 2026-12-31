@@ -556,6 +556,22 @@ void readAudit(const Fixture& fx, const fs::path& dir, const fs::path& sam) {
           value(d2, "sam_unknown_reference") + ")");
     check(r2.filesWritten.empty(), "writeFiles = false writes nothing");
 
+    // Masked letters (N): the walks are still found, a base that tells the copies apart (900) included, and every verdict stays.
+    std::vector<std::string> masked = fx.seqs;
+    masked[0][400] = masked[0][900] = masked[1][400] = masked[2][1200] = 'N';
+    evaluate::Input min = in;
+    min.seqs = &masked;
+    evaluate::Options om = opt;
+    om.writeFiles = false;
+    evaluate::Detail dm;
+    const evaluate::Result rm = evaluate::evaluateAssembly(min, om, &dm);
+    check(rm.recordsWithPath == 3 && rm.junctions == 9 && rm.verified == 8 && rm.refuted == 1 && rm.verdict == "SUSPECT" && rm.readSupportedN50 == r.readSupportedN50,
+          "masked letters change no verdict: with_path=" + std::to_string(rm.recordsWithPath) + " junctions=" + std::to_string(rm.junctions) + " verified=" +
+              std::to_string(rm.verified) + " refuted=" + std::to_string(rm.refuted) + " " + rm.verdict);
+    masked[0] = masked[0].substr(5);
+    std::vector<char> wm;
+    check(evaluate::junctionInventory(min, &wm).size() == 9 && wm[0] == 1, "G: a trimmed record with a masked letter keeps its walk");
+
     // Without the graph the same misjoin is found from the reads alone, as a breakpoint.
     evaluate::Input bare = in;
     bare.graph = nullptr;
@@ -916,7 +932,8 @@ void subCommand(const Fixture& fx, const fs::path& dir, const fs::path& sam) {
 void gcCurve(const fs::path& dir) {
     // 30 kb at 40% GC under 20x, then 30 kb at 60% GC under 40x.
     const size_t half = 30000;
-    const std::vector<std::string> names = {"gc"}, seqs = {randomSeq(half, 0.40) + randomSeq(half, 0.60)};
+    const std::string rich = randomSeq(half, 0.60);
+    const std::vector<std::string> names = {"gc"}, seqs = {randomSeq(half, 0.40) + rich};
     std::string sam = "@SQ\tSN:gc\tLN:" + std::to_string(2 * half) + "\n";
     size_t id = 0;
     const std::string qual(kRead, 'I');

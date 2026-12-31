@@ -5,7 +5,7 @@ set -euo pipefail
 
 make -j"${CPU_COUNT:-4}" CXX="${CXX:-g++}"
 
-# One command on the PATH, `tesseract`; the engine, the model fetcher (with its checksum list)
-# and the organism-detection sketch go to libexec/tesseract and share/tesseract. The layout is
+# Two commands on the PATH, `tesseract` and `metatesseract`; their engines, the model fetcher (with its
+# checksum list) and the organism-detection sketch go to libexec/tesseract and share/tesseract. The layout is
 # the Makefile's, so a source install and the package are the same.
 make install PREFIX="${PREFIX}"

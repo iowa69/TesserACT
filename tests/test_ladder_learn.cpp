@@ -331,6 +331,29 @@ void simulation() {
         else if (what[i].find("inside such") != std::string::npos) expect(ev[i].agree >= 5 && ev[i].otherCopy >= 5, "there the other copy's reads are seen as such");
     expect(strands, "the other strand gives the same evidence");
     expect(threads, "eight threads give the same evidence");
+    {   // --meta: the reads as sequenced come from a file, and say the same
+        ts::SequenceStore laid = lib.load();
+        laid.hideOriginals();
+        const size_t held = laid.originalQualityBytes();
+        const bool done = laid.layOriginals(std::filesystem::temp_directory_path().string());
+        expect(done && held > 0 && laid.originalQualityBytes() == 0 && laid.originalsLaid() && laid.hasSequencedQualities(), "the letters as sequenced leave the memory for a file");
+        const std::vector<Evidence> fromFile = collect(laid, js, m.err, 8);
+        bool alike = true, letters = true;
+        for (size_t i = 0; i < js.size(); ++i) alike &= same(ev[i], fromFile[i]);
+        expect(alike, "the same evidence from there");
+        const auto sameLetters = [&] {
+            for (size_t r = 0; r < reads.size(); r += 7)
+                for (uint32_t p = 0; p < reads.length(r); ++p)
+                    if (reads.sequencedBaseAt(r, p) != laid.sequencedBaseAt(r, p) || reads.sequencedQualityAt(r, p) != laid.sequencedQualityAt(r, p)) return false;
+            return true;
+        };
+        letters = sameLetters();
+        laid.originalsBack();
+        expect(letters && !laid.originalsLaid() && laid.originalQualityBytes() >= held && laid.originalsHidden() && sameLetters(), "and the same letters and qualities, there and back in memory");
+        expect(laid.layOriginals(std::filesystem::temp_directory_path().string()), "laid out once more");
+        laid.dropOriginals();
+        expect(!laid.originalsLaid() && !laid.hasSequencedQualities() && laid.sequencedBaseAt(0, 0) == -1, "dropped, they are nowhere");
+    }
 
     std::puts("4. thin data and the gate");
     expect(!learn(reads, {chromosome.substr(0, 9000)}, 98, 2).ready, "too few known joins: no model");

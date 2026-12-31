@@ -1,4 +1,5 @@
 #include "linkage.h"
+#include "worker_pool.h"
 #include "steady_sort.h"
 
 #include <algorithm>
@@ -120,7 +121,7 @@ void LinkageCounter::count(const SequenceStore& reads, int threads, int minHits)
     };
     if (nt == 1) worker(0);
     else {
-        std::vector<std::thread> pool;
+        WorkerPool pool;
         for (int t = 0; t < nt; ++t) pool.emplace_back(worker, t);
         for (auto& th : pool) th.join();
     }

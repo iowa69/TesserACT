@@ -86,20 +86,33 @@ std::vector<double> logWeights(const Evidence& e, const Calibration& c) {
 }
 }  // namespace
 
-double likelihoodRatio(const Evidence& e, const Calibration& c) {
+namespace {
+double ratioOf(const std::vector<double>& w, const Evidence& e, const Calibration& c, double falseRate) {
     const std::size_t n = e.spans.size();
-    if (!c.usable || n == 0) return 0;
     // Not adjacent: per read of this end, the chance per base of a false mate at the other one. The denser of
     // the two ends is taken; the first link opens the place, later ones follow with the pile-up share.
     const double window = c.maxFragment;
     const double reads = static_cast<double>(std::max<std::size_t>(1, std::max(e.reachI.size(), e.reachJ.size())));
-    const double first = c.falseRate * reads / window;
+    const double first = falseRate * reads / window;
     const double next = std::max(first, c.pileUp / window);
     const double logNull = std::log(first) + static_cast<double>(n - 1) * std::log(next);
     double sum = 0;
-    const std::vector<double> w = logWeights(e, c);
     for (const double v : w) sum += std::exp(v - logNull);
     return sum / static_cast<double>(w.size());
+}
+}  // namespace
+
+double likelihoodRatio(const Evidence& e, const Calibration& c) {
+    if (!c.usable || e.spans.empty()) return 0;
+    return ratioOf(logWeights(e, c), e, c, c.falseRate);
+}
+
+double likelihoodRatio(const Evidence& e, const Calibration& c, double falseRate, double* oneRate) {
+    if (oneRate) *oneRate = 0;
+    if (!c.usable || e.spans.empty()) return 0;
+    const std::vector<double> w = logWeights(e, c);
+    if (oneRate) *oneRate = ratioOf(w, e, c, c.falseRate);
+    return ratioOf(w, e, c, falseRate);
 }
 
 double posteriorOdds(double ratio, double rivalsI, double rivalsJ, double ends) {
@@ -156,7 +169,7 @@ double overlapRate(const std::vector<std::string>& tails, const std::set<std::pa
     return std::min(1.0, poissonUpper(unlinked) / possible);
 }
 
-bool accept(double odds) { return odds >= kPrice; }
+bool accept(double odds, double price) { return odds >= price; }
 
 }  // namespace joinodds
 }  // namespace ts

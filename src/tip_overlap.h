@@ -348,6 +348,23 @@ bool pinsDistance(const std::string& read, const std::vector<double>& err, int f
 // length in the library. Log odds of the distance that fits best (put into `best`) against `gap`, the
 // room a pair of either length has taken out. Fewer than kMinControls lengths or no pair: 0.
 double distanceOdds(const std::vector<int64_t>& sums, int gap, const std::vector<uint32_t>& lengths, int lowest, int& best);
+// The same for many places of one library. The room a distance leaves is a sum over all lengths, and it is asked for at
+// every distance up to twice the longest fragment: with fragments of 60 kb that is 0.15 s a place. It depends on the
+// lengths alone, so every value is worked out once, when it is first asked for. For one thread at a time.
+class PairDistances {
+public:
+    PairDistances(const std::vector<uint32_t>& lengths, int lowest);
+    double odds(const std::vector<int64_t>& sums, int gap, int& best);
+private:
+    struct Room { double bases = -1, log = 0; };   // -1: not asked for yet
+    double roomAt(int64_t taken) const;            // mean bases a pair can start on when `taken` of its length are fixed
+    Room room(int64_t taken);
+    int lowest_ = 0, reach_ = 0;
+    bool known_ = false;                           // enough lengths to say anything
+    std::vector<double> share_, logShare_;         // of the fragments, per bin of lengths
+    double logNone_ = 0;                           // a length outside all bins
+    std::vector<Room> rooms_;                      // from `lowest` on
+};
 
 // One pair of dead ends that passed the graph conditions, or was refused by one of them.
 struct Candidate {
@@ -361,7 +378,7 @@ struct Candidate {
 
 // Every pair of dead ends whose tips overlap inexactly, eligible or refused (with the reason), in
 // ascending order of (ua, ea, ub, eb). `maxOverlap` bounds the overlap searched (0 = 2(k - 1)).
-std::vector<Candidate> findCandidates(const UnitigGraph& graph, int maxOverlap = 0);
+std::vector<Candidate> findCandidates(const UnitigGraph& graph, int maxOverlap = 0, int threads = 1);
 
 struct Stats {
     int mode = 0;

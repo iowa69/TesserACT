@@ -1,5 +1,6 @@
 // TESSERACT_POLISH_LOCUS: src/polish_locus.{h,cpp} and SequenceStore::asSequenced.
 #include "steady_draws.h"
+#include "counters.h"
 #include "polish_locus.h"
 #include "polish.h"
 #include "test_env.h"
@@ -9,6 +10,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <random>
+#include <thread>
 #include <unistd.h>
 
 using namespace ts;
@@ -217,7 +219,7 @@ struct Fastq {
     std::ofstream a, b;
     size_t n = 0;
     Fastq() {
-        char t[] = "/tmp/tesseract-locus-XXXXXX";
+        testenv::Scratch t("tesseract-locus");
         dir = mkdtemp(t);
         r1 = dir + "/1.fq"; r2 = dir + "/2.fq";
         a.open(r1); b.open(r2);
@@ -337,10 +339,11 @@ void testRareCopy(double rare, double deep) {
     const std::string shared = randomSeq(g, 3000), chromosome = randomSeq(g, 40000);
     std::string mine = shared, theirs = shared;
     theirs[1500] = other(shared[1500]);
-    const std::string plasmid = randomSeq(g, 4000) + mine + randomSeq(g, 4000);
+    const std::string right = randomSeq(g, 4000), plasmid = randomSeq(g, 4000) + mine + right;
     Fastq fq;
     fq.fragments(g, chromosome, 40);
-    fq.fragments(g, randomSeq(g, 4000) + theirs + randomSeq(g, 4000), deep);
+    const std::string right2 = randomSeq(g, 4000), left2 = randomSeq(g, 4000);
+    fq.fragments(g, left2 + theirs + right2, deep);
     fq.fragments(g, plasmid, rare);
     fq.a.close(); fq.b.close();
     SequenceStore reads;
@@ -363,12 +366,13 @@ void testHiddenCopy(double own, double deep, size_t flank) {
     const std::string shared = randomSeq(g, 30000), chromosome = randomSeq(g, 60000);
     std::string mine = shared;
     for (size_t p = 5000; p < 30000; p += 5000) mine[p] = other(shared[p]);
-    const std::string contig = randomSeq(g, flank) + mine + randomSeq(g, flank);
+    const std::string behind = randomSeq(g, flank), contig = randomSeq(g, flank) + mine + behind;
     const std::string left = randomSeq(g, 4000), right = randomSeq(g, 4000);
     Fastq fq;
     fq.fragments(g, chromosome, 40);
     fq.fragments(g, left + shared + right, deep);
-    fq.fragments(g, randomSeq(g, 2000) + contig + randomSeq(g, 2000), own);
+    const std::string own2 = randomSeq(g, 2000), own1 = randomSeq(g, 2000);
+    fq.fragments(g, own1 + contig + own2, own);
     fq.a.close(); fq.b.close();
     SequenceStore reads;
     std::string err;
@@ -393,7 +397,8 @@ void testBorders(int kind) {
     Fastq fq;
     fq.fragments(g, chromosome, 40);
     fq.fragments(g, beyond + shared + beyond, 100);
-    fq.fragments(g, kind == 1 ? randomSeq(g, 500) + contig + randomSeq(g, 2000) : randomSeq(g, 2000) + contig + randomSeq(g, 500), 1);
+    const std::string right = randomSeq(g, kind == 1 ? 2000 : 500), left = randomSeq(g, kind == 1 ? 500 : 2000);
+    fq.fragments(g, left + contig + right, 1);
     if (kind == 2) fq.fragments(g, shared.substr(0, 14000) + randomSeq(g, 3000), 30);
     fq.a.close(); fq.b.close();
     SequenceStore reads;
@@ -518,7 +523,23 @@ void testNoPairs() {
 
 }  // namespace
 
+void testCounters() {   // what goes beyond one byte and beyond two is not lost
+    ts::Counters far(3000);
+    for (int i = 0; i < 300; ++i) far.add(2999);
+    for (int i = 0; i < 255; ++i) far.add(2998);
+    for (int i = 0; i < 256; ++i) far.add(1023);
+    check(far[2999] == 300 && far[2998] == 255 && far[2997] == 0 && far[1023] == 256 && far[1024] == 0 && far[0] == 0, "counters go beyond 255");
+    ts::Counters n(4);
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 4; ++t) pool.emplace_back([&] {
+        for (int i = 0; i < 50000; ++i) { n.add(1); if (i < 16384) n.add(2); if (i == 7) n.add(3); }
+    });
+    for (std::thread& t : pool) t.join();
+    check(n[0] == 0 && n[1] == 200000 && n[2] == 65536 && n[3] == 4, "counters go beyond 65,535");
+}
+
 int main() {
+    testCounters();
     testenv::clearTesseractEnv();
     testPieces();
     testDecision();

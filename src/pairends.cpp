@@ -1,4 +1,5 @@
 #include "pairends.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8,6 +9,7 @@
 
 #include "kmer.h"
 #include "steady_sort.h"
+#include "word_places.h"
 
 namespace ts {
 
@@ -18,12 +20,6 @@ namespace {
 // by one rule and rejected by another would make the stages disagree about the assembly.
 constexpr int kMaxProbes = 12;
 constexpr int kMinVotes = 2;
-constexpr uint64_t kAmbiguous = UINT64_MAX;
-
-inline uint64_t packIndex(uint32_t contig, uint32_t pos, int strand) {
-    return (static_cast<uint64_t>(contig) << 33) | (static_cast<uint64_t>(pos) << 1) |
-           static_cast<uint64_t>(strand & 1);
-}
 
 inline uint64_t pairKey(uint32_t a, uint32_t b) {
     return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
@@ -57,31 +53,9 @@ ContigEndLinks::ContigEndLinks(const std::vector<std::string>& contigs,
     // Uniqueness is judged over ALL contigs, not just their end windows: a k-mer unique
     // among the ends but repeated in some contig's interior would place reads at an end
     // they do not come from, which is exactly the mistake that would manufacture a link.
-    std::unordered_map<Kmer, uint64_t, KmerHasher> index;
+    const WordPlaces index(contigs, k, threads);
     size_t totalBases = 0;
     for (const std::string& s : contigs) totalBases += s.size();
-    index.reserve(totalBases * 2);
-    for (uint32_t c = 0; c < contigs.size(); ++c) {
-        const std::string& s = contigs[c];
-        if (s.size() < static_cast<size_t>(k)) continue;
-        Kmer fwd = 0, rc = 0;
-        int valid = 0;
-        for (uint32_t p = 0; p < s.size(); ++p) {
-            const int b = baseCode(s[p]);
-            if (b < 0) { valid = 0; continue; }
-            fwd = pushBack(fwd, b, k);
-            rc = pushFrontRc(rc, b, k);
-            if (++valid < k) continue;
-            const Kmer canon = fwd < rc ? fwd : rc;
-            auto it = index.find(canon);
-            if (it == index.end()) {
-                index.emplace(canon, packIndex(c, p + 1 - static_cast<uint32_t>(k),
-                                               (fwd == canon) ? 0 : 1));
-            } else {
-                it->second = kAmbiguous;
-            }
-        }
-    }
 
     // ---- anchor every read -------------------------------------------------
     std::vector<Placed> placed(reads.size());
@@ -104,22 +78,21 @@ ContigEndLinks::ContigEndLinks(const std::vector<std::string>& contigs,
                 const uint32_t probes = std::min<uint32_t>(kMaxProbes, len - k + 1);
                 const uint32_t step = std::max<uint32_t>(1, (len - k + 1) / probes);
                 for (uint32_t rp = 0; rp + k <= len; rp += step) {
-                    Kmer fwd = 0, rcm = 0;
+                    uint64_t fwd = 0, rcm = 0;
                     bool bad = false;
                     for (int q = 0; q < k; ++q) {
                         const int b = reads.baseAt(r, rp + static_cast<uint32_t>(q));
                         if (b < 0) { bad = true; break; }
-                        fwd = pushBack(fwd, b, k);
-                        rcm = pushFrontRc(rcm, b, k);
+                        WordPlaces::push(fwd, rcm, b, k);
                     }
                     if (bad) continue;
-                    const Kmer canon = fwd < rcm ? fwd : rcm;
-                    auto it = index.find(canon);
-                    if (it == index.end() || it->second == kAmbiguous) continue;
+                    const uint64_t canon = std::min(fwd, rcm);
+                    const uint64_t where = index.only(canon);
+                    if (where == WordPlaces::kNone) continue;
 
-                    const uint32_t c = static_cast<uint32_t>(it->second >> 33);
-                    const int up = static_cast<int>((it->second >> 1) & 0xFFFFFFFFULL);
-                    const int sflag = static_cast<int>(it->second & 1);
+                    const uint32_t c = static_cast<uint32_t>(where >> 33);
+                    const int up = static_cast<int>((where >> 1) & 0xFFFFFFFFULL);
+                    const int sflag = static_cast<int>(where & 1);
                     const int orient = ((fwd == canon) ? 0 : 1) ^ sflag;
                     const int32_t startPos =
                         (orient == 0) ? static_cast<int32_t>(up - static_cast<int>(rp))
@@ -148,10 +121,10 @@ ContigEndLinks::ContigEndLinks(const std::vector<std::string>& contigs,
     };
 
     {
-        std::vector<std::thread> pool;
+        WorkerPool pool;
         pool.reserve(static_cast<size_t>(threads));
         for (int t = 0; t < threads; ++t) pool.emplace_back(worker);
-        for (std::thread& t : pool) t.join();
+        for (auto& t : pool) t.join();
     }
 
     if (totalBases > 0) {

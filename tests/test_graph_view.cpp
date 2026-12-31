@@ -80,6 +80,26 @@ int main() {
     check(report_graph_view::render(in).empty(), "TESSERACT_GRAPH_VIEW=0 leaves the section out");
     unsetenv("TESSERACT_GRAPH_VIEW");
 
+    // Contigs that are no whole segment. HALVES: joined from the end of one segment and the beginning of another, neither holds more than half of it; ten more
+    // segments hold copies of its first half. THREE: of three pieces. INSIDE: the smaller part of one segment. STRANGE: only a tenth of it is in the graph.
+    {
+        const std::string p1 = dna(4000, 11), p2 = dna(3000, 12), p3 = dna(5000, 13), copy = p1.substr(3480);
+        std::string t = "H\tVN:Z:1.0\n";
+        for (unsigned i = 0; i < 10; ++i) t += "S\tc" + std::to_string(i) + "\t" + dna(1500, 20 + i) + copy + dna(1500, 40 + i) + "\tdp:f:9\n";
+        spit(root / "parts.gfa", t + "S\tp1\t" + p1 + "\tdp:f:5\nS\tp2\t" + rc(p2) + "\tdp:f:5\nS\tp3\t" + p3 + "\tdp:f:5\n");
+        const std::vector<std::string> who = {"HALVES", "THREE", "INSIDE", "STRANGE"};
+        const std::vector<std::string> what = {copy + dna(41, 60) + p2.substr(0, 480), p1.substr(2000, 400) + p2.substr(1000, 400) + p3.substr(2000, 400),
+                                               p3.substr(1000, 700), dna(900, 61) + p3.substr(4000, 100)};
+        report_graph_view::Input parts;
+        parts.gfaPath = (root / "parts.gfa").string(); parts.names = &who; parts.seqs = &what;
+        const std::string jp = report_graph_view::dataJson(parts, why);
+        const std::string walks = jp.substr(jp.find("\"walk\""));
+        check(has(walks, "[\"HALVES\",[0,11]]"), "a contig of two halves gets the segments of both, one for each half: " + walks.substr(0, 200));
+        check(has(walks, "[\"THREE\",[10,11,12]]"), "a contig of three pieces is shown too");
+        check(has(walks, "[\"INSIDE\",[12]]"), "a contig inside one segment gets that one");
+        check(!has(walks, "STRANGE"), "a contig that is mostly not in the graph has no place there");
+    }
+
     report_graph_view::Input none;
     check(has(report_graph_view::render(none), "--no-gfa") && count(report_graph_view::render(none), "<script") == 0, "no GFA: one line, no script");
     none.gfaPath = (root / "missing.gfa").string();

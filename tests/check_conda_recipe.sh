@@ -66,7 +66,7 @@ while IFS= read -r cmd; do
     else
         bad "test command: $cmd" "exit $? ($(tail -1 "$TMP/cmd.log"))"
     fi
-done < <(sed -n '/^test:/,/^  requires:/p' "$meta" | sed -n 's/^ *- \(tesseract.*\)$/\1/p')
+done < <(sed -n '/^test:/,/^  requires:/p' "$meta" | sed -nE 's/^ *- ((meta)?tesseract.*)$/\1/p')
 [ "$n" -gt 0 ] || bad "test commands" "none found in meta.yaml"
 
 # 5. the package test

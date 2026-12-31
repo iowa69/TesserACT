@@ -1,4 +1,4 @@
-// R2 rival certificates (TESSERACT_LOOP_RIVAL, TESSERACT_CHAIN_RIVAL; default 1 and 0).
+// R2 rival certificates (TESSERACT_LOOP_RIVAL, TESSERACT_CHAIN_RIVAL; both default 0).
 //
 // The resolver's tie test refuses a pick whose best rival holds a third of its pairs or more
 // (the tie ratio 3.0). Two kinds of rival are not a second destination at all, and the tie
@@ -157,6 +157,40 @@ struct LoopVerdict {
 // Refuted iff the posterior reaches 1 - alpha AND the noise is small against the expectation;
 // a decisive-looking posterior under heavy noise is kept with reason "noise_not_small".
 LoopVerdict decideLoop(const LoopEvidence& e, double alpha = kAlpha, int minControls = kMinControls);
+
+// ---- OL ---------------------------------------------------------------------------------------
+
+// TESSERACT_OWN_LOOP: does another copy of U follow U? Some molecules seem to lead from it to its own next copy: pairs that wrap, reads that run
+// from U to U. A molecule that was put together wrongly does so too, and at a thin place it is one of few. What the two answers predict:
+//   another copy  U holds two copies at least, so each has half of its depth, and at that depth the way from one to the next shows what the same
+//                 way shows on single-copy sequence (control slots);
+//   none          U is as deep as single unitigs are, and only strays lead back.
+// Every number is learned from this library. The molecules are not heard when "none" is certain, 1 - alpha; a loop at normal depth has many.
+struct OwnCopyEvidence {
+    double depth = 0;             // of U, over what one copy has around it
+    double depthShape = 0;        // gamma shape of that ratio (relativeShape()); 0: not known, the depth says nothing
+    double rate = 0;              // of U, over the depth that the controls are given at
+    struct Count { double seen = 0, lambda = 0, shape = kMaxShape, nu = kNoiseFloor; };   // as in LoopEvidence
+    Count pairs, reads;
+    int controls = 0;
+};
+struct OwnCopyVerdict {
+    bool none = false;            // no other copy follows, at 1 - alpha
+    double posterior = 0.5;       // of that
+};
+OwnCopyVerdict decideOwnCopy(const OwnCopyEvidence& e, double alpha = kAlpha, int minControls = kMinControls);
+
+// Gamma shape of positive numbers around their mean, on the side of the wider spread by one standard error. 0 for fewer than two.
+double relativeShape(const std::vector<double>& x);
+
+// The wraps whose reads both lie inside U, as virtualWrapCount() counts them. A read that runs over an end of U shows by itself what follows:
+// it is a thread, and one molecule is no two witnesses.
+int insideWrapCount(const std::vector<SameFragment>& frags, int lenU, int period, int minPlausible, int maxPlausible);
+
+// Molecules of a single-copy unitig that would thread from one copy of U to the next, if copies began at y and y + period: one of their reads
+// begins in the first, ends in the second, and holds two words of `word` letters of either that are U's own (read_thread_evidence.h). U shares
+// `shared` letters with its neighbours at each end.
+int virtualThreadCount(const std::vector<SameFragment>& frags, int y, int lenU, int shared, int period, int word, int minPlausible, int maxPlausible);
 
 // ---- CR ---------------------------------------------------------------------------------------
 

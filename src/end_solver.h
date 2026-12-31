@@ -13,6 +13,9 @@
 // The answer is the same with every number of threads, and in every order and on either strand of the contigs.
 #pragma once
 
+#include <functional>
+
+#include "end_relatives.h"
 #include "end_state.h"
 
 namespace ts {
@@ -27,6 +30,9 @@ using endstate::vector;
 struct Params {                      // for tests: one part of it at a time
     bool forkCheck = true;           // the question whether the partner's beginning stands twice
     bool bridges = true;             // the places without a way in the graph
+    double relatives = 0;            // a join that holds in a part of the sample is given up when a relative that the assembly does not hold
+                                     // is behind its molecules more often than once in so many + 1 (end_relatives.h); 0: not asked
+    std::function<bool(double, const char*)> room;      // --meta: asked before a part takes so many bytes; false: it is left out
 };
 
 struct Way {                         // walks that enter the same contig end by the same segments
@@ -55,6 +61,7 @@ struct Partner {                     // all ways to the same contig end at the s
     string text2, guess2;
     int trimA2 = 0, trimB2 = 0;
     bool ok2 = false;
+    vector<endrelatives::Witness> seen;  // its molecules, laid on the contig and the way: only when asked for
 };
 struct EndResult {
     int a = -1;

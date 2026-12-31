@@ -1,27 +1,34 @@
 // Assembly orchestration: the multi-k loop and the stages that run around it.
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
 #include "ladder_learn.h"
+#include "link_odds.h"
 #include "defaults.h"
+#include "envflags.h"
 #include "graph.h"
 #include "label_depth.h"
 #include "libqc.h"
 #include "mappolish.h"
+#include "mate_words.h"
 #include "organism_join.h"
 #include "organism_layout.h"
 #include "organism.h"
 #include "report.h"
 #include "route_knots.h"
+#include "save_point.h"
 #include "seqio.h"
 
 namespace ts {
 
+namespace memplan { struct Late; }
+
 // Presets trading speed against contiguity and caution. A mode only fills in
 // knobs the user left alone; an explicit flag always wins.
-enum class RunMode { Fast, Standard, Careful, Aggressive };
+enum class RunMode { Fast, Standard, Careful, Aggressive, Conservative, Bold };   // the last two: tables of rules.cpp
 
 const char* runModeName(RunMode m);
 bool parseRunMode(const std::string& s, RunMode& out);
@@ -57,6 +64,7 @@ struct AssemblyOptions {
     bool emitUnitigs = false;
 
     RunMode mode = RunMode::Standard;
+    bool metagenome = false;         // --meta, and nothing else, sets it (rules.h)
     int minLinkSupport = 2;          // floor on paired reads needed to trust a join
     // Paired support required per unit of median unitig coverage before a
     // contested join is taken. A flat count cannot mean the same thing at every
@@ -152,6 +160,13 @@ struct AssemblyOptions {
     Mapper mapPolisher = Mapper::None;
     std::string mapperDir;
 
+    // Save points (save_point.h): which are written into outDir; whether each takes the place of the one before; the output folder of the run that
+    // this one continues ("" = none), and at which point (none = the latest that is whole and fits).
+    std::vector<save::Point> savePoints;
+    bool oneSavePoint = false;
+    std::string continueFrom;
+    std::vector<save::Point> continueAt;
+
     // Set when the user named the knob explicitly, so applyMode() leaves it be.
     bool userSetK = false, userSetMinLink = false, userSetTie = false, userSetLinkPerX = false,
          userSetBubble = false, userSetRounds = false, userSetPolishPasses = false;
@@ -171,6 +186,7 @@ struct AssemblyStats {
 };
 
 class Assembler {
+    friend struct save::Fields;
 public:
     explicit Assembler(AssemblyOptions opt);
 
@@ -181,6 +197,30 @@ public:
     bool diagnosticForkChild() const { return diagnosticForkChild_; }
 
 private:
+    // ---- the parts of run(), and the save points between them (run_state.h, save_point.h, assembler_save.cpp) ----
+    struct Begun;
+    struct Between;
+    // Each ends by calling the next, so whatever stands on the stack in one piece stands there still.
+    bool ladderSteps(Begun& begun, Between& at, std::string& error);         // behind save::Point::Corrected
+    bool graphSteps(Begun& begun, Between& at, std::string& error);          // behind save::Point::Graph
+    bool lastSteps(Begun& begun, Between& at, std::string& error);           // behind save::Point::Polished
+    // Notes the switches as they are and forgets which were asked: from here on the steps that a save point holds begin.
+    void startNotes_();
+    // Reads the point that opt_ asks for into `at` and this object. False: `error` says why this run cannot go on from it.
+    bool resume_(Between& at, const std::function<void()>& removeOldOutputs, save::Point& from, std::string& error);
+    // Writes the point if opt_ asks for it. A point that cannot be written is said in the log, and the run goes on.
+    void savePoint_(save::Point p, Between& at, double seconds);
+    save::Head headNow_(save::Point p);
+    // Nothing: this run can go on from the whole point in `f`; else why not. Throws save::Failed.
+    std::vector<std::string> misfits_(save::FileReader& f, save::Point p, Between& at, save::Head& head);
+    void dropHalves_();                      // half files of a killed run
+    void lookForOldPoints_(Between& at);     // whole ones, before a run from the start: said, and kept
+    template <class Do> void sections_(Between& at, Do&& section);
+    std::vector<env::SetVariable> atStart_;  // the switches as they were
+    save::Head before_;                      // of the point that this run goes on from; empty for a run from the start
+    std::vector<save::InputFile> inputFiles_;    // with their checksums, once a save point asked for them
+    // ---- end of the save points ----
+
     // Picks the k ladder from the mode and the observed read length, then lets the QC
     // report veto rungs the library is too thin to support.
     std::vector<int> resolveKLadder() const;
@@ -193,6 +233,9 @@ private:
     std::vector<int> trimLadderToCoverage(std::vector<int> ladder) const;
 
     // One de Bruijn iteration: count, filter, build, simplify.
+    // The memory limit stops a run only while k-mers are counted. Once the run was above it elsewhere, this says so.
+    void noteMemory(const char* step);
+    bool memoryNoted_ = false;
     bool iterate(int k, const std::vector<std::string>& carryOver, UnitigGraph& graph,
                  double& meanCoverage, KIteration& it, std::string& error,
                  double prevPeak = 0.0);
@@ -200,10 +243,22 @@ private:
     // Coverage peak of the first k (no carry-over) and that k, used to project how
     // thin the later rungs will be without letting the boost feed back on itself.
     double basePeak_ = 0.0;
+    bool memoryAsked_ = false;           // --max-memory was given
+    double seenThrice_ = 0;              // words that three reads show, where letters that one molecule alone shows are listed (memplan::late())
+    // The forecast of memory_plan.h, once the words of the reads are counted. False: far more than --max-memory allows.
+    bool foretellMemory_(const CountingStats& counted, std::string& error);
+    memplan::Late lateSample_(double letters) const;
+    MateWords mateWords_;               // TESSERACT_MATE_JOIN
+    int onceWords_ = 0;                  // rungs up to this k keep words seen once (TESSERACT_ONCE_WORDS, TESSERACT_DEPTH_FLOW)
     weakk::ErrorRates weakErrorRates_;   // per base, from the uncorrected reads (weak_kmer.h)
     int baseK_ = 0;
     int finalK_ = 0;   // largest k in the ladder, set before the loop
+    int firstK_ = 0;   // and the smallest
+    std::unique_ptr<MateWords> linkMates_;   // TESSERACT_LINK_SHOWN: mates that overlap, asked only who shows a word (link_shown.h); null until then
+    linkodds::Model linkOdds_;               // TESSERACT_LINK_SHOWN=3: which links are given back (link_odds.h), learned at the first step that holds any back
+    std::vector<Kmer> linksGiven_;           // and the words of those that were; the steps after it do not ask again
     LabelDepth labelDepth_;   // the depth to print beside a sequence (label_depth.h); no step of the assembly reads it, but the launcher reads the log
+    LabelDepth ownDepth_;     // the same for the molecules TESSERACT_DEEP_FLOW thinned, alone: the plasmid call asks it
     std::vector<knots::Road> roads_;     // TESSERACT_ROUTE_LADDER: walks agreed on at earlier steps (route_knots.h)
     knots::Result askKnots(const UnitigGraph& graph) const;
     // ---- v1.8 WP-G ----
